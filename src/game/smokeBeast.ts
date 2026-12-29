@@ -1220,6 +1220,57 @@ export class SmokeBeastRig {
     const breath = Math.sin(elapsed * 2.1);
     let activePelvisYaw = 0;
 
+    // 3-Phase Upper-Body Ferocious Bite overlay (layers cleanly over idle / walk / run!)
+    let bitePelvisDip = 0;
+    let biteSpine2Pitch = 0;
+    let biteChestPitch = 0;
+    let biteNeck1Pitch = 0;
+    let biteNeck2Pitch = 0;
+    let biteHeadPitch = 0;
+    let biteJawOverride: number | null = null;
+    let biteShakeYaw = 0;
+    let biteTailWhip = 0;
+    if (state.biteActive) {
+      const bt = state.biteTimer;
+      if (bt < 0.09) {
+        // Phase 1 (0.00-0.09s): Predatory pull-back anticipation, pelvis dip, fling jaw wide open (~0.85 rad)
+        const u = bt / 0.09;
+        const ease = u * u * (3 - 2 * u);
+        bitePelvisDip = -0.04 * ease;
+        biteChestPitch = -0.14 * ease;
+        biteNeck1Pitch = -0.24 * ease;
+        biteNeck2Pitch = -0.22 * ease;
+        biteHeadPitch = -0.12 * ease;
+        biteJawOverride = -0.34 + 0.85 * ease;
+      } else if (bt < 0.17) {
+        // Phase 2 (0.09-0.17s): Aggressive forward/downward lunge & violent jaw snap shut at t=0.14s
+        const u = Math.min(1, (bt - 0.09) / 0.055);
+        const snap = 1 - (1 - u) * (1 - u);
+        bitePelvisDip = -0.04 * (1 - snap * 0.4);
+        biteSpine2Pitch = 0.24 * snap;
+        biteChestPitch = THREE.MathUtils.lerp(-0.14, 0.34, snap);
+        biteNeck1Pitch = THREE.MathUtils.lerp(-0.24, 0.38, snap);
+        biteNeck2Pitch = THREE.MathUtils.lerp(-0.22, 0.34, snap);
+        biteHeadPitch = THREE.MathUtils.lerp(-0.12, -0.1, snap);
+        // Slam jaw violently shut from +0.51 -> -0.34 in ~0.055s
+        biteJawOverride = THREE.MathUtils.lerp(-0.34 + 0.85, -0.34, snap);
+      } else {
+        // Phase 3 (0.17-0.36s): Fierce side-to-side head shake + tail counter-whip & smooth recovery
+        const r = Math.min(1, (bt - 0.17) / 0.19);
+        const decay = Math.pow(1 - r, 1.35);
+        bitePelvisDip = -0.024 * decay;
+        biteSpine2Pitch = 0.24 * decay;
+        biteChestPitch = 0.34 * decay;
+        biteNeck1Pitch = 0.38 * decay;
+        biteNeck2Pitch = 0.34 * decay;
+        biteHeadPitch = -0.1 * decay;
+        biteJawOverride = -0.34;
+        biteShakeYaw = Math.sin(r * Math.PI * 3.0) * (1 - r) * 0.34;
+        biteTailWhip = -Math.sin(r * Math.PI * 2.5) * (1 - r);
+      }
+    }
+    const upperBiteBlend = state.biteActive ? fastBlend : bendPoseBlend;
+
     if (state.action === 'leap_recover') {
       // Heavy stomp crouch compression with spring recovery
       const p = state.actionTimer / Math.max(0.01, state.actionDuration);
@@ -1333,7 +1384,8 @@ export class SmokeBeastRig {
           Math.min(0.024, footSpread * 0.007) +
           avgFootLift * 0.022 +
           this.stompDrop * 0.21 +
-          breath * 0.012 * (1 - moveBlend * 0.55),
+          breath * 0.012 * (1 - moveBlend * 0.55) +
+          bitePelvisDip,
       );
 
       const pelvisRoll =
@@ -1349,7 +1401,7 @@ export class SmokeBeastRig {
       const pelvisPitch =
         0.015 + 0.02 * moveBlend + 0.055 * runBlend - this.stompDrop * 0.14;
 
-      this.setPelvisOffset(pelvisDrop, blend);
+      this.setPelvisOffset(pelvisDrop, state.biteActive ? fastBlend : blend);
       this.setBonePose('pelvis', pelvisPitch, pelvisYaw, pelvisRoll, blend);
 
       // Walk: proud back + strong delayed stomp nod | Run: lower forward predator charge + sharper jolt
@@ -1361,53 +1413,55 @@ export class SmokeBeastRig {
         0.015 * walkPitchBase + 0.05 * runBlend + spineLag * THREE.MathUtils.lerp(0.2, 0.26, runBlend) + breath * 0.03,
         0.19 * this.frontTurnBend - pelvisYaw * 0.28,
         -pelvisRoll * 0.12 * runBlend,
-        bendPoseBlend,
+        upperBiteBlend,
       );
       this.setBonePose(
         'spine.02',
-        0.02 * walkPitchBase + 0.065 * runBlend + spineLag * THREE.MathUtils.lerp(0.24, 0.26, runBlend) + breath * 0.045,
-        0.22 * this.frontTurnBend - pelvisYaw * 0.3,
+        0.02 * walkPitchBase + 0.065 * runBlend + spineLag * THREE.MathUtils.lerp(0.24, 0.26, runBlend) + breath * 0.045 + biteSpine2Pitch,
+        0.22 * this.frontTurnBend - pelvisYaw * 0.3 + biteShakeYaw * 0.22,
         -pelvisRoll * 0.15 * runBlend,
-        bendPoseBlend,
+        upperBiteBlend,
       );
       this.setBonePose(
         'chest',
-        0.025 * walkPitchBase + 0.085 * runBlend + spineLag * THREE.MathUtils.lerp(0.28, 0.26, runBlend) + breath * 0.06,
-        0.24 * this.frontTurnBend - pelvisYaw * 0.3,
+        0.025 * walkPitchBase + 0.085 * runBlend + spineLag * THREE.MathUtils.lerp(0.28, 0.26, runBlend) + breath * 0.06 + biteChestPitch,
+        0.24 * this.frontTurnBend - pelvisYaw * 0.3 + biteShakeYaw * 0.42,
         inwardBankRoll * 0.35,
-        bendPoseBlend,
+        upperBiteBlend,
       );
 
-      // Head: leads INTO the turn with subtle scanning sway & heavy delayed stomp nod
+      // Head: leads INTO the turn with subtle scanning sway & heavy delayed stomp nod (+ bite chomp overlay)
       this.setBonePose(
         'neck.01',
-        0.01 * walkPitchBase + 0.04 * runBlend + spineLag * 0.28 + breath * 0.025,
-        0.26 * this.frontTurnBend + Math.sin(elapsed * 1.2) * 0.045 * (1 - runBlend * 0.8) * strideYawScale,
+        0.01 * walkPitchBase + 0.04 * runBlend + spineLag * 0.28 + breath * 0.025 + biteNeck1Pitch,
+        0.26 * this.frontTurnBend + Math.sin(elapsed * 1.2) * 0.045 * (1 - runBlend * 0.8) * strideYawScale + biteShakeYaw * 0.52,
         -pelvisRoll * 0.35,
-        bendPoseBlend,
+        upperBiteBlend,
       );
       this.setBonePose(
         'neck.02',
-        -0.02 * walkPitchBase - 0.05 * runBlend - spineLag * 0.14 + breath * 0.018,
-        0.26 * this.frontTurnBend - pelvisYaw * 0.18,
+        -0.02 * walkPitchBase - 0.05 * runBlend - spineLag * 0.14 + breath * 0.018 + biteNeck2Pitch,
+        0.26 * this.frontTurnBend - pelvisYaw * 0.18 + biteShakeYaw * 0.85,
         -pelvisRoll * 0.25,
-        bendPoseBlend,
+        upperBiteBlend,
       );
       this.setBonePose(
         'head',
-        -0.05 * walkPitchBase - 0.15 * runBlend - spineLag * 0.24 - breath * 0.022,
-        0.25 * this.frontTurnBend - pelvisYaw * 0.25 + Math.sin(elapsed * 1.15 - 0.4) * 0.045 * (1 - runBlend * 0.85) * strideYawScale,
+        -0.05 * walkPitchBase - 0.15 * runBlend - spineLag * 0.24 - breath * 0.022 + biteHeadPitch,
+        0.25 * this.frontTurnBend - pelvisYaw * 0.25 + Math.sin(elapsed * 1.15 - 0.4) * 0.045 * (1 - runBlend * 0.85) * strideYawScale + biteShakeYaw,
         -pelvisRoll * 0.72,
-        bendPoseBlend,
+        upperBiteBlend,
       );
       const idleBreathJaw = Math.max(0, Math.sin(elapsed * 1.6)) * 0.055 * (1 - moveBlend);
       const stompClack = Math.max(0, spineLag) * 0.12;
       this.setBonePose(
         'jaw',
-        -0.34 + 0.04 * runBlend + idleBreathJaw + stompClack,
+        biteJawOverride !== null
+          ? biteJawOverride
+          : -0.34 + 0.04 * runBlend + idleBreathJaw + stompClack,
         0,
         0,
-        blend,
+        state.biteActive ? fastBlend : blend,
       );
 
       // Tiny arms drop & follow-through heavily on every stomp impact
@@ -1457,7 +1511,11 @@ export class SmokeBeastRig {
           (state.action === 'leap_recover' ? -0.08 : 0);
       }
       const tailTurnYaw = tailTurnCoeffs[i] * this.tailTurnBend[i];
-      this.setBonePose(tailNames[i], tailPitch, tailTurnYaw + swish, 0, tailBlend);
+      const biteCounterWhip =
+        biteTailWhip !== 0
+          ? biteTailWhip * Math.cos(i * 0.42) * (0.14 + i * 0.04)
+          : 0;
+      this.setBonePose(tailNames[i], tailPitch, tailTurnYaw + swish + biteCounterWhip, 0, tailBlend);
     }
 
     // Update world matrices so hip positions reflect final pelvis pitch/roll/drop BEFORE Leg IK

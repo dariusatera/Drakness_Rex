@@ -167,6 +167,11 @@ export function TouchControls({
     <div
       data-testid="android-touch-controls"
       className="fixed inset-x-0 bottom-0 z-20 pointer-events-none flex items-end justify-between px-4 pb-4 sm:px-6 sm:pb-6"
+      style={{
+        paddingBottom: 'max(1rem, env(safe-area-inset-bottom))',
+        paddingLeft: 'max(1rem, env(safe-area-inset-left))',
+        paddingRight: 'max(1rem, env(safe-area-inset-right))',
+      }}
     >
       {/* Left Thumb: Virtual 360° Analog Joystick (Walk + Push Outer Ring to Run) */}
       <div className="pointer-events-auto touch-none flex flex-col items-center gap-1">
@@ -300,7 +305,7 @@ export function TouchControls({
                 ? 'MAX!'
                 : breathCharging
                   ? `${breathPct}%`
-                  : 'HOLD'}
+                  : 'BITE/HOLD'}
           </span>
         </button>
       </div>

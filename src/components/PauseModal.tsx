@@ -1,19 +1,26 @@
 import { DestructionStats, InputDevice } from '../game/types';
+import { FullscreenIcon } from './GameHud';
 
 interface PauseModalProps {
   destruction: DestructionStats;
   inputDevice: InputDevice;
+  isFullscreen: boolean;
+  fullscreenSupported: boolean;
   onResume: () => void;
   onReset: () => void;
   onTitle: () => void;
+  onToggleFullscreen: () => void;
 }
 
 export function PauseModal({
   destruction,
   inputDevice,
+  isFullscreen,
+  fullscreenSupported,
   onResume,
   onReset,
   onTitle,
+  onToggleFullscreen,
 }: PauseModalProps) {
   const isXbox = inputDevice === 'xbox';
   return (
@@ -24,9 +31,31 @@ export function PauseModal({
       aria-label="Game Paused"
     >
       <div className="w-full max-w-sm bg-[#141020] border-2 border-[#3d2f5e] p-6 pixel-box text-[#f6f1df]">
-        <h2 className="font-pixel text-2xl text-[#ffd93b] tracking-wider mb-4">
-          PAUSED
-        </h2>
+        <div className="flex items-center justify-between gap-2 mb-4">
+          <h2 className="font-pixel text-2xl text-[#ffd93b] tracking-wider">
+            PAUSED
+          </h2>
+          {fullscreenSupported && (
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleFullscreen();
+              }}
+              aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+              title={isFullscreen ? 'Exit Fullscreen [F]' : 'Fullscreen [F]'}
+              className={`pixel-btn flex items-center gap-1.5 px-2.5 py-1.5 border-2 font-pixel text-[10px] cursor-pointer touch-manipulation ${
+                isFullscreen
+                  ? 'bg-[#2a1d47] border-[#ffd93b] text-[#ffd93b]'
+                  : 'bg-[#1e1730] hover:bg-[#2a2042] border-[#3d2f5e] text-[#f5efdc]'
+              }`}
+            >
+              <FullscreenIcon active={isFullscreen} className="w-3.5 h-3.5" />
+              <span>{isFullscreen ? 'EXIT' : 'FULL'}</span>
+            </button>
+          )}
+        </div>
 
         <div className="grid grid-cols-3 gap-2 mb-6 bg-[#0d0a15] border border-[#2a2042] p-3 text-center">
           <div>

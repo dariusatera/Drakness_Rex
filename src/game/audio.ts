@@ -79,10 +79,32 @@ const WOOD_BREAK_KEYS: readonly SfxKey[] = [
   'wood_break_3',
 ];
 
+function createWarmSaturationCurve(drive = 1.65): Float32Array<ArrayBuffer> {
+  const n = 1024;
+  const curve = new Float32Array(new ArrayBuffer(n * 4));
+  const norm = Math.tanh(drive) || 1;
+  for (let i = 0; i < n; i++) {
+    const x = (i * 2) / (n - 1) - 1;
+    curve[i] = Math.tanh(x * drive) / norm;
+  }
+  return curve;
+}
+
+function jitter(value: number, pct = 0.06): number {
+  return value * (1 + (Math.random() * 2 - 1) * pct);
+}
+
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private sfxBus: GainNode | null = null;
+  private cleanBus: GainNode | null = null;
   private muted = false;
+
+  // Pre-generated reusable procedural buffers (initialized once on AudioContext creation)
+  private whiteNoiseBuffer: AudioBuffer | null = null;
+  private pinkNoiseBuffer: AudioBuffer | null = null;
+  private crackleBuffer: AudioBuffer | null = null;
 
   private rawBank: ArrayBuffer | null = null;
   private bankManifest: Partial<Record<SfxKey, BankEntry>> | null = null;
@@ -97,8 +119,7 @@ export class SoundEngine {
   private ambientGain: GainNode | null = null;
   private ambientTargetGain = 0;
 
-  // Sample-based CC0 smoky flamethrower Black Flame Breath state + pressurized gas-intake swell
-  private gasNoiseBuffer: AudioBuffer | null = null;
+  // Thunderous Black Flame Breath state (mobile + PC multi-band + CC0 samples)
   private chargeNodes: {
     crackleSrc: AudioBufferSourceNode;
     crackleFilter: BiquadFilterNode;
@@ -110,6 +131,7 @@ export class SoundEngine {
     gasFilter: BiquadFilterNode;
     gasGain: GainNode;
     subOsc: OscillatorNode;
+    harmOsc: OscillatorNode;
     subFilter: BiquadFilterNode;
     subGain: GainNode;
   } | null = null;
@@ -185,7 +207,7 @@ export class SoundEngine {
   }
 
   private ensureAmbientStarted(): void {
-    if (!this.ctx || !this.masterGain || this.ambientSource) return;
+    if (!this.ctx || !this.cleanBus || this.ambientSource) return;
     const buffer = this.decodedBuffers.get('smoke_ambient');
     if (!buffer) return;
 
@@ -202,7 +224,7 @@ export class SoundEngine {
     const gain = this.ctx.createGain();
     gain.gain.value = 0;
 
-    src.connect(lp).connect(gain).connect(this.masterGain);
+    src.connect(lp).connect(gain).connect(this.cleanBus);
     src.start();
     this.ambientSource = src;
     this.ambientGain = gain;
@@ -227,6 +249,11 @@ export class SoundEngine {
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
+    if (this.masterGain && this.ctx) {
+      const now = this.ctx.currentTime;
+      this.masterGain.gain.cancelScheduledValues(now);
+      this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.96, now, 0.02);
+    }
     if (muted) {
       this.stopBreathAudio();
       if (this.ambientGain && this.ctx) {
@@ -241,6 +268,59 @@ export class SoundEngine {
     return this.muted;
   }
 
+  private initProceduralBuffers(ctx: AudioContext): void {
+    const sr = ctx.sampleRate;
+    const len = sr * 2;
+
+    // 1. White Noise Buffer
+    const whiteBuf = ctx.createBuffer(1, len, sr);
+    const wData = whiteBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      wData[i] = Math.random() * 2 - 1;
+    }
+    this.whiteNoiseBuffer = whiteBuf;
+
+    // 2. Warm Pink/Brown Noise Buffer (Paul Kellet filter)
+    const pinkBuf = ctx.createBuffer(1, len, sr);
+    const pData = pinkBuf.getChannelData(0);
+    let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+    for (let i = 0; i < len; i++) {
+      const w = Math.random() * 2 - 1;
+      b0 = 0.99886 * b0 + w * 0.0555179;
+      b1 = 0.99332 * b1 + w * 0.0750759;
+      b2 = 0.96900 * b2 + w * 0.1538520;
+      b3 = 0.86650 * b3 + w * 0.3104856;
+      b4 = 0.55000 * b4 + w * 0.5329522;
+      b5 = -0.7616 * b5 - w * 0.0168980;
+      const pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.14;
+      b6 = w * 0.115926;
+      pData[i] = Math.max(-1, Math.min(1, pink));
+    }
+    this.pinkNoiseBuffer = pinkBuf;
+
+    // 3. Fiery Crackle Buffer (sparse randomized sharp micro-impulses)
+    const crackleBuf = ctx.createBuffer(1, len, sr);
+    const cData = crackleBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      const r = Math.random();
+      if (r < 0.0045) {
+        const sign = Math.random() < 0.5 ? 1 : -1;
+        const amp = 0.45 + Math.random() * 0.55;
+        const decayLen = 8 + Math.floor(Math.random() * 26);
+        for (let k = 0; k < decayLen && i + k < len; k++) {
+          const env = Math.exp(-k / (decayLen * 0.3));
+          cData[i + k] += sign * amp * env * (Math.random() * 0.7 + 0.3);
+        }
+      } else {
+        cData[i] += (Math.random() * 2 - 1) * 0.018;
+      }
+    }
+    for (let i = 0; i < len; i++) {
+      cData[i] = Math.max(-1, Math.min(1, cData[i]));
+    }
+    this.crackleBuffer = crackleBuf;
+  }
+
   public unlock(): void {
     if (typeof window === 'undefined') return;
     if (!this.ctx) {
@@ -250,17 +330,32 @@ export class SoundEngine {
       if (!AudioCtx) return;
       this.ctx = new AudioCtx();
 
-      // Clean master compressor keeps simultaneous heavy stomps/slams/poles punchy with zero clipping
+      // Master Mastering Bus:
+      // sfxBus -> warm tanh soft-clip saturation -> DynamicsCompressor -> masterGain -> destination
+      const shaper = this.ctx.createWaveShaper();
+      shaper.curve = createWarmSaturationCurve(1.65);
+      shaper.oversample = '2x';
+
       const compressor = this.ctx.createDynamicsCompressor();
-      compressor.threshold.value = -10;
-      compressor.knee.value = 12;
-      compressor.ratio.value = 8;
+      compressor.threshold.value = -14;
+      compressor.knee.value = 18;
+      compressor.ratio.value = 6;
       compressor.attack.value = 0.003;
-      compressor.release.value = 0.14;
+      compressor.release.value = 0.18;
 
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = 0.96;
-      this.masterGain.connect(compressor).connect(this.ctx.destination);
+      this.masterGain.gain.value = this.muted ? 0 : 0.96;
+
+      this.sfxBus = this.ctx.createGain();
+      this.sfxBus.gain.value = 1.0;
+      this.sfxBus.connect(shaper).connect(compressor).connect(this.masterGain).connect(this.ctx.destination);
+
+      // Clean bus bypasses saturation for ambient bed & delicate rustles while staying inside master compressor
+      this.cleanBus = this.ctx.createGain();
+      this.cleanBus.gain.value = 1.0;
+      this.cleanBus.connect(compressor);
+
+      this.initProceduralBuffers(this.ctx);
     }
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
@@ -318,7 +413,7 @@ export class SoundEngine {
       node = lp;
     }
 
-    node.connect(gain).connect(this.masterGain);
+    node.connect(gain).connect(this.cleanBus ?? this.masterGain);
 
     const offset = opts.offsetSec ?? 0;
     const playDur = opts.durationSec;
@@ -390,63 +485,391 @@ export class SoundEngine {
   }
 
   public playLeapStart(): void {
-    if (!this.ready()) return;
+    const ctx = this.ready();
+    if (!ctx || !this.sfxBus) return;
+    const now = ctx.currentTime;
+
+    // Pressurized burning whoosh (240 -> 1400 Hz bandpass pink noise over 0.28s)
+    if (this.pinkNoiseBuffer) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.pinkNoiseBuffer;
+      src.loop = true;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(jitter(240), now);
+      bp.frequency.exponentialRampToValueAtTime(jitter(1400), now + 0.28);
+      bp.Q.value = 2.0;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.52, now + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+      src.connect(bp).connect(g).connect(this.sfxBus);
+      src.start(now);
+      src.stop(now + 0.36);
+    }
+
+    // Rising low hum (70 -> 160 Hz)
+    const hum = ctx.createOscillator();
+    hum.type = 'triangle';
+    hum.frequency.setValueAtTime(jitter(70), now);
+    hum.frequency.exponentialRampToValueAtTime(jitter(160), now + 0.28);
+    const humG = ctx.createGain();
+    humG.gain.setValueAtTime(0.001, now);
+    humG.gain.linearRampToValueAtTime(0.32, now + 0.04);
+    humG.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+    hum.connect(humG).connect(this.sfxBus);
+    hum.start(now);
+    hum.stop(now + 0.34);
+
+    // Subtle CC0 creature grunt & smoky lift
     this.playSample('leap_smoke', {
-      gain: 0.72,
-      playbackRate: 1.15,
-      durationSec: 1.15,
-      fadeOutSec: 0.28,
-      lowpassHz: 2400,
+      gain: 0.45,
+      playbackRate: jitter(1.15),
+      durationSec: 0.75,
+      fadeOutSec: 0.24,
+      lowpassHz: 2200,
     });
     this.playSample('leap_grunt', {
-      gain: 0.58,
-      playbackRate: 0.82,
+      gain: 0.42,
+      playbackRate: jitter(0.82),
       delaySec: 0.02,
-      lowpassHz: 1800,
+      lowpassHz: 1700,
     });
   }
 
   public playMeteorSlam(): void {
-    if (!this.ready()) return;
-    this.playSample('slam_boom', {
-      gain: 0.9,
-      playbackRate: 0.84,
-      lowpassHz: 1300,
-    });
+    const ctx = this.ready();
+    if (!ctx || !this.sfxBus) return;
+    const now = ctx.currentTime;
+
+    // Layer 1: Mobile-Punching Crack (0-50ms) — distorted high-energy transient boosted 1.4-3.8 kHz
+    if (this.whiteNoiseBuffer) {
+      const crack = ctx.createBufferSource();
+      crack.buffer = this.whiteNoiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(jitter(2450), now);
+      bp.Q.value = 1.1;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.95, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+      crack.connect(bp).connect(g).connect(this.sfxBus);
+      crack.start(now, Math.random() * 0.8);
+      crack.stop(now + 0.075);
+    }
+
+    // Layer 2a: PC Sub Earthshaker Bass (95 -> 28 Hz sine over 0.70s)
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(jitter(95), now);
+    sub.frequency.exponentialRampToValueAtTime(28, now + 0.7);
+    const subG = ctx.createGain();
+    subG.gain.setValueAtTime(0.85, now);
+    subG.gain.exponentialRampToValueAtTime(0.001, now + 0.78);
+    sub.connect(subG).connect(this.sfxBus);
+    sub.start(now);
+    sub.stop(now + 0.8);
+
+    // Layer 2b: Mobile Harmonic Earthshaker Punch (saturated triangle/saw 240 -> 70 Hz over 0.42s, LP 650 Hz)
+    const mobPunch = ctx.createOscillator();
+    mobPunch.type = 'sawtooth';
+    mobPunch.frequency.setValueAtTime(jitter(240), now);
+    mobPunch.frequency.exponentialRampToValueAtTime(70, now + 0.42);
+    const mobTri = ctx.createOscillator();
+    mobTri.type = 'triangle';
+    mobTri.frequency.setValueAtTime(jitter(200), now);
+    mobTri.frequency.exponentialRampToValueAtTime(62, now + 0.42);
+    const mobLp = ctx.createBiquadFilter();
+    mobLp.type = 'lowpass';
+    mobLp.frequency.setValueAtTime(650, now);
+    mobLp.frequency.linearRampToValueAtTime(220, now + 0.45);
+    const mobG = ctx.createGain();
+    mobG.gain.setValueAtTime(0.75, now);
+    mobG.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+    mobPunch.connect(mobLp);
+    mobTri.connect(mobLp);
+    mobLp.connect(mobG).connect(this.sfxBus);
+    mobPunch.start(now);
+    mobTri.start(now);
+    mobPunch.stop(now + 0.5);
+    mobTri.stop(now + 0.5);
+
+    // Layer 3: Blazing Inferno Shockwave Roar (0.0-1.5s, pink noise swept 2800 -> 160 Hz Q 2.5 + mid growl)
+    if (this.pinkNoiseBuffer) {
+      const roar = ctx.createBufferSource();
+      roar.buffer = this.pinkNoiseBuffer;
+      roar.loop = true;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(jitter(2800), now);
+      lp.frequency.exponentialRampToValueAtTime(160, now + 1.45);
+      lp.Q.value = 2.5;
+      const rG = ctx.createGain();
+      rG.gain.setValueAtTime(0.001, now);
+      rG.gain.linearRampToValueAtTime(0.82, now + 0.02);
+      rG.gain.exponentialRampToValueAtTime(0.001, now + 1.5);
+      roar.connect(lp).connect(rG).connect(this.sfxBus);
+      roar.start(now, Math.random() * 0.6);
+      roar.stop(now + 1.52);
+
+      // Fiery mid-range growl (350-1100 Hz)
+      const growl = ctx.createBufferSource();
+      growl.buffer = this.pinkNoiseBuffer;
+      growl.loop = true;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(jitter(820), now);
+      bp.frequency.exponentialRampToValueAtTime(340, now + 1.1);
+      bp.Q.value = 1.6;
+      const gG = ctx.createGain();
+      gG.gain.setValueAtTime(0.55, now);
+      gG.gain.exponentialRampToValueAtTime(0.001, now + 1.18);
+      growl.connect(bp).connect(gG).connect(this.sfxBus);
+      growl.start(now, Math.random() * 0.6);
+      growl.stop(now + 1.2);
+    }
+
+    // Layer 4: Burning Debris & Ember Crackle Tail (0.08-1.4s — 12 staggered crackle bursts + rocky thuds)
+    if (this.crackleBuffer) {
+      for (let i = 0; i < 12; i++) {
+        const t = now + 0.08 + i * 0.1 + Math.random() * 0.07;
+        const cSrc = ctx.createBufferSource();
+        cSrc.buffer = this.crackleBuffer;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = 1800 + Math.random() * 3700;
+        bp.Q.value = 1.4;
+        const cG = ctx.createGain();
+        const peak = (0.36 + Math.random() * 0.25) * (1 - i / 14);
+        cG.gain.setValueAtTime(peak, t);
+        cG.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+        cSrc.connect(bp).connect(cG).connect(this.sfxBus);
+        cSrc.start(t, Math.random() * 1.5);
+        cSrc.stop(t + 0.16);
+      }
+    }
+    for (let i = 0; i < 3; i++) {
+      const t = now + 0.16 + i * 0.14 + Math.random() * 0.05;
+      const rock = ctx.createOscillator();
+      rock.type = 'triangle';
+      rock.frequency.setValueAtTime(115 + Math.random() * 35, t);
+      rock.frequency.exponentialRampToValueAtTime(42, t + 0.12);
+      const rG = ctx.createGain();
+      rG.gain.setValueAtTime(0.28 - i * 0.06, t);
+      rG.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      rock.connect(rG).connect(this.sfxBus);
+      rock.start(t);
+      rock.stop(t + 0.15);
+    }
+
+    // Layered CC0 roar & smoke bomb for kaiju authenticity
     this.playSample('smoke_bomb', {
-      gain: 0.82,
-      playbackRate: 0.92,
-      durationSec: 1.5,
+      gain: 0.45,
+      playbackRate: jitter(0.92),
+      durationSec: 1.25,
       fadeOutSec: 0.3,
       lowpassHz: 2200,
     });
     this.playSample('slam_roar', {
-      gain: 0.68,
-      playbackRate: 0.82,
+      gain: 0.52,
+      playbackRate: jitter(0.82),
       delaySec: 0.04,
       lowpassHz: 2200,
     });
   }
 
   public playSmokeSlash(): void {
-    if (!this.ready()) return;
+    const ctx = this.ready();
+    if (!ctx || !this.sfxBus) return;
+    const now = ctx.currentTime;
+
+    // Enton: Kagutsuchi — Razor-sharp dark flame-blade slice + searing Amaterasu black-fire blaze!
+    // 1. Sharp metallic/ethereal flame-blade cut ("SHING-SWOOSH")
+    const blade = ctx.createOscillator();
+    blade.type = 'sawtooth';
+    blade.frequency.setValueAtTime(jitter(1480), now);
+    blade.frequency.exponentialRampToValueAtTime(jitter(390), now + 0.16);
+    const bladeBp = ctx.createBiquadFilter();
+    bladeBp.type = 'bandpass';
+    bladeBp.frequency.setValueAtTime(jitter(2600), now);
+    bladeBp.frequency.exponentialRampToValueAtTime(950, now + 0.18);
+    bladeBp.Q.value = 4.2;
+    const bladeG = ctx.createGain();
+    bladeG.gain.setValueAtTime(0.001, now);
+    bladeG.gain.linearRampToValueAtTime(0.46, now + 0.012);
+    bladeG.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    blade.connect(bladeBp).connect(bladeG).connect(this.sfxBus);
+    blade.start(now);
+    blade.stop(now + 0.22);
+
+    // High-pressure razor air-tear sweep (380 -> 4200 -> 680 Hz, high-Q blade whistle)
+    if (this.pinkNoiseBuffer) {
+      const slice = ctx.createBufferSource();
+      slice.buffer = this.pinkNoiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(jitter(380), now);
+      bp.frequency.exponentialRampToValueAtTime(jitter(4200), now + 0.085);
+      bp.frequency.exponentialRampToValueAtTime(jitter(680), now + 0.3);
+      bp.Q.value = 3.6;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.88, now + 0.025);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+      slice.connect(bp).connect(g).connect(this.sfxBus);
+      slice.start(now, Math.random() * 0.8);
+      slice.stop(now + 0.36);
+    }
+
+    // 2. Dark abyssal ignition punch (saturated sub-mid drop 185 -> 48 Hz)
+    const punch = ctx.createOscillator();
+    punch.type = 'triangle';
+    punch.frequency.setValueAtTime(jitter(185), now);
+    punch.frequency.exponentialRampToValueAtTime(48, now + 0.24);
+    const pLp = ctx.createBiquadFilter();
+    pLp.type = 'lowpass';
+    pLp.frequency.value = 520;
+    const pG = ctx.createGain();
+    pG.gain.setValueAtTime(0.62, now);
+    pG.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    punch.connect(pLp).connect(pG).connect(this.sfxBus);
+    punch.start(now);
+    punch.stop(now + 0.3);
+
+    // 3. Instant Amaterasu black-fire flare + eerie dark whoosh (real CC0 samples)
+    this.playSample('breath_ignite', {
+      gain: 0.62,
+      playbackRate: jitter(1.24),
+      durationSec: 0.42,
+      fadeOutSec: 0.16,
+      highpassHz: 180,
+      lowpassHz: 3400,
+    });
     this.playSample('slash_smoke', {
-      gain: 0.82,
-      playbackRate: 0.92 + Math.random() * 0.14,
-      lowpassHz: 2800,
+      gain: 0.56,
+      playbackRate: jitter(1.12),
+      lowpassHz: 2600,
+      durationSec: 0.52,
+      fadeOutSec: 0.18,
     });
-    this.playSample('smoke_poof', {
-      gain: 0.42,
-      playbackRate: 0.88 + Math.random() * 0.16,
-      delaySec: 0.02,
-      lowpassHz: 2000,
+
+    // 4. Lingering searing black-flame crackle tail (0.04-0.62s)
+    const crackleBuf = this.decodedBuffers.get('breath_crackle') ?? this.crackleBuffer;
+    if (crackleBuf) {
+      const tail = ctx.createBufferSource();
+      tail.buffer = crackleBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(jitter(3600), now + 0.04);
+      bp.frequency.exponentialRampToValueAtTime(1400, now + 0.62);
+      bp.Q.value = 1.1;
+      const tG = ctx.createGain();
+      tG.gain.setValueAtTime(0.001, now + 0.04);
+      tG.gain.linearRampToValueAtTime(0.54, now + 0.08);
+      tG.gain.exponentialRampToValueAtTime(0.001, now + 0.62);
+      tail.connect(bp).connect(tG).connect(this.sfxBus);
+      tail.start(now + 0.04, Math.random() * 0.8);
+      tail.stop(now + 0.65);
+    }
+  }
+
+  public playBite(): void {
+    const ctx = this.ready();
+    if (!ctx || !this.sfxBus) return;
+    const now = ctx.currentTime;
+
+    // 1. Vicious Jaw Snap Clack (0-45ms): sharp 1.8-4.8 kHz transient + bone click 900 -> 220 Hz in 35ms
+    if (this.whiteNoiseBuffer) {
+      const clack = ctx.createBufferSource();
+      clack.buffer = this.whiteNoiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = jitter(3100);
+      bp.Q.value = 1.2;
+      const cG = ctx.createGain();
+      cG.gain.setValueAtTime(0.92, now);
+      cG.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+      clack.connect(bp).connect(cG).connect(this.sfxBus);
+      clack.start(now, Math.random() * 0.8);
+      clack.stop(now + 0.055);
+    }
+
+    const bone = ctx.createOscillator();
+    bone.type = 'triangle';
+    bone.frequency.setValueAtTime(jitter(900), now);
+    bone.frequency.exponentialRampToValueAtTime(220, now + 0.035);
+    const bG = ctx.createGain();
+    bG.gain.setValueAtTime(0.78, now);
+    bG.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+    bone.connect(bG).connect(this.sfxBus);
+    bone.start(now);
+    bone.stop(now + 0.05);
+
+    // 2. Guttural Predator Bark/Growl (0-220ms): saturated saw/tri 175 -> 62 Hz (550 Hz LP) + smoky exhale
+    const growlSaw = ctx.createOscillator();
+    growlSaw.type = 'sawtooth';
+    growlSaw.frequency.setValueAtTime(jitter(175), now);
+    growlSaw.frequency.exponentialRampToValueAtTime(62, now + 0.21);
+    const growlTri = ctx.createOscillator();
+    growlTri.type = 'triangle';
+    growlTri.frequency.setValueAtTime(jitter(155), now);
+    growlTri.frequency.exponentialRampToValueAtTime(56, now + 0.21);
+    const gLp = ctx.createBiquadFilter();
+    gLp.type = 'lowpass';
+    gLp.frequency.value = 550;
+    const gG = ctx.createGain();
+    gG.gain.setValueAtTime(0.68, now);
+    gG.gain.exponentialRampToValueAtTime(0.001, now + 0.23);
+    growlSaw.connect(gLp);
+    growlTri.connect(gLp);
+    gLp.connect(gG).connect(this.sfxBus);
+    growlSaw.start(now);
+    growlTri.start(now);
+    growlSaw.stop(now + 0.25);
+    growlTri.stop(now + 0.25);
+
+    if (this.pinkNoiseBuffer) {
+      const puff = ctx.createBufferSource();
+      puff.buffer = this.pinkNoiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(jitter(400), now);
+      bp.frequency.exponentialRampToValueAtTime(jitter(1200), now + 0.16);
+      bp.Q.value = 1.5;
+      const pG = ctx.createGain();
+      pG.gain.setValueAtTime(0.45, now);
+      pG.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+      puff.connect(bp).connect(pG).connect(this.sfxBus);
+      puff.start(now, Math.random() * 0.8);
+      puff.stop(now + 0.22);
+    }
+  }
+
+  public playBiteCrunch(): void {
+    const ctx = this.ready();
+    if (!ctx || !this.sfxBus || !this.passCooldown('bite_crunch', 50)) return;
+    const now = ctx.currentTime;
+
+    // Extra splintering debris crunch accent on prop hit
+    const key = WOOD_BREAK_KEYS[Math.floor(Math.random() * WOOD_BREAK_KEYS.length)];
+    this.playSample(key, {
+      gain: 0.72,
+      playbackRate: jitter(1.05, 0.1),
     });
-    this.playSample('slash_snarl', {
-      gain: 0.54,
-      playbackRate: 0.84 + Math.random() * 0.12,
-      delaySec: 0.015,
-      lowpassHz: 2100,
-    });
+    if (this.crackleBuffer) {
+      const cr = ctx.createBufferSource();
+      cr.buffer = this.crackleBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = jitter(2200);
+      bp.Q.value = 1.2;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.62, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+      cr.connect(bp).connect(g).connect(this.sfxBus);
+      cr.start(now, Math.random() * 1.2);
+      cr.stop(now + 0.16);
+    }
   }
 
   public playCometDash(): void {
@@ -486,7 +909,7 @@ export class SoundEngine {
   }
 
   public playWoodBreak(): void {
-    if (!this.ready() || !this.passCooldown('wood', 45)) return;
+    if (!this.ready() || !this.passCooldown('wood', 50)) return;
     const key = WOOD_BREAK_KEYS[Math.floor(Math.random() * WOOD_BREAK_KEYS.length)];
     this.playSample(key, {
       gain: 0.68,
@@ -503,81 +926,70 @@ export class SoundEngine {
     });
   }
 
-  private getGasNoiseBuffer(ctx: AudioContext): AudioBuffer {
-    if (this.gasNoiseBuffer && this.gasNoiseBuffer.sampleRate === ctx.sampleRate) {
-      return this.gasNoiseBuffer;
-    }
-    const len = ctx.sampleRate * 2;
-    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-    const data = buf.getChannelData(0);
-    let last = 0;
-    for (let i = 0; i < len; i++) {
-      // Soft brown/pink-weighted noise for warm gas intake turbulence (never harsh static)
-      const white = Math.random() * 2 - 1;
-      last = (last + 0.08 * white) / 1.08;
-      data[i] = Math.max(-1, Math.min(1, last * 3.5));
-    }
-    this.gasNoiseBuffer = buf;
-    return buf;
-  }
-
   public startBreathCharge(): void {
     const ctx = this.ready();
-    if (!ctx || !this.masterGain) return;
+    if (!ctx || !this.sfxBus) return;
     this.stopBreathAudio();
     this.fullChargeChimePlayed = false;
 
     const now = ctx.currentTime;
-    const crackleBuf = this.decodedBuffers.get('breath_crackle');
+    const crackleBuf = this.decodedBuffers.get('breath_crackle') ?? this.crackleBuffer;
     const smokeBuf = this.decodedBuffers.get('smoke_ambient');
 
-    // Warm sub-bass throat pressure sine (NO harsh sawtooth buzz)
+    // Deep pressurized furnace rumble (65 Hz sub + 135 Hz mobile harmonic for phone speaker clarity)
     const subOsc = ctx.createOscillator();
     subOsc.type = 'sine';
-    subOsc.frequency.setValueAtTime(52, now);
+    subOsc.frequency.setValueAtTime(65, now);
+
+    const harmOsc = ctx.createOscillator();
+    harmOsc.type = 'triangle';
+    harmOsc.frequency.setValueAtTime(135, now);
 
     const subFilter = ctx.createBiquadFilter();
     subFilter.type = 'lowpass';
-    subFilter.frequency.value = 220;
+    subFilter.frequency.setValueAtTime(280, now);
 
     const subGain = ctx.createGain();
     subGain.gain.setValueAtTime(0.001, now);
-    subGain.gain.linearRampToValueAtTime(0.09, now + 0.05);
-    subOsc.connect(subFilter).connect(subGain).connect(this.masterGain);
+    subGain.gain.linearRampToValueAtTime(0.14, now + 0.05);
+    subOsc.connect(subFilter);
+    harmOsc.connect(subFilter);
+    subFilter.connect(subGain).connect(this.sfxBus);
     subOsc.start(now);
+    harmOsc.start(now);
 
-    // Warm pressurized gas-intake swell (brown-weighted bandpass sweeping 180 -> 880 Hz)
+    // Warm pressurized gas-intake swell (pink noise bandpass sweeping 180 -> 960 Hz)
     const gasSrc = ctx.createBufferSource();
-    gasSrc.buffer = this.getGasNoiseBuffer(ctx);
+    if (this.pinkNoiseBuffer) gasSrc.buffer = this.pinkNoiseBuffer;
     gasSrc.loop = true;
 
     const gasFilter = ctx.createBiquadFilter();
     gasFilter.type = 'bandpass';
     gasFilter.frequency.setValueAtTime(180, now);
-    gasFilter.Q.value = 2.2;
+    gasFilter.Q.value = 2.0;
 
     const gasGain = ctx.createGain();
     gasGain.gain.setValueAtTime(0.001, now);
-    gasGain.gain.linearRampToValueAtTime(0.11, now + 0.06);
-    gasSrc.connect(gasFilter).connect(gasGain).connect(this.masterGain);
-    gasSrc.start(now);
+    gasGain.gain.linearRampToValueAtTime(this.pinkNoiseBuffer ? 0.14 : 0.001, now + 0.06);
+    gasSrc.connect(gasFilter).connect(gasGain).connect(this.sfxBus);
+    if (this.pinkNoiseBuffer) gasSrc.start(now);
 
-    // Loop real CC0 crackling smoky fire drawing inward
+    // Loop sizzling fire crackle rising in brightness
     const crackleSrc = ctx.createBufferSource();
     if (crackleBuf) crackleSrc.buffer = crackleBuf;
     crackleSrc.loop = true;
 
     const crackleFilter = ctx.createBiquadFilter();
     crackleFilter.type = 'lowpass';
-    crackleFilter.frequency.setValueAtTime(450, now);
+    crackleFilter.frequency.setValueAtTime(520, now);
 
     const crackleGain = ctx.createGain();
     crackleGain.gain.setValueAtTime(0.001, now);
-    crackleGain.gain.linearRampToValueAtTime(crackleBuf ? 0.08 : 0.001, now + 0.05);
-    crackleSrc.connect(crackleFilter).connect(crackleGain).connect(this.masterGain);
+    crackleGain.gain.linearRampToValueAtTime(crackleBuf ? 0.1 : 0.001, now + 0.05);
+    crackleSrc.connect(crackleFilter).connect(crackleGain).connect(this.sfxBus);
     if (crackleBuf) crackleSrc.start(now);
 
-    // Loop real CC0 dark smoky ambient rush accelerating inward
+    // Loop CC0 dark smoky ambient rush accelerating inward
     const smokeSrc = ctx.createBufferSource();
     if (smokeBuf) smokeSrc.buffer = smokeBuf;
     smokeSrc.loop = true;
@@ -589,8 +1001,8 @@ export class SoundEngine {
 
     const smokeGain = ctx.createGain();
     smokeGain.gain.setValueAtTime(0.001, now);
-    smokeGain.gain.linearRampToValueAtTime(smokeBuf ? 0.08 : 0.001, now + 0.05);
-    smokeSrc.connect(smokeFilter).connect(smokeGain).connect(this.masterGain);
+    smokeGain.gain.linearRampToValueAtTime(smokeBuf ? 0.09 : 0.001, now + 0.05);
+    smokeSrc.connect(smokeFilter).connect(smokeGain).connect(this.cleanBus ?? this.sfxBus);
     if (smokeBuf) smokeSrc.start(now);
 
     this.chargeNodes = {
@@ -604,6 +1016,7 @@ export class SoundEngine {
       gasFilter,
       gasGain,
       subOsc,
+      harmOsc,
       subFilter,
       subGain,
     };
@@ -616,36 +1029,50 @@ export class SoundEngine {
     const now = ctx.currentTime;
     const n = this.chargeNodes;
 
-    n.subOsc.frequency.setTargetAtTime(52 + c * 58, now, 0.04);
-    n.subGain.gain.setTargetAtTime(0.09 + c * 0.13, now, 0.04);
+    n.subOsc.frequency.setTargetAtTime(65 + c * 52, now, 0.04);
+    n.harmOsc.frequency.setTargetAtTime(135 + c * 115, now, 0.04);
+    n.subFilter.frequency.setTargetAtTime(280 + c * 320, now, 0.04);
+    n.subGain.gain.setTargetAtTime(0.14 + c * 0.16, now, 0.04);
 
-    n.gasFilter.frequency.setTargetAtTime(180 + c * 700, now, 0.04);
-    n.gasGain.gain.setTargetAtTime(0.11 + c * 0.22, now, 0.04);
-
+    if (n.gasSrc.buffer) {
+      n.gasFilter.frequency.setTargetAtTime(180 + c * 780, now, 0.04);
+      n.gasGain.gain.setTargetAtTime(0.14 + c * 0.24, now, 0.04);
+    }
     if (n.crackleSrc.buffer) {
-      n.crackleFilter.frequency.setTargetAtTime(450 + c * 2050, now, 0.04);
-      n.crackleGain.gain.setTargetAtTime(0.08 + c * 0.26, now, 0.04);
+      n.crackleFilter.frequency.setTargetAtTime(520 + c * 2400, now, 0.04);
+      n.crackleGain.gain.setTargetAtTime(0.1 + c * 0.28, now, 0.04);
     }
     if (n.smokeSrc.buffer) {
       n.smokeFilter.frequency.setTargetAtTime(320 + c * 980, now, 0.04);
       n.smokeSrc.playbackRate.setTargetAtTime(0.85 + c * 0.4, now, 0.04);
-      n.smokeGain.gain.setTargetAtTime(0.08 + c * 0.24, now, 0.04);
+      n.smokeGain.gain.setTargetAtTime(0.09 + c * 0.24, now, 0.04);
     }
 
-    if (c >= 0.95 && !this.fullChargeChimePlayed && this.masterGain) {
+    if (c >= 0.95 && !this.fullChargeChimePlayed && this.sfxBus) {
       this.fullChargeChimePlayed = true;
-      // Warm resonant ready thrum + soft smoky puff vent at full charge
-      const pulse = ctx.createOscillator();
-      pulse.type = 'triangle';
-      pulse.frequency.setValueAtTime(165, now);
-      pulse.frequency.exponentialRampToValueAtTime(240, now + 0.16);
+      // Sharp molten thump-chime accent at 100% full charge
+      const thump = ctx.createOscillator();
+      thump.type = 'triangle';
+      thump.frequency.setValueAtTime(190, now);
+      thump.frequency.exponentialRampToValueAtTime(75, now + 0.14);
+      const tG = ctx.createGain();
+      tG.gain.setValueAtTime(0.32, now);
+      tG.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+      thump.connect(tG).connect(this.sfxBus);
+      thump.start(now);
+      thump.stop(now + 0.2);
+
+      const chime = ctx.createOscillator();
+      chime.type = 'triangle';
+      chime.frequency.setValueAtTime(330, now);
+      chime.frequency.exponentialRampToValueAtTime(660, now + 0.14);
       const pulseGain = ctx.createGain();
       pulseGain.gain.setValueAtTime(0.001, now);
-      pulseGain.gain.linearRampToValueAtTime(0.2, now + 0.02);
+      pulseGain.gain.linearRampToValueAtTime(0.22, now + 0.015);
       pulseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
-      pulse.connect(pulseGain).connect(this.masterGain);
-      pulse.start(now);
-      pulse.stop(now + 0.28);
+      chime.connect(pulseGain).connect(this.sfxBus);
+      chime.start(now);
+      chime.stop(now + 0.28);
 
       this.playSample('smoke_puff', {
         gain: 0.22,
@@ -657,47 +1084,63 @@ export class SoundEngine {
 
   public playBreathFire(power: number, durationSec: number, fullCharge: boolean): void {
     const ctx = this.ready();
-    if (!ctx || !this.masterGain) return;
+    if (!ctx || !this.sfxBus) return;
     this.stopBreathAudio();
 
     const p = Math.max(0.15, Math.min(1, power));
     const dur = Math.max(0.2, durationSec);
     const now = ctx.currentTime;
 
-    // Layer 1: Pressurized smoky fire ignition blast + warm sub-bass thump
+    // Layer 1: Explosive flamethrower WHOOSH-BOOM (PC sub + Mobile 200->65 Hz harmonic punch + CC0 ignite)
     const igniteVoice = this.playSample('breath_ignite', {
-      gain: fullCharge ? 0.88 : 0.52 + p * 0.28,
-      playbackRate: 0.92 + (1 - p) * 0.1,
+      gain: fullCharge ? 0.85 : 0.52 + p * 0.28,
+      playbackRate: jitter(0.92 + (1 - p) * 0.1),
       lowpassHz: 2800,
     });
     if (igniteVoice) this.fireVoices.push(igniteVoice);
 
     const poofVoice = this.playSample('smoke_poof', {
-      gain: fullCharge ? 0.58 : 0.34 + p * 0.18,
-      playbackRate: 0.8,
+      gain: fullCharge ? 0.55 : 0.34 + p * 0.18,
+      playbackRate: jitter(0.8),
       lowpassHz: 1700,
     });
     if (poofVoice) this.fireVoices.push(poofVoice);
 
+    // PC sub drop (115 -> 32 Hz)
     const boom = ctx.createOscillator();
     boom.type = 'sine';
-    boom.frequency.setValueAtTime(fullCharge ? 122 : 115, now);
-    boom.frequency.exponentialRampToValueAtTime(32, now + 0.22);
+    boom.frequency.setValueAtTime(jitter(fullCharge ? 120 : 110), now);
+    boom.frequency.exponentialRampToValueAtTime(32, now + 0.26);
     const boomGain = ctx.createGain();
-    boomGain.gain.setValueAtTime(fullCharge ? 0.44 : 0.24 + p * 0.14, now);
-    boomGain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
-    boom.connect(boomGain).connect(this.masterGain);
+    boomGain.gain.setValueAtTime(fullCharge ? 0.56 : 0.32 + p * 0.18, now);
+    boomGain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+    boom.connect(boomGain).connect(this.sfxBus);
     boom.start(now);
-    boom.stop(now + 0.28);
+    boom.stop(now + 0.32);
 
-    // Layer 2: Sustained burning flamethrower roar (sweeps darker into thick burning smoke!)
+    // Mobile harmonic punch (200 -> 65 Hz saturated triangle through 650 Hz LP)
+    const mobBoom = ctx.createOscillator();
+    mobBoom.type = 'triangle';
+    mobBoom.frequency.setValueAtTime(jitter(200), now);
+    mobBoom.frequency.exponentialRampToValueAtTime(65, now + 0.24);
+    const mobLp = ctx.createBiquadFilter();
+    mobLp.type = 'lowpass';
+    mobLp.frequency.value = 650;
+    const mobG = ctx.createGain();
+    mobG.gain.setValueAtTime(fullCharge ? 0.58 : 0.34 + p * 0.2, now);
+    mobG.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    mobBoom.connect(mobLp).connect(mobG).connect(this.sfxBus);
+    mobBoom.start(now);
+    mobBoom.stop(now + 0.3);
+
+    // Layer 2: Sustained burning flamethrower roar (CC0 sample + fiery mid-body pink noise bed)
     const flameBuf = this.decodedBuffers.get('breath_flamethrower');
     if (flameBuf) {
       const fDur = dur + 0.16;
       const src = ctx.createBufferSource();
       src.buffer = flameBuf;
       src.loop = true;
-      src.playbackRate.value = 0.92 + p * 0.1;
+      src.playbackRate.value = jitter(0.92 + p * 0.1);
 
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
@@ -705,46 +1148,69 @@ export class SoundEngine {
       lp.frequency.linearRampToValueAtTime(850, now + fDur);
 
       const gain = ctx.createGain();
-      const peak = fullCharge ? 0.88 : 0.54 + p * 0.28;
+      const peak = fullCharge ? 0.85 : 0.52 + p * 0.28;
       gain.gain.setValueAtTime(0.001, now);
       gain.gain.linearRampToValueAtTime(peak, now + 0.025);
       gain.gain.setValueAtTime(peak * 0.92, now + Math.max(0.05, fDur - 0.24));
       gain.gain.linearRampToValueAtTime(0.001, now + fDur);
 
-      src.connect(lp).connect(gain).connect(this.masterGain);
+      src.connect(lp).connect(gain).connect(this.sfxBus);
       src.start(now);
       src.stop(now + fDur + 0.03);
       this.fireVoices.push({ src, gain });
     }
 
+    // Fiery mid-body burning-oil roar (ensures thick mobile presence even before/without sample)
+    if (this.pinkNoiseBuffer) {
+      const jDur = dur + 0.14;
+      const jet = ctx.createBufferSource();
+      jet.buffer = this.pinkNoiseBuffer;
+      jet.loop = true;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(jitter(950 + p * 450), now);
+      bp.frequency.linearRampToValueAtTime(360, now + jDur);
+      bp.Q.value = 1.3;
+      const jG = ctx.createGain();
+      const jPeak = fullCharge ? 0.42 : 0.24 + p * 0.15;
+      jG.gain.setValueAtTime(0.001, now);
+      jG.gain.linearRampToValueAtTime(jPeak, now + 0.03);
+      jG.gain.setValueAtTime(jPeak * 0.88, now + Math.max(0.06, jDur - 0.22));
+      jG.gain.linearRampToValueAtTime(0.001, now + jDur);
+      jet.connect(bp).connect(jG).connect(this.sfxBus);
+      jet.start(now, Math.random() * 0.6);
+      jet.stop(now + jDur + 0.03);
+      this.fireVoices.push({ src: jet, gain: jG });
+    }
+
     // Layer 3: Crackling burning embers trailing past cutoff + smoky wind rush + T-Rex throat roar
-    const crackleBuf = this.decodedBuffers.get('breath_crackle');
+    const crackleBuf = this.decodedBuffers.get('breath_crackle') ?? this.crackleBuffer;
     if (crackleBuf) {
-      const cDur = dur + 0.28;
+      const cDur = dur + 0.3;
       const src = ctx.createBufferSource();
       src.buffer = crackleBuf;
       src.loop = true;
 
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
-      lp.frequency.value = 2400;
+      lp.frequency.value = 2800;
 
       const gain = ctx.createGain();
-      const peak = fullCharge ? 0.46 : 0.28 + p * 0.14;
+      const peak = fullCharge ? 0.48 : 0.3 + p * 0.15;
       gain.gain.setValueAtTime(0.001, now);
       gain.gain.linearRampToValueAtTime(peak, now + 0.03);
       gain.gain.setValueAtTime(peak * 0.88, now + Math.max(0.06, cDur - 0.3));
       gain.gain.linearRampToValueAtTime(0.001, now + cDur);
 
-      src.connect(lp).connect(gain).connect(this.masterGain);
+      src.connect(lp).connect(gain).connect(this.sfxBus);
       src.start(now);
       src.stop(now + cDur + 0.03);
       this.fireVoices.push({ src, gain });
     }
 
     const smokeRush = this.playSample('leap_smoke', {
-      gain: fullCharge ? 0.46 : 0.28 + p * 0.14,
-      playbackRate: 0.95,
+      gain: fullCharge ? 0.42 : 0.26 + p * 0.14,
+      playbackRate: jitter(0.95),
       lowpassHz: 1550,
       durationSec: dur + 0.2,
       fadeOutSec: 0.28,
@@ -753,7 +1219,7 @@ export class SoundEngine {
 
     const roarVoice = this.playSample('dash_roar', {
       gain: fullCharge ? 0.34 : 0.2 + p * 0.12,
-      playbackRate: 0.76,
+      playbackRate: jitter(0.76),
       lowpassHz: 1400,
       durationSec: Math.min(0.95, dur + 0.12),
       fadeOutSec: 0.24,
@@ -783,7 +1249,8 @@ export class SoundEngine {
         n.gasGain.gain.setValueAtTime(Math.max(0.001, n.gasGain.gain.value), now);
         n.gasGain.gain.linearRampToValueAtTime(0.001, now + 0.035);
         n.subOsc.stop(now + 0.045);
-        n.gasSrc.stop(now + 0.045);
+        n.harmOsc.stop(now + 0.045);
+        if (n.gasSrc.buffer) n.gasSrc.stop(now + 0.045);
         if (n.crackleSrc.buffer) n.crackleSrc.stop(now + 0.045);
         if (n.smokeSrc.buffer) n.smokeSrc.stop(now + 0.045);
       } catch {

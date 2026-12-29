@@ -2,6 +2,7 @@ export type RumblePreset =
   | 'step_walk'
   | 'step_run'
   | 'wood'
+  | 'bite'
   | 'slash'
   | 'pole'
   | 'dash'
@@ -21,6 +22,7 @@ export const RUMBLE_PRESETS: Record<RumblePreset, RumbleSpec> = {
   step_run: { duration: 75, strong: 0.28, weak: 0.1, priority: 1 },
   wood: { duration: 65, strong: 0.22, weak: 0.3, priority: 2 },
   breath_charge: { duration: 90, strong: 0.22, weak: 0.32, priority: 2 },
+  bite: { duration: 95, strong: 0.45, weak: 0.55, priority: 3 },
   slash: { duration: 110, strong: 0.35, weak: 0.45, priority: 3 },
   pole: { duration: 180, strong: 0.55, weak: 0.72, priority: 4 },
   dash: { duration: 240, strong: 0.62, weak: 0.42, priority: 4 },

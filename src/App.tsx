@@ -3,6 +3,7 @@ import { GameHud } from './components/GameHud';
 import { PauseModal } from './components/PauseModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { TouchControls } from './components/TouchControls';
+import { useFullscreen } from './hooks/useFullscreen';
 import { createInitialDestructionStats } from './game/rules';
 import { SmokeBeastEngine } from './game/SmokeBeastEngine';
 import { GamePhase, HudSnapshot, SKILL_COOLDOWNS, SkillId } from './game/types';
@@ -30,7 +31,7 @@ export default function App() {
   const [hud, setHud] = useState<HudSnapshot>(() => ({
     phase: initialPhase.current,
     action: 'idle',
-    cooldowns: { slam: 0, slash: 0, dash: 0, breath: 0 },
+    cooldowns: { slam: 0, slash: 0, dash: 0, bite: 0, breath: 0 },
     maxCooldowns: SKILL_COOLDOWNS,
     destruction: createInitialDestructionStats(),
     muted: false,
@@ -45,6 +46,29 @@ export default function App() {
   const [touchControlsEnabled, setTouchControlsEnabled] = useState<boolean>(() =>
     detectTouchDevice(),
   );
+  const {
+    isFullscreen,
+    isSupported: fullscreenSupported,
+    toggleFullscreen,
+  } = useFullscreen();
+
+  // PC shortcut: press F to toggle fullscreen from any screen
+  useEffect(() => {
+    if (!fullscreenSupported) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.code === 'KeyF' &&
+        !e.repeat &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey
+      ) {
+        void toggleFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fullscreenSupported, toggleFullscreen]);
 
   // Auto-enable Android touch controls on first real touch interaction
   useEffect(() => {
@@ -133,13 +157,19 @@ export default function App() {
   };
 
   return (
-    <main className="relative w-screen h-screen overflow-hidden bg-[#88b34c]">
+    <main className="fixed inset-0 overflow-hidden bg-[#88b34c]">
       {/* Isolated Three.js WebGL Canvas Container */}
       <div ref={mountRef} className="fixed inset-0 w-full h-full" />
 
       {/* Sibling Game Shell Overlays */}
       {hud.phase === 'title' && (
-        <TitleOverlay onStart={handleStart} inputDevice={hud.inputDevice} />
+        <TitleOverlay
+          onStart={handleStart}
+          inputDevice={hud.inputDevice}
+          isFullscreen={isFullscreen}
+          fullscreenSupported={fullscreenSupported}
+          onToggleFullscreen={toggleFullscreen}
+        />
       )}
 
       {hud.phase === 'playing' && (
@@ -147,11 +177,14 @@ export default function App() {
           <GameHud
             hud={hud}
             touchControlsEnabled={touchControlsEnabled}
+            isFullscreen={isFullscreen}
+            fullscreenSupported={fullscreenSupported}
             onTriggerSkill={handleTriggerSkill}
             onResetFarm={handleResetFarm}
             onToggleMute={handleToggleMute}
             onTogglePause={handleTogglePause}
             onToggleTouchControls={handleToggleTouchControls}
+            onToggleFullscreen={toggleFullscreen}
           />
           {touchControlsEnabled && (
             <TouchControls
@@ -168,9 +201,12 @@ export default function App() {
         <PauseModal
           destruction={hud.destruction}
           inputDevice={hud.inputDevice}
+          isFullscreen={isFullscreen}
+          fullscreenSupported={fullscreenSupported}
           onResume={handleResume}
           onReset={handleResetFromPause}
           onTitle={handleReturnTitle}
+          onToggleFullscreen={toggleFullscreen}
         />
       )}
     </main>

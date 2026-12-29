@@ -20,6 +20,7 @@ import {
   BEAST_BREATH_MAX_LENGTH,
   BEAST_BREATH_MIN_CHARGE,
   BEAST_BREATH_MIN_LENGTH,
+  BEAST_LMB_HOLD_THRESHOLD,
   BeastState,
   DestructionStats,
   GamePhase,
@@ -86,11 +87,15 @@ export class SmokeBeastEngine {
   private inputDevice: InputDevice = 'keyboard';
   private gamepadConnected = false;
   private kbSprint = false;
+  private lmbPressing = false;
+  private lmbHoldTime = 0;
   private lmbHeld = false;
   private gpBreathHeld = false;
   private touchMoveX = 0;
   private touchMoveY = 0;
   private touchSprint = false;
+  private touchPressing = false;
+  private touchHoldTime = 0;
   private touchBreathHeld = false;
   private hasCursorWorld = false;
   private cursorWorldX = 0;
@@ -249,8 +254,12 @@ export class SmokeBeastEngine {
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('pointerdown', this.handlePointerUnlock, { passive: true });
+    window.addEventListener('touchstart', this.handlePointerUnlock, { passive: true });
     window.addEventListener('blur', this.handleBlur);
     document.addEventListener('visibilitychange', this.handleVisibility);
+    document.addEventListener('fullscreenchange', this.handleViewportChange);
+    document.addEventListener('webkitfullscreenchange', this.handleViewportChange);
+    window.addEventListener('orientationchange', this.handleViewportChange);
     window.addEventListener('gamepadconnected', this.handleGamepadConnected);
     window.addEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
     window.addEventListener('pointermove', this.handlePointerMove);
@@ -276,6 +285,11 @@ export class SmokeBeastEngine {
 
   private handleContextLost = (e: Event): void => {
     e.preventDefault();
+  };
+
+  private handleViewportChange = (): void => {
+    this.handleResize();
+    window.setTimeout(() => this.handleResize(), 120);
   };
 
   private handleResize(): void {
@@ -349,11 +363,15 @@ export class SmokeBeastEngine {
     this.input.sprint = false;
     this.input.moveAxisX = 0;
     this.input.moveAxisY = 0;
+    this.lmbPressing = false;
+    this.lmbHoldTime = 0;
     this.lmbHeld = false;
     this.gpBreathHeld = false;
     this.touchMoveX = 0;
     this.touchMoveY = 0;
     this.touchSprint = false;
+    this.touchPressing = false;
+    this.touchHoldTime = 0;
     this.touchBreathHeld = false;
     this.input.breathHeld = false;
     this.input.breathReleased = false;
@@ -386,12 +404,14 @@ export class SmokeBeastEngine {
   }
 
   /**
-   * Hold-to-charge, release-to-fire Black Flame Breath from the Android touch button.
+   * Tap (< 0.20s) -> Ferocious Bite; Hold (>= 0.20s) -> charge Black Flame Breath, release to fire.
    */
   public setTouchBreathHold(held: boolean): void {
     this.sound.unlock();
     this.setInputDevice('touch');
     if (this.phase !== 'playing') {
+      this.touchPressing = false;
+      this.touchHoldTime = 0;
       this.touchBreathHeld = false;
       this.input.breathHeld = false;
       this.input.breathReleased = false;
@@ -399,9 +419,9 @@ export class SmokeBeastEngine {
     }
 
     if (held) {
-      this.touchBreathHeld = true;
-      this.input.breathHeld = true;
-      this.input.breathReleased = false;
+      this.touchPressing = true;
+      this.touchHoldTime = 0;
+      this.touchBreathHeld = false;
       if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.08) {
         const aimWorld = screenInputToIsoWorld(this.touchMoveX, this.touchMoveY);
         if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
@@ -409,11 +429,19 @@ export class SmokeBeastEngine {
           this.input.cursorAimZ = aimWorld.z;
         }
       }
-    } else if (this.touchBreathHeld) {
+    } else if (this.touchPressing) {
+      const wasPromoted = this.touchBreathHeld;
+      this.touchPressing = false;
+      this.touchHoldTime = 0;
       this.touchBreathHeld = false;
-      this.input.breathHeld = this.lmbHeld || this.gpBreathHeld;
-      if (!this.input.breathHeld) {
-        this.input.breathReleased = true;
+      if (!wasPromoted) {
+        // Quick tap on mobile -> Ferocious Bite immediately!
+        this.input.biteBuffered = INPUT_BUFFER_WINDOW;
+      } else {
+        this.input.breathHeld = this.lmbHeld || this.gpBreathHeld;
+        if (!this.input.breathHeld) {
+          this.input.breathReleased = true;
+        }
       }
     }
   }
@@ -529,12 +557,12 @@ export class SmokeBeastEngine {
 
     const hit = this.updateCursorWorld(e.clientX, e.clientY);
     if (e.button === 0) {
-      // Hold LMB to charge Black Flame Breath; release to fire
-      this.lmbHeld = true;
-      this.input.breathHeld = true;
-      this.input.breathReleased = false;
+      // LMB Tap (< 0.20s) -> Ferocious Bite; Hold (>= 0.20s) -> Black Flame Breath Charge
+      this.lmbPressing = true;
+      this.lmbHoldTime = 0;
+      this.lmbHeld = false;
     } else {
-      // Right Click aims & fires Comet Dash
+      // Right Click aims & triggers Comet Dash toward cursor
       if (hit) {
         const dx = this.cursorWorldX - this.beastState.x;
         const dz = this.cursorWorldZ - this.beastState.z;
@@ -548,20 +576,42 @@ export class SmokeBeastEngine {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
-    if (e.button !== 0 || !this.lmbHeld) return;
+    if (e.button !== 0 || !this.lmbPressing) return;
+    const wasBreath = this.lmbHeld;
+    this.lmbPressing = false;
+    this.lmbHoldTime = 0;
     this.lmbHeld = false;
-    this.input.breathHeld = this.gpBreathHeld;
-    if (!this.gpBreathHeld) {
-      this.input.breathReleased = true;
+
+    if (!wasBreath) {
+      // Released before 0.20s threshold -> Ferocious Bite immediately!
+      if (this.hasCursorWorld) {
+        const dx = this.cursorWorldX - this.beastState.x;
+        const dz = this.cursorWorldZ - this.beastState.z;
+        if (Math.hypot(dx, dz) > 0.3) {
+          this.input.aimDirX = dx;
+          this.input.aimDirZ = dz;
+        }
+      }
+      this.input.biteBuffered = INPUT_BUFFER_WINDOW;
+    } else {
+      this.input.breathHeld = this.gpBreathHeld || this.touchBreathHeld;
+      if (!this.input.breathHeld) {
+        this.input.breathReleased = true;
+      }
     }
   };
 
   private handlePointerCancel = (): void => {
-    if (!this.lmbHeld) return;
+    if (!this.lmbPressing) return;
+    const wasBreath = this.lmbHeld;
+    this.lmbPressing = false;
+    this.lmbHoldTime = 0;
     this.lmbHeld = false;
-    this.input.breathHeld = this.gpBreathHeld;
-    if (!this.gpBreathHeld) {
-      this.input.breathReleased = true;
+    if (wasBreath) {
+      this.input.breathHeld = this.gpBreathHeld || this.touchBreathHeld;
+      if (!this.input.breathHeld) {
+        this.input.breathReleased = true;
+      }
     }
   };
 
@@ -589,6 +639,8 @@ export class SmokeBeastEngine {
       this.input.slashBuffered = INPUT_BUFFER_WINDOW;
     } else if (skill === 'dash') {
       this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+    } else if (skill === 'bite') {
+      this.input.biteBuffered = INPUT_BUFFER_WINDOW;
     } else if (skill === 'breath') {
       this.input.breathReleased = true;
     }
@@ -794,13 +846,75 @@ export class SmokeBeastEngine {
     const hitCallbacks = this.makeHitCallbacks();
 
     if (this.phase === 'playing') {
-      // Keep cursor aiming synced for Black Flame charge & fire sweep
+      // Promote LMB hold >= 0.20s into Black Flame Breath Charge seamlessly
+      if (this.lmbPressing && !this.lmbHeld) {
+        this.lmbHoldTime += dt;
+        if (this.lmbHoldTime >= BEAST_LMB_HOLD_THRESHOLD) {
+          this.lmbHeld = true;
+          this.input.breathHeld = true;
+          this.input.breathReleased = false;
+        }
+      }
+      if (this.touchPressing && !this.touchBreathHeld) {
+        this.touchHoldTime += dt;
+        if (this.touchHoldTime >= BEAST_LMB_HOLD_THRESHOLD) {
+          this.touchBreathHeld = true;
+          this.input.breathHeld = true;
+          this.input.breathReleased = false;
+        }
+      }
+
+      // Keep cursor aiming synced for Bite & Black Flame charge/fire sweep
       if (this.inputDevice === 'keyboard' && this.hasCursorWorld) {
         this.input.cursorAimX = this.cursorWorldX - this.beastState.x;
         this.input.cursorAimZ = this.cursorWorldZ - this.beastState.z;
       }
 
       const events = stepBeastSimulation(this.beastState, this.input, dt);
+
+      if (events.biteSnap) {
+        const { dirX, dirZ } = events.biteSnap;
+        this.sound.playBite();
+        if (!this.beastRig.getMouthWorldPosition(_mouthPos)) {
+          _mouthPos.set(
+            this.beastState.x + dirX * 2.4,
+            this.beastState.y + 2.8,
+            this.beastState.z + dirZ * 2.4,
+          );
+        }
+        this.vfx.spawnBiteSnapVfx(_mouthPos, dirX, dirZ);
+
+        // Tight forward melee hitbox (~3.2u ahead of snout/beast, radius 2.2)
+        const biteHitX = _mouthPos.x + dirX * 1.4;
+        const biteHitZ = _mouthPos.z + dirZ * 1.4;
+        const biteHitCallbacks = {
+          ...hitCallbacks,
+          onPoleSnap: (px: number, py: number, pz: number) => {
+            hitCallbacks.onPoleSnap(px, py, pz);
+            this.vfx.spawnBlackFlameBurnBurst(px, pz, dirX, dirZ);
+          },
+          onWoodBreak: (wx: number, wz: number, color: number) => {
+            hitCallbacks.onWoodBreak(wx, wz, color);
+            this.vfx.spawnBlackFlameBurnBurst(wx, wz, dirX, dirZ);
+          },
+        };
+        const hits = this.farm.applyDestructionArea(
+          biteHitX,
+          biteHitZ,
+          2.2,
+          dirX,
+          dirZ,
+          this.destruction,
+          biteHitCallbacks,
+        );
+        if (hits > 0) {
+          this.sound.playBiteCrunch();
+          this.rumble('bite');
+          this.beastState.trauma = Math.min(1, this.beastState.trauma + 0.28);
+          this.beastState.hitstop = Math.max(this.beastState.hitstop, 0.03);
+        }
+        this.emitHud();
+      }
 
       if (events.breathChargeStarted) {
         this.sound.startBreathCharge();
@@ -1103,8 +1217,12 @@ export class SmokeBeastEngine {
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('pointerdown', this.handlePointerUnlock);
+    window.removeEventListener('touchstart', this.handlePointerUnlock);
     window.removeEventListener('blur', this.handleBlur);
     document.removeEventListener('visibilitychange', this.handleVisibility);
+    document.removeEventListener('fullscreenchange', this.handleViewportChange);
+    document.removeEventListener('webkitfullscreenchange', this.handleViewportChange);
+    window.removeEventListener('orientationchange', this.handleViewportChange);
     window.removeEventListener('gamepadconnected', this.handleGamepadConnected);
     window.removeEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
     window.removeEventListener('pointermove', this.handlePointerMove);

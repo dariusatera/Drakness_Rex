@@ -4,11 +4,54 @@ import { HudSnapshot, SkillId } from '../game/types';
 interface GameHudProps {
   hud: HudSnapshot;
   touchControlsEnabled: boolean;
+  isFullscreen: boolean;
+  fullscreenSupported: boolean;
   onTriggerSkill: (skill: SkillId) => void;
   onResetFarm: () => void;
   onToggleMute: () => void;
   onTogglePause: () => void;
   onToggleTouchControls: () => void;
+  onToggleFullscreen: () => void;
+}
+
+export function FullscreenIcon({
+  active,
+  className = 'w-4 h-4',
+}: {
+  active: boolean;
+  className?: string;
+}) {
+  return active ? (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="square"
+      aria-hidden="true"
+    >
+      <path d="M9 4v5H4" />
+      <path d="M15 4v5h5" />
+      <path d="M9 20v-5H4" />
+      <path d="M15 20v-5h5" />
+    </svg>
+  ) : (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="square"
+      aria-hidden="true"
+    >
+      <path d="M4 9V4h5" />
+      <path d="M20 9V4h-5" />
+      <path d="M4 15v5h5" />
+      <path d="M20 15v5h-5" />
+    </svg>
+  );
 }
 
 export function MeteorIcon({ className = 'w-4 h-4' }: { className?: string }) {
@@ -55,6 +98,26 @@ export function CometIcon({ className = 'w-4 h-4' }: { className?: string }) {
   );
 }
 
+export function BiteIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      {/* Upper & lower snapping golden-white fangs */}
+      <path
+        d="M3 5 L7 11 L10 7 L12 12 L14 7 L17 11 L21 5 L18 3 L6 3 Z"
+        fill="#fff3b0"
+        stroke="#09080e"
+        strokeWidth="1.2"
+      />
+      <path
+        d="M3 19 L7 13 L10 17 L12 12 L14 17 L17 13 L21 19 L18 21 L6 21 Z"
+        fill="#ffd93b"
+        stroke="#09080e"
+        strokeWidth="1.2"
+      />
+    </svg>
+  );
+}
+
 export function BlackFlameIcon({ className = 'w-4 h-4' }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
@@ -77,11 +140,14 @@ export function BlackFlameIcon({ className = 'w-4 h-4' }: { className?: string }
 export function GameHud({
   hud,
   touchControlsEnabled,
+  isFullscreen,
+  fullscreenSupported,
   onTriggerSkill,
   onResetFarm,
   onToggleMute,
   onTogglePause,
   onToggleTouchControls,
+  onToggleFullscreen,
 }: GameHudProps) {
   const isXbox = hud.inputDevice === 'xbox';
   const skills: Array<{
@@ -114,17 +180,26 @@ export function GameHud({
     {
       id: 'dash',
       name: 'Comet Dash',
-      keyLabel: isXbox ? 'B / RB' : 'SHIFT / K',
+      keyLabel: isXbox ? 'B / RB' : 'RMB / K',
       keyColor: isXbox ? '#ff6b6b' : '#ffd93b',
       remaining: hud.cooldowns.dash,
       max: hud.maxCooldowns.dash,
       icon: <CometIcon />,
     },
     {
+      id: 'bite',
+      name: 'Bite',
+      keyLabel: isXbox ? 'R3 TAP' : 'TAP LMB',
+      keyColor: isXbox ? '#ffd93b' : '#ffd93b',
+      remaining: hud.cooldowns.bite,
+      max: hud.maxCooldowns.bite,
+      icon: <BiteIcon />,
+    },
+    {
       id: 'breath',
       name: 'Black Flame',
       keyLabel: isXbox ? 'HOLD R3' : 'HOLD LMB',
-      keyColor: isXbox ? '#c792ea' : '#ffd93b',
+      keyColor: isXbox ? '#c792ea' : '#c084fc',
       remaining: hud.cooldowns.breath,
       max: hud.maxCooldowns.breath,
       icon: <BlackFlameIcon />,
@@ -132,32 +207,40 @@ export function GameHud({
   ];
 
   return (
-    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-2.5 sm:p-4">
+    <div
+      className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-2.5 sm:p-4"
+      style={{
+        paddingTop: 'max(0.625rem, env(safe-area-inset-top))',
+        paddingBottom: 'max(0.625rem, env(safe-area-inset-bottom))',
+        paddingLeft: 'max(0.625rem, env(safe-area-inset-left))',
+        paddingRight: 'max(0.625rem, env(safe-area-inset-right))',
+      }}
+    >
       {/* Top Perimeter Row: Destruction Counter (left) & Compact Utility Controls (right) */}
-      <div className="flex items-start justify-between gap-2 sm:gap-4">
+      <div className="flex items-start justify-between gap-1.5 sm:gap-4">
         {/* Destruction Counter */}
         <div
-          className="bg-[#120e1c]/90 border-2 border-[#31264a] px-3 py-1.5 sm:px-3.5 sm:py-2 pixel-box"
+          className="bg-[#120e1c]/90 border-2 border-[#31264a] px-2.5 py-1.5 sm:px-3.5 sm:py-2 pixel-box"
           data-testid="destruction-counter"
         >
-          <div className="flex items-baseline gap-2">
-            <span className="font-pixel text-[9px] sm:text-[10px] uppercase tracking-wider text-[#b9add4]">
+          <div className="flex items-baseline gap-1.5 sm:gap-2">
+            <span className="font-pixel text-[8px] sm:text-[10px] uppercase tracking-wider text-[#b9add4]">
               Destruction
             </span>
             <span
-              className="font-pixel tabular-nums text-xl sm:text-2xl leading-none text-[#ffd93b]"
+              className="font-pixel tabular-nums text-lg sm:text-2xl leading-none text-[#ffd93b]"
               style={{ textShadow: '0 2px 0 #09080e' }}
               data-testid="destruction-total"
             >
               {Math.round(hud.destruction.total)}
             </span>
             {hud.combo >= 3 && (
-              <span className="font-pixel tabular-nums text-[11px] text-[#c084fc]">
+              <span className="font-pixel tabular-nums text-[10px] sm:text-[11px] text-[#c084fc]">
                 x{hud.combo}
               </span>
             )}
           </div>
-          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] font-semibold text-[#c5badf] tabular-nums">
+          <div className="mt-0.5 flex items-center gap-1 sm:gap-1.5 text-[9px] sm:text-[10px] font-semibold text-[#c5badf] tabular-nums">
             <span>Poles {hud.destruction.poles}</span>
             <span aria-hidden="true">·</span>
             <span>Fences {hud.destruction.fences}</span>
@@ -167,7 +250,7 @@ export function GameHud({
         </div>
 
         {/* Top-Right Compact Utility Actions */}
-        <div className="flex items-center gap-1.5 pointer-events-auto">
+        <div className="flex items-center gap-1 sm:gap-1.5 pointer-events-auto">
           {isXbox && (
             <div
               data-testid="xbox-badge"
@@ -176,6 +259,28 @@ export function GameHud({
               <span className="w-1.5 h-1.5 bg-[#52d96c] inline-block" aria-hidden="true" />
               XBOX
             </div>
+          )}
+
+          {/* Fullscreen Toggle (PC & Android) */}
+          {fullscreenSupported && (
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="fullscreen-toggle"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleFullscreen();
+              }}
+              aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+              title={isFullscreen ? 'Exit Fullscreen [F]' : 'Fullscreen [F]'}
+              className={`pixel-btn w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center border-2 cursor-pointer touch-manipulation ${
+                isFullscreen
+                  ? 'bg-[#2a1d47] border-[#ffd93b] text-[#ffd93b]'
+                  : 'bg-[#191427]/94 hover:bg-[#271f3d] border-[#3a2d5a] text-[#f5efdc]'
+              }`}
+            >
+              <FullscreenIcon active={isFullscreen} className="w-4 h-4" />
+            </button>
           )}
 
           {/* Toggle Android / Touch Controls */}
@@ -188,7 +293,7 @@ export function GameHud({
             }}
             aria-label={touchControlsEnabled ? 'Hide Android Touch Controls' : 'Show Android Touch Controls'}
             title="Toggle Android Touch Controls"
-            className={`pixel-btn w-9 h-9 flex items-center justify-center border-2 cursor-pointer ${
+            className={`pixel-btn w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center border-2 cursor-pointer touch-manipulation ${
               touchControlsEnabled
                 ? 'bg-[#2a1d47] border-[#a855f7] text-[#ffd93b]'
                 : 'bg-[#191427]/94 hover:bg-[#271f3d] border-[#3a2d5a] text-[#f5efdc]'
@@ -208,7 +313,7 @@ export function GameHud({
               onResetFarm();
             }}
             aria-label="Reset Farm"
-            className="font-pixel pixel-btn bg-[#191427]/94 hover:bg-[#271f3d] text-[#f5efdc] text-[10px] px-2.5 py-2 border-2 border-[#3a2d5a] cursor-pointer whitespace-nowrap"
+            className="font-pixel pixel-btn bg-[#191427]/94 hover:bg-[#271f3d] text-[#f5efdc] text-[9px] sm:text-[10px] px-2 py-1.5 sm:px-2.5 sm:py-2 border-2 border-[#3a2d5a] cursor-pointer whitespace-nowrap touch-manipulation"
           >
             Reset{!touchControlsEnabled && (
               <span className="text-[#ffd93b] ml-1">{isXbox ? '[VIEW]' : '[R]'}</span>
@@ -224,7 +329,7 @@ export function GameHud({
             }}
             aria-label={hud.muted ? 'Unmute Sound' : 'Mute Sound'}
             title="Mute [M]"
-            className="pixel-btn bg-[#191427]/94 hover:bg-[#271f3d] text-[#f5efdc] w-9 h-9 flex items-center justify-center border-2 border-[#3a2d5a] cursor-pointer"
+            className="pixel-btn bg-[#191427]/94 hover:bg-[#271f3d] text-[#f5efdc] w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center border-2 border-[#3a2d5a] cursor-pointer touch-manipulation"
           >
             {hud.muted ? (
               <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.2">
@@ -250,7 +355,7 @@ export function GameHud({
             }}
             aria-label="Pause Game"
             title="Pause [P / Esc]"
-            className="pixel-btn bg-[#191427]/94 hover:bg-[#271f3d] text-[#f5efdc] w-9 h-9 flex items-center justify-center border-2 border-[#3a2d5a] cursor-pointer"
+            className="pixel-btn bg-[#191427]/94 hover:bg-[#271f3d] text-[#f5efdc] w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center border-2 border-[#3a2d5a] cursor-pointer touch-manipulation"
           >
             <svg viewBox="0 0 24 24" className="w-4 h-4" fill="currentColor">
               <rect x="6" y="5" width="4" height="14" />
@@ -358,8 +463,8 @@ export function GameHud({
             style={{ textShadow: '0 1px 0 #09080e, 0 -1px 0 #09080e, 1px 0 0 #09080e, -1px 0 0 #09080e' }}
           >
             {isXbox
-              ? 'LS Walk · Hold LT / LB / L3 Run · A Slam · X / RT Slash · B / RB Dash · Hold R3 Black Flame'
-              : 'WASD Walk · Shift Run · Space Slam · E Slash · RMB / K Dash · Hold LMB Black Flame'}
+              ? 'LS Walk · Hold LT / LB / L3 Run · A Slam · X / RT Slash · B / RB Dash · Hold R3 Flame'
+              : 'WASD Walk · Shift Run · Space Slam · E Slash · RMB / K Dash · Tap LMB Bite · Hold LMB Flame'}
           </p>
         </div>
       )}

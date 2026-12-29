@@ -96,6 +96,15 @@ interface SmolderingPatch {
   smokeTimer: number;
 }
 
+interface BiteSnapFx {
+  group: THREE.Group;
+  upperJaw: THREE.Mesh;
+  lowerJaw: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  age: number;
+  maxAge: number;
+}
+
 interface SlashWave {
   group: THREE.Group;
   plumeSystem: ParticleSystem;
@@ -233,6 +242,8 @@ export class VfxSystem {
   private readonly groundFlameUniforms: GroundFlameUniforms;
   private readonly groundFlameGeo: THREE.PlaneGeometry;
   private readonly firePatches: SmolderingPatch[] = [];
+  private readonly biteJawArcGeo: THREE.ShapeGeometry;
+  private readonly biteSnapFxs: BiteSnapFx[] = [];
   private breathScorchEmitTimer = 0;
   private breathCropCharCooldown = 0;
 
@@ -677,6 +688,24 @@ export class VfxSystem {
     this.groundFlameUniforms = gfBundle.uniforms;
     this.groundFlameGeo = new THREE.PlaneGeometry(0.68, 1.05);
     this.groundFlameGeo.translate(0, 0.525, 0);
+
+    // Crisp pixel-art curved fang-arc geometry for Ferocious Bite jaw-snap glint
+    const jawShape = new THREE.Shape();
+    jawShape.moveTo(-1.15, 0.0);
+    jawShape.lineTo(-0.78, 0.34);
+    jawShape.lineTo(-0.55, 0.08);
+    jawShape.lineTo(-0.24, 0.42);
+    jawShape.lineTo(0.0, 0.12);
+    jawShape.lineTo(0.24, 0.42);
+    jawShape.lineTo(0.55, 0.08);
+    jawShape.lineTo(0.78, 0.34);
+    jawShape.lineTo(1.15, 0.0);
+    jawShape.lineTo(0.86, 0.52);
+    jawShape.lineTo(0.32, 0.72);
+    jawShape.lineTo(-0.32, 0.72);
+    jawShape.lineTo(-0.86, 0.52);
+    jawShape.closePath();
+    this.biteJawArcGeo = new THREE.ShapeGeometry(jawShape);
 
     // Layer 2 — Main Rolling Flame-to-Smoke Flamethrower Billows (strong air drag + upward buoyancy)
     this.breathStreamSystem = new ParticleSystem({
@@ -1447,6 +1476,109 @@ export class VfxSystem {
       );
     }
     this.emitSmokeDroplet(x, 0.42, z, dirX * 1.2, 2.5, dirZ * 1.2, 0.72, 0.58);
+  }
+
+  /**
+   * Ferocious Bite exact jaw-snap VFX at the snout tip:
+   * - Two opposing curved golden-white fang/jaw glint arcs (#fff3b0 / #ffd93b) snapping shut
+   * - Compact burst of 6 fast-eroding charcoal-violet smoke puffs & sparks shooting out both sides
+   */
+  public spawnBiteSnapVfx(mouthPos: THREE.Vector3, dirX: number, dirZ: number): void {
+    const grp = new THREE.Group();
+    grp.position.copy(mouthPos);
+    grp.rotation.y = Math.atan2(dirX, dirZ);
+
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0xfff3b0,
+      transparent: true,
+      opacity: 1,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      toneMapped: false,
+    });
+
+    const upperJaw = new THREE.Mesh(this.biteJawArcGeo, mat);
+    upperJaw.position.set(0, 0.55, 0.25);
+    upperJaw.rotation.z = Math.PI; // teeth point downward
+    upperJaw.frustumCulled = false;
+
+    const lowerJaw = new THREE.Mesh(this.biteJawArcGeo, mat);
+    lowerJaw.position.set(0, -0.55, 0.25); // teeth point upward
+    lowerJaw.frustumCulled = false;
+
+    grp.add(upperJaw, lowerJaw);
+    this.root.add(grp);
+    this.biteSnapFxs.push({
+      group: grp,
+      upperJaw,
+      lowerJaw,
+      mat,
+      age: 0,
+      maxAge: 0.2,
+    });
+
+    // Compact burst of 6 fast-eroding cel-shaded smoke puffs shooting out both sides of the jaws
+    const perpX = -dirZ;
+    const perpZ = dirX;
+    for (const side of [-1, 1]) {
+      const puff = new ParticleSystem({
+        autoDestroy: true,
+        looping: false,
+        duration: 0.12,
+        worldSpace: true,
+        emissionOverTime: new ConstantValue(0),
+        emissionBursts: [
+          { time: 0, count: new ConstantValue(3), cycle: 1, interval: 0.1, probability: 1 },
+        ],
+        shape: new ConeEmitter({ radius: 0.18, angle: 0.45, thickness: 0.85 }),
+        startLife: new IntervalValue(0.25, 0.4),
+        startSpeed: new IntervalValue(4.5, 8.5),
+        startSize: new IntervalValue(0.95, 1.55),
+        startRotation: new IntervalValue(0, Math.PI * 2),
+        startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+        uTileCount: 4,
+        vTileCount: 4,
+        renderMode: RenderMode.BillBoard,
+        material: this.smokeSpriteMat,
+        behaviors: [
+          new SizeOverLife(makeSmokeSizeCurve()),
+          new FrameOverLife(makeLinearCurve(1, 15.9)),
+          new RotationOverLife(new IntervalValue(-3.0, 3.0)),
+          new LimitSpeedOverLife(makeLinearCurve(1.4, 0.6), 0.18),
+          new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.6)),
+        ],
+      });
+      puff.emitter.position.set(
+        mouthPos.x + perpX * side * 0.35,
+        mouthPos.y,
+        mouthPos.z + perpZ * side * 0.35,
+      );
+      puff.emitter.lookAt(
+        mouthPos.x + (perpX * side * 1.4 + dirX * 0.5) * 4,
+        mouthPos.y + 0.4,
+        mouthPos.z + (perpZ * side * 1.4 + dirZ * 0.5) * 4,
+      );
+      this.registerTransient(puff);
+
+      // Fiery golden-white & purple sparks snapping sideways from jaws
+      for (let i = 0; i < 6; i++) {
+        const spd = 5.5 + Math.random() * 6.5;
+        const spreadFwd = 0.25 + Math.random() * 0.65;
+        this.emitDebris(
+          mouthPos.x + perpX * side * 0.25,
+          mouthPos.y + (Math.random() - 0.5) * 0.35,
+          mouthPos.z + perpZ * side * 0.25,
+          (perpX * side + dirX * spreadFwd) * spd,
+          1.4 + Math.random() * 3.4,
+          (perpZ * side + dirZ * spreadFwd) * spd,
+          i % 3 === 0 ? 0xfff3b0 : i % 3 === 1 ? 0xffd93b : 0xa855f7,
+          0.52,
+          0.3,
+          11,
+          false,
+        );
+      }
+    }
   }
 
   /**
@@ -2494,6 +2626,29 @@ export class VfxSystem {
         }
       }
     }
+
+    // 6. Update Ferocious Bite snapping fang glint arcs
+    for (let i = this.biteSnapFxs.length - 1; i >= 0; i--) {
+      const fx = this.biteSnapFxs[i];
+      fx.age += dt;
+      if (fx.age >= fx.maxAge) {
+        fx.mat.dispose();
+        this.root.remove(fx.group);
+        this.biteSnapFxs.splice(i, 1);
+        continue;
+      }
+      const p = fx.age / fx.maxAge;
+      const closeT = Math.min(1, p / 0.32);
+      const gap = THREE.MathUtils.lerp(0.68, 0.06, closeT * closeT);
+      fx.upperJaw.position.y = gap;
+      fx.lowerJaw.position.y = -gap;
+      const sc = 0.85 + Math.sin(Math.min(1, p * 2.2) * Math.PI * 0.5) * 0.45;
+      fx.group.scale.set(sc, sc, sc);
+      if (p > 0.35) {
+        fx.mat.color.setHex(0xffd93b);
+        fx.mat.opacity = Math.max(0, 1 - (p - 0.35) / 0.65);
+      }
+    }
   }
 
   public reset(): void {
@@ -2555,6 +2710,11 @@ export class VfxSystem {
       this.root.remove(patch.group);
     }
     this.firePatches.length = 0;
+    for (const fx of this.biteSnapFxs) {
+      fx.mat.dispose();
+      this.root.remove(fx.group);
+    }
+    this.biteSnapFxs.length = 0;
     for (let i = 0; i < MAX_CHARGE_WISPS; i++) {
       this.chargeWisps[i].active = false;
       _mat4.makeScale(0, 0, 0);
@@ -2569,6 +2729,12 @@ export class VfxSystem {
       this.root.remove(patch.group);
     }
     this.firePatches.length = 0;
+    for (const fx of this.biteSnapFxs) {
+      fx.mat.dispose();
+      this.root.remove(fx.group);
+    }
+    this.biteSnapFxs.length = 0;
+    this.biteJawArcGeo.dispose();
     this.groundFlameMat.dispose();
     this.groundFlameGeo.dispose();
     this.batchRenderer.deleteSystem(this.breathStreamSystem);

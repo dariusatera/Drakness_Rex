@@ -12,6 +12,8 @@ import {
   stepBeastSimulation,
 } from './rules';
 import {
+  BEAST_BITE_DURATION,
+  BEAST_BITE_SNAP_TIME,
   BEAST_BREATH_CHARGE_TIME,
   BEAST_BREATH_MAX_DURATION,
   BEAST_BREATH_MAX_LENGTH,
@@ -321,4 +323,35 @@ test('pointInBreathCone accurately classifies targets in front cone vs behind/si
   assert.equal(pointInBreathCone(0, 0, 1, 0, 5, 7, 0.5, 10, cos22), false);
   // Past max range
   assert.equal(pointInBreathCone(0, 0, 1, 0, 13, 0, 0.5, 10, cos22), false);
+});
+
+test('Ferocious Bite layers cleanly over walking, triggers jaw snap at 0.14s, and applies 0.48s cooldown', () => {
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  input.right = true;
+  input.biteBuffered = INPUT_BUFFER_WINDOW;
+
+  const startEv = stepBeastSimulation(state, input, 0.02);
+  assert.equal(startEv.biteStarted, true);
+  assert.equal(state.biteActive, true);
+  assert.equal(state.action, 'walk', 'bite must not interrupt walk locomotion');
+  assert.ok(state.cooldowns.bite >= SKILL_COOLDOWNS.bite - 0.03);
+
+  let snapCount = 0;
+  let snapTime = -1;
+  for (let i = 1; i <= 25; i++) {
+    const ev = stepBeastSimulation(state, input, 0.02);
+    if (ev.biteSnap) {
+      snapCount++;
+      snapTime = state.biteTimer;
+    }
+  }
+
+  assert.equal(snapCount, 1, 'bite should emit exactly one jaw-snap event');
+  assert.ok(
+    snapTime >= BEAST_BITE_SNAP_TIME && snapTime <= BEAST_BITE_SNAP_TIME + 0.03,
+    `expected jaw snap near ${BEAST_BITE_SNAP_TIME}s, got ${snapTime}`,
+  );
+  assert.equal(state.biteActive, false, `bite overlay should finish after ${BEAST_BITE_DURATION}s`);
+  assert.equal(state.action, 'walk');
 });

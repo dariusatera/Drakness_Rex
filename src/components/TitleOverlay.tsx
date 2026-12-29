@@ -1,15 +1,34 @@
 import { InputDevice } from '../game/types';
+import { FullscreenIcon } from './GameHud';
 
 interface TitleOverlayProps {
   onStart: () => void;
   inputDevice: InputDevice;
+  isFullscreen: boolean;
+  fullscreenSupported: boolean;
+  onToggleFullscreen: () => void;
 }
 
-export function TitleOverlay({ onStart, inputDevice }: TitleOverlayProps) {
+export function TitleOverlay({
+  onStart,
+  inputDevice,
+  isFullscreen,
+  fullscreenSupported,
+  onToggleFullscreen,
+}: TitleOverlayProps) {
   const isXbox = inputDevice === 'xbox';
   return (
-    <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-6 sm:p-10">
-      {/* Upper-left Title Lockup & Start CTA leaving the central farm & beast unobstructed */}
+    <div
+      className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-4 sm:p-10"
+      style={{
+        paddingTop: 'max(1rem, env(safe-area-inset-top))',
+        paddingBottom: 'max(1rem, env(safe-area-inset-bottom))',
+        paddingLeft: 'max(1rem, env(safe-area-inset-left))',
+        paddingRight: 'max(1rem, env(safe-area-inset-right))',
+      }}
+    >
+      {/* Top Row: Upper-left Title Lockup & Top-right Fullscreen Button */}
+      <div className="flex items-start justify-between gap-3">
       <div className="max-w-md pointer-events-auto">
         <div className="inline-block bg-[#100d19]/92 border-2 border-[#2d2344] px-6 py-5 pixel-box">
           {/* Custom inline pixel-art SVG Title Emblem */}
@@ -76,6 +95,31 @@ export function TitleOverlay({ onStart, inputDevice }: TitleOverlayProps) {
         </div>
       </div>
 
+        {fullscreenSupported && (
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="title-fullscreen-toggle"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleFullscreen();
+            }}
+            aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+            title={isFullscreen ? 'Exit Fullscreen [F]' : 'Fullscreen [F]'}
+            className={`pointer-events-auto pixel-btn flex items-center gap-1.5 px-2.5 py-2 border-2 font-pixel text-[10px] tracking-wider cursor-pointer touch-manipulation shrink-0 ${
+              isFullscreen
+                ? 'bg-[#2a1d47] border-[#ffd93b] text-[#ffd93b]'
+                : 'bg-[#191427]/94 hover:bg-[#271f3d] border-[#3a2d5a] text-[#f5efdc]'
+            }`}
+          >
+            <FullscreenIcon active={isFullscreen} className="w-4 h-4" />
+            <span className="hidden sm:inline">
+              {isFullscreen ? 'EXIT FULL' : 'FULLSCREEN'}
+            </span>
+          </button>
+        )}
+      </div>
+
       {/* Flat, borderless single-line control hint in the bottom safe margin */}
       <div className="flex justify-center">
         <p
@@ -83,8 +127,8 @@ export function TitleOverlay({ onStart, inputDevice }: TitleOverlayProps) {
           style={{ textShadow: '0 2px 0 #0b0912, 0 -1px 0 #0b0912, 1px 0 0 #0b0912, -1px 0 0 #0b0912' }}
         >
           {isXbox
-            ? 'LS Walk · LT / LB / L3 Run · A Meteor Slam · X / RT Slash · B / RB Dash · Hold R3 Black Flame'
-            : 'WASD Walk · Shift Run · Space Meteor Slam · E Slash · RMB / K Dash · Hold LMB Black Flame'}
+            ? 'LS Walk · LT / LB / L3 Run · A Slam · X / RT Slash · B / RB Dash · Hold R3 Black Flame'
+            : 'WASD Walk · Shift Run · Space Slam · E Slash · RMB / K Dash · Tap LMB Bite · Hold LMB Black Flame'}
         </p>
       </div>
     </div>

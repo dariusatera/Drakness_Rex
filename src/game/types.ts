@@ -12,7 +12,7 @@ export type BeastAction =
   | 'breath_charge'
   | 'breath_fire';
 
-export type SkillId = 'slam' | 'slash' | 'dash' | 'breath';
+export type SkillId = 'slam' | 'slash' | 'dash' | 'bite' | 'breath';
 
 export type InputDevice = 'keyboard' | 'xbox' | 'touch';
 
@@ -20,6 +20,7 @@ export interface SkillCooldowns {
   slam: number;
   slash: number;
   dash: number;
+  bite: number;
   breath: number;
 }
 
@@ -58,6 +59,7 @@ export interface InputState {
   slamBuffered: number;
   slashBuffered: number;
   dashBuffered: number;
+  biteBuffered: number;
   aimDirX: number | null;
   aimDirZ: number | null;
   breathHeld: boolean;
@@ -100,6 +102,11 @@ export interface BeastState {
   breathDirX: number;
   breathDirZ: number;
   breathScorchTimer: number;
+  biteActive: boolean;
+  biteTimer: number;
+  biteSnapped: boolean;
+  biteDirX: number;
+  biteDirZ: number;
 }
 
 export interface StepEvents {
@@ -109,6 +116,8 @@ export interface StepEvents {
   slashTriggered: { x: number; z: number; dirX: number; dirZ: number } | null;
   dashStarted: { x: number; z: number; dirX: number; dirZ: number } | null;
   dashTrenchPoint: { x: number; z: number; dirX: number; dirZ: number } | null;
+  biteStarted: boolean;
+  biteSnap: { x: number; z: number; dirX: number; dirZ: number } | null;
   breathChargeStarted: boolean;
   breathFired: {
     x: number;
@@ -135,6 +144,7 @@ export const SKILL_COOLDOWNS: SkillCooldowns = {
   slam: 2.6,
   slash: 0.75,
   dash: 2.2,
+  bite: 0.48,
   breath: 2.2,
 };
 
@@ -147,6 +157,9 @@ export const BEAST_LEAP_SLAM_DURATION = 0.22;
 export const BEAST_LEAP_RECOVER_DURATION = 0.34;
 export const BEAST_SLASH_DURATION = 0.38;
 export const BEAST_DASH_DURATION = 0.52;
+export const BEAST_BITE_DURATION = 0.36;
+export const BEAST_BITE_SNAP_TIME = 0.14;
+export const BEAST_LMB_HOLD_THRESHOLD = 0.2;
 export const BEAST_BREATH_CHARGE_TIME = 1.1;
 export const BEAST_BREATH_MIN_CHARGE = 0.12;
 export const BEAST_BREATH_MIN_DURATION = 0.5;

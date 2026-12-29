@@ -1,4 +1,6 @@
 import {
+  BEAST_BITE_DURATION,
+  BEAST_BITE_SNAP_TIME,
   BEAST_BREATH_CHARGE_TIME,
   BEAST_BREATH_MAX_DURATION,
   BEAST_BREATH_MIN_CHARGE,
@@ -39,7 +41,7 @@ export function createInitialBeastState(): BeastState {
     actionDuration: 0,
     stridePhase: 0,
     strideDistance: 0,
-    cooldowns: { slam: 0, slash: 0, dash: 0, breath: 0 },
+    cooldowns: { slam: 0, slash: 0, dash: 0, bite: 0, breath: 0 },
     hitstop: 0,
     trauma: 0,
     dashDirX: Math.sin(Math.PI * 0.68),
@@ -59,6 +61,11 @@ export function createInitialBeastState(): BeastState {
     breathDirX: Math.sin(Math.PI * 0.68),
     breathDirZ: Math.cos(Math.PI * 0.68),
     breathScorchTimer: 0,
+    biteActive: false,
+    biteTimer: 0,
+    biteSnapped: false,
+    biteDirX: Math.sin(Math.PI * 0.68),
+    biteDirZ: Math.cos(Math.PI * 0.68),
   };
 }
 
@@ -85,6 +92,7 @@ export function createEmptyInput(): InputState {
     slamBuffered: 0,
     slashBuffered: 0,
     dashBuffered: 0,
+    biteBuffered: 0,
     aimDirX: null,
     aimDirZ: null,
     breathHeld: false,
@@ -165,6 +173,8 @@ export function stepBeastSimulation(
     slashTriggered: null,
     dashStarted: null,
     dashTrenchPoint: null,
+    biteStarted: false,
+    biteSnap: null,
     breathChargeStarted: false,
     breathFired: null,
     breathEnded: false,
@@ -175,11 +185,13 @@ export function stepBeastSimulation(
   input.slamBuffered = Math.max(0, input.slamBuffered - dt);
   input.slashBuffered = Math.max(0, input.slashBuffered - dt);
   input.dashBuffered = Math.max(0, input.dashBuffered - dt);
+  input.biteBuffered = Math.max(0, input.biteBuffered - dt);
 
   // Cooldowns tick in real time
   state.cooldowns.slam = Math.max(0, state.cooldowns.slam - dt);
   state.cooldowns.slash = Math.max(0, state.cooldowns.slash - dt);
   state.cooldowns.dash = Math.max(0, state.cooldowns.dash - dt);
+  state.cooldowns.bite = Math.max(0, state.cooldowns.bite - dt);
   state.cooldowns.breath = Math.max(0, state.cooldowns.breath - dt);
 
   // Hitstop freezes simulation motion briefly on heavy impacts
@@ -206,6 +218,7 @@ export function stepBeastSimulation(
   if (canStartSkill) {
     if (input.slamBuffered > 0 && state.cooldowns.slam <= 0) {
       input.slamBuffered = 0;
+      state.biteActive = false;
       state.cooldowns.slam = SKILL_COOLDOWNS.slam;
       state.action = 'leap_up';
       state.actionTimer = 0;
@@ -228,6 +241,7 @@ export function stepBeastSimulation(
       events.leapStarted = true;
     } else if (input.dashBuffered > 0 && state.cooldowns.dash <= 0) {
       input.dashBuffered = 0;
+      state.biteActive = false;
       state.cooldowns.dash = SKILL_COOLDOWNS.dash;
       state.action = 'dash';
       state.actionTimer = 0;
@@ -261,6 +275,7 @@ export function stepBeastSimulation(
       };
     } else if (input.slashBuffered > 0 && state.cooldowns.slash <= 0) {
       input.slashBuffered = 0;
+      state.biteActive = false;
       state.cooldowns.slash = SKILL_COOLDOWNS.slash;
       state.action = 'slash';
       state.actionTimer = 0;
@@ -286,6 +301,7 @@ export function stepBeastSimulation(
       state.facing = Math.atan2(dirX, dirZ);
       state.targetFacing = state.facing;
     } else if ((input.breathHeld || input.breathReleased) && state.cooldowns.breath <= 0) {
+      state.biteActive = false;
       state.action = 'breath_charge';
       state.actionTimer = 0;
       state.breathCharge = 0;
@@ -299,6 +315,39 @@ export function stepBeastSimulation(
       state.breathDirX = Math.sin(state.facing);
       state.breathDirZ = Math.cos(state.facing);
       events.breathChargeStarted = true;
+    } else if (input.biteBuffered > 0 && state.cooldowns.bite <= 0 && !state.biteActive) {
+      // Upper-body Ferocious Bite overlay (runs alongside idle / walk / run without breaking locomotion!)
+      input.biteBuffered = 0;
+      state.cooldowns.bite = SKILL_COOLDOWNS.bite;
+      state.biteActive = true;
+      state.biteTimer = 0;
+      state.biteSnapped = false;
+
+      let dirX = Math.sin(state.facing);
+      let dirZ = Math.cos(state.facing);
+      if (input.aimDirX !== null && input.aimDirZ !== null) {
+        const len = Math.hypot(input.aimDirX, input.aimDirZ);
+        if (len > 0.01) {
+          dirX = input.aimDirX / len;
+          dirZ = input.aimDirZ / len;
+        }
+        input.aimDirX = null;
+        input.aimDirZ = null;
+      } else if (input.cursorAimX !== null && input.cursorAimZ !== null) {
+        const len = Math.hypot(input.cursorAimX, input.cursorAimZ);
+        if (len > 0.01) {
+          dirX = input.cursorAimX / len;
+          dirZ = input.cursorAimZ / len;
+        }
+      } else if (hasMove) {
+        dirX = moveVec.x;
+        dirZ = moveVec.z;
+      }
+      state.biteDirX = dirX;
+      state.biteDirZ = dirZ;
+      state.targetFacing = Math.atan2(dirX, dirZ);
+      state.facing = turnAngleWeighted(state.facing, state.targetFacing, 16.0, 22.0, 0.045);
+      events.biteStarted = true;
     }
   }
 
@@ -563,6 +612,37 @@ export function stepBeastSimulation(
       state.action = 'idle';
       state.vx = 0;
       state.vz = 0;
+    }
+  }
+
+  // Advance layered upper-body Ferocious Bite overlay (works seamlessly while walking/running!)
+  if (state.biteActive) {
+    state.biteTimer += dt;
+    // Brief lunge step impulse (~1.0 world unit across 0.09s-0.17s) + bias facing toward bite aim
+    if (state.biteTimer >= 0.09 && state.biteTimer < 0.17) {
+      const next = clampWorldPos(
+        state.x + state.biteDirX * 12.5 * dt,
+        state.z + state.biteDirZ * 12.5 * dt,
+      );
+      state.x = next.x;
+      state.z = next.z;
+    }
+    if (state.biteTimer < 0.18) {
+      const aimAngle = Math.atan2(state.biteDirX, state.biteDirZ);
+      state.facing = turnAngleWeighted(state.facing, aimAngle, 8.5, 12.0, dt);
+    }
+    if (!state.biteSnapped && state.biteTimer >= BEAST_BITE_SNAP_TIME) {
+      state.biteSnapped = true;
+      events.biteSnap = {
+        x: state.x,
+        z: state.z,
+        dirX: state.biteDirX,
+        dirZ: state.biteDirZ,
+      };
+    }
+    if (state.biteTimer >= BEAST_BITE_DURATION) {
+      state.biteActive = false;
+      state.biteTimer = 0;
     }
   }
 
