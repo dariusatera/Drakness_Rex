@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { createSkinnedSmokeMaterial, SmokeShaderUniforms } from './shaders';
-import { BEAST_RUN_SPEED, BEAST_WALK_SPEED, BeastState } from './types';
+import { BEAST_RUN_SPEED, BEAST_WALK_SPEED, BeastState, METEOR_MELT_END } from './types';
 import type { BeastAuraAnchors } from './vfxSystem';
 
 interface BoneRestData {
@@ -47,6 +47,7 @@ interface FootGaitState {
   stepHeight: number;
   plantTimer: number;
   initialized: boolean;
+  isSettleStep: boolean;
 }
 
 // Massive 1.35x scaled T-Rex (was 4.0 -> 5.4 units tall, ~11.8 units snout-to-tail)
@@ -211,6 +212,7 @@ function createFootGaitState(side: 1 | -1): FootGaitState {
     stepHeight: 0.5,
     plantTimer: 0.5,
     initialized: false,
+    isSettleStep: false,
   };
 }
 
@@ -779,16 +781,24 @@ export class SmokeBeastRig {
 
       if (foot.stepProgress >= 1) {
         // Firm heavy foot plant locked to ground at y = 0!
+        const wasSettle = foot.isSettleStep;
         foot.stepping = false;
         foot.stepProgress = 0;
         foot.plantTimer = 0;
+        foot.isSettleStep = false;
         foot.worldPos.set(foot.stepTargetPos.x, 0, foot.stepTargetPos.z);
 
-        const settleScale = speed < 1.2 ? 0.62 : 1.0;
-        const plantStrength = THREE.MathUtils.lerp(0.9, 1.28, runBlend) * settleScale;
-        this.stompDropVel -= 4.2 * plantStrength;
-        this.stompRollVel += foot.side * 3.8 * plantStrength;
-        onFootPlant?.(foot.worldPos.x, foot.worldPos.z, state.facing, plantStrength, runBlend > 0.5);
+        if (wasSettle) {
+          // Quiet idle-stance correction: gentle weight shift without firing a duplicate stomp boom
+          this.stompDropVel -= 1.2;
+          this.stompRollVel += foot.side * 1.1;
+        } else {
+          const settleScale = speed < 1.2 ? 0.72 : 1.0;
+          const plantStrength = THREE.MathUtils.lerp(0.9, 1.28, runBlend) * settleScale;
+          this.stompDropVel -= 4.2 * plantStrength;
+          this.stompRollVel += foot.side * 3.8 * plantStrength;
+          onFootPlant?.(foot.worldPos.x, foot.worldPos.z, state.facing, plantStrength, runBlend > 0.5);
+        }
       } else {
         const p = foot.stepProgress;
         // Arrive horizontally slightly early so the final phase slams straight down
@@ -844,6 +854,7 @@ export class SmokeBeastRig {
       if (behindHip > behindThreshold || distToNeutral > distThreshold) {
         const stepDur = THREE.MathUtils.lerp(0.36, 0.23, runBlend);
         foot.stepping = true;
+        foot.isSettleStep = false;
         foot.stepProgress = 0;
         foot.stepStartPos.copy(foot.worldPos);
         foot.stepDuration = stepDur;
@@ -854,14 +865,15 @@ export class SmokeBeastRig {
           _vNeutral.z + state.vz * stepDur + velDirZ * reachAhead,
         );
       }
-    } else if (distToNeutral > 0.85 && !other.stepping) {
-      // Short corrective settle step when coming to a halt
+    } else if (distToNeutral > 1.15 && !other.stepping && other.plantTimer >= 0.22) {
+      // Quiet corrective settle step when coming to a halt with splayed feet
       foot.stepping = true;
+      foot.isSettleStep = true;
       foot.stepProgress = 0;
       foot.stepStartPos.copy(foot.worldPos);
       foot.stepTargetPos.copy(_vNeutral);
       foot.stepDuration = 0.28;
-      foot.stepHeight = 0.36;
+      foot.stepHeight = 0.3;
     }
   }
 
@@ -870,6 +882,8 @@ export class SmokeBeastRig {
     this.rightFoot.initialized = false;
     this.leftFoot.stepping = false;
     this.rightFoot.stepping = false;
+    this.leftFoot.isSettleStep = false;
+    this.rightFoot.isSettleStep = false;
     this.leftFoot.plantTimer = 0.5;
     this.rightFoot.plantTimer = 0.5;
     this.facingInitialized = false;
@@ -887,6 +901,13 @@ export class SmokeBeastRig {
     this.eyeDashFlare = 0;
     this.eyeBreathFlare = 0;
     this.prevFacing = state.facing;
+    this.modelPivot.visible = true;
+    this.contactShadow.visible = true;
+    this.modelSpinGroup.rotation.set(0, 0, 0);
+    this.scaleX = 1;
+    this.scaleY = 1;
+    this.scaleZ = 1;
+    this.modelPivot.scale.set(1, 1, 1);
   }
 
   /**
@@ -941,11 +962,13 @@ export class SmokeBeastRig {
         ? 2.2
         : state.action === 'breath_charge'
           ? 1.35 + state.breathCharge * 0.85
-          : state.action === 'dash' || state.action === 'leap_slam'
-            ? 2.0
-            : state.action === 'slash' || state.action === 'leap_up'
-              ? 1.55
-              : 1.05;
+          : state.action === 'leap_charge'
+            ? 1.4 + state.slamCharge * 1.1
+            : state.action === 'dash' || state.action === 'leap_slam'
+              ? 2.0
+              : state.action === 'slash' || state.action === 'leap_up'
+                ? 1.55
+                : 1.05;
 
     this.skinnedSmoke.uniforms.uTime.value = elapsed;
     this.skinnedSmoke.uniforms.uTurbulence.value = turbulence;
@@ -985,7 +1008,11 @@ export class SmokeBeastRig {
       0.44 - state.y * 0.018,
     );
 
-    const isMeteor = state.action === 'leap_up' || state.action === 'leap_slam';
+    const isMeteorMelt = state.action === 'leap_up' && state.actionTimer < METEOR_MELT_END;
+    const isMeteorAirborne =
+      (state.action === 'leap_up' && state.actionTimer >= METEOR_MELT_END) ||
+      state.action === 'leap_slam';
+    const isImpactFreeze = state.action === 'leap_recover' && state.hitstop > 0;
     const isComet = state.action === 'dash';
 
     // Flare the real head-attached eyes fiercely during Comet Dash & Black Flame Breath
@@ -995,63 +1022,100 @@ export class SmokeBeastRig {
         ? 1.0
         : state.action === 'breath_charge'
           ? 0.25 + state.breathCharge * 0.65
-          : 0;
+          : state.action === 'leap_charge'
+            ? 0.35 + state.slamCharge * 0.85
+            : state.action === 'leap_recover' && state.slamStage === 2
+              ? 0.75
+              : 0;
     this.eyeBreathFlare = THREE.MathUtils.damp(this.eyeBreathFlare, targetBreathEye, 16, dt);
     const eyeFlareScale = 1 + Math.max(this.eyeDashFlare * 0.42, this.eyeBreathFlare * 0.48);
     for (const eye of this.headEyeHolders) {
       eye.holder.scale.copy(eye.baseScale).multiplyScalar(eyeFlareScale);
     }
 
-    if (isMeteor) {
-      this.modelPivot.position.set(0, state.y + 0.18, 0);
-      this.modelSpinGroup.rotation.x = elapsed * (state.action === 'leap_slam' ? 13.5 : 9.0);
-      this.modelSpinGroup.rotation.z = Math.sin(elapsed * 8.0) * 0.28;
-    } else if (isComet) {
-      this.modelPivot.position.set(0, 0.42, 0);
-      this.modelSpinGroup.rotation.x = 0.08;
-      this.modelSpinGroup.rotation.z = 0;
+    // Visibility & Squash/Reform handoff across the 6-phase SmokeMeteorForm sequence:
+    // - Phase 1 (0.00-0.14s): Rapidly squash T-Rex_LowPoly flat (scale.y -> 0.25, widen X/Z) and hide inside puddle
+    // - Phases 2-5 (0.14-0.78s incl. impact hitstop): Hide solid dinosaur mesh & shadow completely
+    // - Phase 6 (0.78-0.98s): Unhide inside settling impact cloud and spring up from low crouched landing pose
+    if (isMeteorMelt) {
+      const meltP = THREE.MathUtils.clamp(state.actionTimer / METEOR_MELT_END, 0, 1);
+      const squashEase = 1 - Math.pow(1 - meltP, 2.2);
+      this.modelPivot.visible = meltP < 0.74;
+      this.contactShadow.visible = meltP < 0.55;
+      this.modelPivot.position.set(0, 0, 0);
+      this.modelSpinGroup.rotation.set(0, 0, 0);
+      this.scaleX = 1 + squashEase * 0.46;
+      this.scaleY = Math.max(0.24, 1 - squashEase * 0.76);
+      this.scaleZ = 1 + squashEase * 0.34;
+      this.modelPivot.scale.set(this.scaleX, this.scaleY, this.scaleZ);
+    } else if (isMeteorAirborne || isImpactFreeze) {
+      this.modelPivot.visible = false;
+      this.contactShadow.visible = false;
+      this.modelPivot.position.set(0, 0, 0);
+      this.modelSpinGroup.rotation.set(0, 0, 0);
+      // Pre-seed crouched landing squash so Phase 6 springs cleanly up on the very first visible frame
+      this.scaleX = 1.32;
+      this.scaleY = 0.42;
+      this.scaleZ = 1.24;
+      this.modelPivot.scale.set(this.scaleX, this.scaleY, this.scaleZ);
     } else {
-      this.modelPivot.position.set(0, state.y, 0);
-      this.modelSpinGroup.rotation.x = 0;
-      this.modelSpinGroup.rotation.z = 0;
-    }
+      this.modelPivot.visible = true;
+      this.contactShadow.visible = true;
+      if (isComet) {
+        this.modelPivot.position.set(0, 0.42, 0);
+        this.modelSpinGroup.rotation.x = 0.08;
+        this.modelSpinGroup.rotation.z = 0;
+      } else {
+        this.modelPivot.position.set(0, state.y, 0);
+        this.modelSpinGroup.rotation.x = 0;
+        this.modelSpinGroup.rotation.z = 0;
+      }
 
-    // Subtle impact & stomp squash-and-stretch damping
-    let targetSX = 1;
-    let targetSY = 1;
-    let targetSZ = 1;
-    if (state.action === 'leap_recover') {
-      const p = state.actionTimer / Math.max(0.01, state.actionDuration);
-      const squash = Math.max(0, 1 - p * 1.4);
-      targetSX = 1 + squash * 0.2;
-      targetSY = 1 - squash * 0.2;
-      targetSZ = 1 + squash * 0.14;
-    } else if (state.action === 'slash') {
-      const p = state.actionTimer / Math.max(0.01, state.actionDuration);
-      const lunge = Math.sin(p * Math.PI);
-      targetSX = 1 - lunge * 0.06;
-      targetSY = 1 + lunge * 0.05;
-      targetSZ = 1 + lunge * 0.14;
-    } else if (isComet) {
-      targetSX = 0.9;
-      targetSY = 0.86;
-      targetSZ = 1.2;
-    } else if (isMeteor) {
-      targetSX = 0.95;
-      targetSY = 0.95;
-      targetSZ = 0.92;
-    } else {
-      const squashAmt = Math.max(0, -this.stompDrop);
-      targetSY = 1 - squashAmt * 0.16;
-      targetSX = 1 + squashAmt * 0.08;
-      targetSZ = 1 + squashAmt * 0.05;
-    }
+      // Subtle impact & stomp squash-and-stretch damping
+      let targetSX = 1;
+      let targetSY = 1;
+      let targetSZ = 1;
+      if (state.action === 'leap_recover') {
+        // Phase 6: Spring cleanly up from crouched landing compression into normal stance (faster rise for Stage 2 Roar!)
+        const p = THREE.MathUtils.clamp(state.actionTimer / Math.max(0.01, state.actionDuration), 0, 1);
+        const riseWindow = state.slamStage === 2 ? Math.min(1, p / 0.36) : p;
+        const rise = 1 - Math.pow(1 - riseWindow, 2.4);
+        const overshoot = Math.sin(riseWindow * Math.PI) * (state.slamStage === 2 ? 0.1 : 0.07);
+        this.scaleX = THREE.MathUtils.lerp(1.32, 1.0, rise) - overshoot * 0.4;
+        this.scaleY = THREE.MathUtils.lerp(0.42, 1.0, rise) + overshoot;
+        this.scaleZ = THREE.MathUtils.lerp(1.24, 1.0, rise) - overshoot * 0.3;
+        this.modelPivot.scale.set(this.scaleX, this.scaleY, this.scaleZ);
+      } else {
+        if (state.action === 'leap_charge') {
+          const c = state.slamCharge;
+          const vib = c >= 0.95 ? Math.sin(elapsed * 62) * 0.025 : 0;
+          targetSX = 1 + c * 0.12 + vib;
+          targetSY = 1 - c * 0.14 - vib;
+          targetSZ = 1 + c * 0.08;
+        } else if (state.action === 'slash') {
+          const p = state.actionTimer / Math.max(0.01, state.actionDuration);
+          const lunge = Math.sin(p * Math.PI);
+          targetSX = 1 - lunge * 0.06;
+          targetSY = 1 + lunge * 0.05;
+          targetSZ = 1 + lunge * 0.14;
+        } else if (isComet) {
+          targetSX = 0.9;
+          targetSY = 0.86;
+          targetSZ = 1.2;
+        } else {
+          const squashAmt = Math.max(0, -this.stompDrop);
+          targetSY = 1 - squashAmt * 0.16;
+          targetSX = 1 + squashAmt * 0.08;
+          targetSZ = 1 + squashAmt * 0.05;
+        }
 
-    const damp = 1 - Math.exp(-15 * dt);
-    this.scaleX += (targetSX - this.scaleX) * damp;
-    this.scaleY += (targetSY - this.scaleY) * damp;
-    this.scaleZ += (targetSZ - this.scaleZ) * damp;
-    this.modelPivot.scale.set(this.scaleX, this.scaleY, this.scaleZ);
+        const damp = 1 - Math.exp(-15 * dt);
+        this.scaleX += (targetSX - this.scaleX) * damp;
+        this.scaleY += (targetSY - this.scaleY) * damp;
+        this.scaleZ += (targetSZ - this.scaleZ) * damp;
+        this.modelPivot.scale.set(this.scaleX, this.scaleY, this.scaleZ);
+      }
+    }
 
     if (!this.modelLoaded) return;
 
@@ -1071,39 +1135,33 @@ export class SmokeBeastRig {
     const moveBlend = THREE.MathUtils.clamp(speed / (BEAST_WALK_SPEED * 0.55), 0, 1);
 
     // -------------------------------------------------------------------------
-    // AIRBORNE METEOR SLAM (legs tucked, spine/tail curled tightly)
+    // METEOR SLAM PHASES 1–5 (Melt squash into puddle -> hidden while SmokeMeteorForm flies)
     // -------------------------------------------------------------------------
-    if (isMeteor) {
+    if (isMeteorMelt) {
+      const meltP = THREE.MathUtils.clamp(state.actionTimer / METEOR_MELT_END, 0, 1);
+      this.frontTurnBend = 0;
+      this.tailTurnBend.fill(0);
+
+      // Crouch spine, head, and tail rapidly down into the erupting smoke puddle
+      this.setPelvisOffset(-0.18 * meltP, fastBlend);
+      this.setBonePose('pelvis', 0.24 * meltP, 0, 0, fastBlend);
+      this.setBonePose('spine.01', 0.26 * meltP, 0, 0, fastBlend);
+      this.setBonePose('spine.02', 0.28 * meltP, 0, 0, fastBlend);
+      this.setBonePose('chest', 0.32 * meltP, 0, 0, fastBlend);
+      this.setBonePose('neck.01', 0.28 * meltP, 0, 0, fastBlend);
+      this.setBonePose('neck.02', 0.16 * meltP, 0, 0, fastBlend);
+      this.setBonePose('head', -0.22 * meltP, 0, 0, fastBlend);
+      this.setBonePose('jaw', -0.34 + 0.38 * meltP, 0, 0, fastBlend);
+      this.root.updateMatrixWorld(true);
+      return;
+    }
+
+    if (isMeteorAirborne || isImpactFreeze) {
       this.wasMidAir = true;
       this.leftFoot.initialized = false;
       this.rightFoot.initialized = false;
       this.frontTurnBend = 0;
       this.tailTurnBend.fill(0);
-
-      this.setPelvisOffset(-0.05, fastBlend);
-      this.setBonePose('pelvis', 0.28, 0, 0, fastBlend);
-      this.setBonePose('spine.01', 0.34, 0, 0, fastBlend);
-      this.setBonePose('spine.02', 0.38, 0, 0, fastBlend);
-      this.setBonePose('chest', 0.42, 0, 0, fastBlend);
-      this.setBonePose('neck.01', 0.4, 0, 0, fastBlend);
-      this.setBonePose('neck.02', 0.36, 0, 0, fastBlend);
-      this.setBonePose('head', 0.3, 0, 0, fastBlend);
-      this.setBonePose('jaw', -0.18, 0, 0, fastBlend);
-
-      this.setBonePose('tail.01', -0.4, 0, 0, fastBlend);
-      this.setBonePose('tail.02', -0.44, 0, 0, fastBlend);
-      this.setBonePose('tail.03', -0.48, 0, 0, fastBlend);
-      this.setBonePose('tail.04', -0.5, 0, 0, fastBlend);
-      this.setBonePose('tail.05', -0.52, 0, 0, fastBlend);
-
-      for (const side of ['L', 'R'] as const) {
-        this.setBonePose(`thigh.${side}`, -0.95, 0, 0, fastBlend);
-        this.setBonePose(`shin.${side}`, 1.25, 0, 0, fastBlend);
-        this.setBonePose(`metatarsus.${side}`, -0.9, 0, 0, fastBlend);
-        this.setBonePose(`foot.${side}`, 0.5, 0, 0, fastBlend);
-        this.setBonePose(`upper_arm.${side}`, 0.48, 0, 0, fastBlend);
-        this.setBonePose(`forearm.${side}`, -0.38, 0, 0, fastBlend);
-      }
       this.root.updateMatrixWorld(true);
       return;
     }
@@ -1271,24 +1329,75 @@ export class SmokeBeastRig {
     }
     const upperBiteBlend = state.biteActive ? fastBlend : bendPoseBlend;
 
-    if (state.action === 'leap_recover') {
-      // Heavy stomp crouch compression with spring recovery
-      const p = state.actionTimer / Math.max(0.01, state.actionDuration);
-      const spring = Math.max(0, 1 - p * 1.1) * (1 + Math.sin(p * Math.PI * 2) * 0.14);
+    if (state.action === 'leap_charge') {
+      // Hold SPACE Meteor Charge: crouched low predator coil + intense muscular tremor once >= 0.95!
+      const c = state.slamCharge;
+      const ready = c >= 0.95;
+      const tremor = ready ? Math.sin(elapsed * 60) * 0.045 : c * Math.sin(elapsed * 28) * 0.012;
+      const tremorYaw = ready ? Math.cos(elapsed * 53) * 0.035 : 0;
+      const crouch = 0.25 + c * 0.75;
 
-      this.setPelvisOffset(-0.15 * spring + this.stompDrop * 0.08, fastBlend);
-      this.setBonePose('pelvis', 0.18 * spring, 0, inwardBankRoll * 0.4, fastBlend);
-      this.setBonePose('spine.01', 0.22 * spring, 0.19 * 0.55 * this.frontTurnBend, 0, fastBlend);
-      this.setBonePose('spine.02', 0.2 * spring, 0.22 * 0.55 * this.frontTurnBend, 0, fastBlend);
-      this.setBonePose('chest', 0.24 * spring, 0.24 * 0.55 * this.frontTurnBend, inwardBankRoll * 0.2, fastBlend);
-      this.setBonePose('neck.01', 0.14 * spring, 0.26 * 0.55 * this.frontTurnBend, 0, fastBlend);
-      this.setBonePose('neck.02', -0.14 * spring, 0.26 * 0.55 * this.frontTurnBend, 0, fastBlend);
-      this.setBonePose('head', -0.24 * spring, 0.25 * 0.55 * this.frontTurnBend, 0, fastBlend);
-      this.setBonePose('jaw', -0.32 + 0.42 * spring, 0, 0, fastBlend);
+      this.setPelvisOffset(Math.max(-0.115, -0.11 * crouch + this.stompDrop * 0.1), blend);
+      this.setBonePose('pelvis', 0.16 * crouch, 0, tremor * 0.5 + this.stompRoll * 0.12, blend);
+      this.setBonePose('spine.01', 0.2 * crouch + tremor * 0.4, 0.14 * this.frontTurnBend, 0, bendPoseBlend);
+      this.setBonePose('spine.02', 0.24 * crouch + tremor * 0.5, 0.16 * this.frontTurnBend, 0, bendPoseBlend);
+      this.setBonePose('chest', 0.28 * crouch + tremor * 0.7, 0.18 * this.frontTurnBend + tremorYaw, 0, bendPoseBlend);
+      this.setBonePose('neck.01', 0.2 * crouch + tremor, 0.22 * this.frontTurnBend - tremorYaw, 0, bendPoseBlend);
+      this.setBonePose('neck.02', 0.1 * crouch + tremor, 0.22 * this.frontTurnBend + tremorYaw, 0, bendPoseBlend);
+      this.setBonePose('head', -0.26 * crouch + tremor * 1.2, 0.24 * this.frontTurnBend + tremorYaw, 0, bendPoseBlend);
+      this.setBonePose('jaw', -0.34 + (ready ? 0.22 + Math.sin(elapsed * 42) * 0.04 : 0.1 * c), 0, 0, fastBlend);
 
       for (const side of ['L', 'R'] as const) {
-        this.setBonePose(`upper_arm.${side}`, -0.28 * spring, 0, 0, fastBlend);
-        this.setBonePose(`forearm.${side}`, 0.22 * spring, 0, 0, fastBlend);
+        this.setBonePose(`upper_arm.${side}`, -0.36 * crouch, 0, 0, blend);
+        this.setBonePose(`forearm.${side}`, 0.3 * crouch, 0, 0, blend);
+      }
+    } else if (state.action === 'leap_recover' && state.slamStage === 2) {
+      // Stage 2 Phase 6 (~0.42s): Rise from crouch -> triumphant Predator Roar Finisher (jaw open ~0.8 rad + tail whip!)
+      const p = THREE.MathUtils.clamp(state.actionTimer / Math.max(0.01, state.actionDuration), 0, 1);
+      const crouch = Math.pow(Math.max(0, 1 - p / 0.24), 1.5);
+      const roarUp = THREE.MathUtils.clamp((p - 0.1) / 0.16, 0, 1);
+      const roarDown = p > 0.68 ? Math.max(0, 1 - (p - 0.68) / 0.32) : 1.0;
+      const roar = roarUp * roarDown;
+      const roarTremor = roar * Math.sin(elapsed * 52) * 0.032;
+      const roarYaw = roar * Math.sin(elapsed * 18) * 0.12;
+
+      this.setPelvisOffset(-0.115 * crouch + 0.025 * roar, fastBlend);
+      this.setBonePose('pelvis', 0.22 * crouch - 0.06 * roar, roarYaw * 0.25, 0, fastBlend);
+      this.setBonePose('spine.01', 0.24 * crouch - 0.1 * roar, roarYaw * 0.3, 0, fastBlend);
+      this.setBonePose('spine.02', 0.22 * crouch - 0.14 * roar, roarYaw * 0.35, 0, fastBlend);
+      this.setBonePose('chest', 0.26 * crouch - 0.2 * roar + roarTremor, roarYaw * 0.4, 0, fastBlend);
+      this.setBonePose('neck.01', 0.22 * crouch - 0.24 * roar + roarTremor, roarYaw * 0.5, 0, fastBlend);
+      this.setBonePose('neck.02', 0.12 * crouch - 0.22 * roar - roarTremor, roarYaw * 0.55, 0, fastBlend);
+      this.setBonePose('head', -0.24 * crouch - 0.26 * roar + roarTremor * 1.2, roarYaw * 0.6, 0, fastBlend);
+      // Snap jaw wide open (~0.8 rad from -0.34 rest -> +0.46) during triumphant roar!
+      this.setBonePose('jaw', -0.34 + 0.8 * roar + roarTremor * 1.3, 0, 0, fastBlend);
+
+      for (const side of ['L', 'R'] as const) {
+        this.setBonePose(`upper_arm.${side}`, -0.32 * crouch + 0.28 * roar, 0, 0, fastBlend);
+        this.setBonePose(`forearm.${side}`, 0.26 * crouch - 0.22 * roar, 0, 0, fastBlend);
+      }
+    } else if (state.action === 'leap_recover') {
+      // Phase 6 (0.78s - 0.98s): Reform up out of low crouched landing pose (pelvis dipped, head low, jaw snapping shut)
+      const p = THREE.MathUtils.clamp(state.actionTimer / Math.max(0.01, state.actionDuration), 0, 1);
+      const crouch = Math.pow(Math.max(0, 1 - p), 1.45);
+      // Jaw starts open right as T-Rex emerges, then snaps sharply shut across p = 0 -> 0.38
+      const jawSnapT = THREE.MathUtils.clamp(p / 0.38, 0, 1);
+      const jawAngle = THREE.MathUtils.lerp(0.28, -0.34, jawSnapT * jawSnapT);
+
+      // Keep pelvis dip clamped within healthy Leg R IK margin (-0.115) while visual pivot scale handles deep squash
+      this.setPelvisOffset(-0.115 * crouch + this.stompDrop * 0.06, fastBlend);
+      this.setBonePose('pelvis', 0.24 * crouch, 0, inwardBankRoll * 0.4, fastBlend);
+      this.setBonePose('spine.01', 0.28 * crouch, 0.19 * 0.55 * this.frontTurnBend, 0, fastBlend);
+      this.setBonePose('spine.02', 0.26 * crouch, 0.22 * 0.55 * this.frontTurnBend, 0, fastBlend);
+      this.setBonePose('chest', 0.3 * crouch, 0.24 * 0.55 * this.frontTurnBend, inwardBankRoll * 0.2, fastBlend);
+      this.setBonePose('neck.01', 0.24 * crouch, 0.26 * 0.55 * this.frontTurnBend, 0, fastBlend);
+      this.setBonePose('neck.02', 0.14 * crouch, 0.26 * 0.55 * this.frontTurnBend, 0, fastBlend);
+      this.setBonePose('head', -0.28 * crouch, 0.25 * 0.55 * this.frontTurnBend, 0, fastBlend);
+      this.setBonePose('jaw', jawAngle, 0, 0, fastBlend);
+
+      for (const side of ['L', 'R'] as const) {
+        this.setBonePose(`upper_arm.${side}`, -0.34 * crouch, 0, 0, fastBlend);
+        this.setBonePose(`forearm.${side}`, 0.28 * crouch, 0, 0, fastBlend);
       }
     } else if (state.action === 'slash') {
       // Smoke Slash: anticipation pull-back -> aggressive neck/head lunge + jaw snap
@@ -1497,7 +1606,14 @@ export class SmokeBeastRig {
         const runSwish = Math.sin(elapsed * 6.8 - i * 0.6) * (0.035 + i * 0.024);
         const locoSwish = THREE.MathUtils.lerp(walkSwish, runSwish, runBlend);
         swish = THREE.MathUtils.lerp(idleSwish, locoSwish, moveBlend) * strideYawScale;
-        if (state.action === 'leap_recover' || state.action === 'slash') {
+        if (state.action === 'leap_recover' && state.slamStage === 2) {
+          // Dramatic triumphant tail whip during Stage 2 Predator Roar Finisher!
+          const rp = THREE.MathUtils.clamp(state.actionTimer / Math.max(0.01, state.actionDuration), 0, 1);
+          swish = Math.sin(rp * Math.PI * 3.0 - i * 0.55) * (1 - rp * 0.45) * (0.22 + i * 0.06);
+        } else if (state.action === 'leap_charge') {
+          const c = state.slamCharge;
+          swish = Math.sin(elapsed * (c >= 0.95 ? 36 : 8) - i * 0.6) * (0.04 + c * 0.05);
+        } else if (state.action === 'leap_recover' || state.action === 'slash') {
           swish *= 0.35;
         } else if (state.action === 'breath_charge') {
           swish *= 0.35;

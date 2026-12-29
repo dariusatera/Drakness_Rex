@@ -22,7 +22,13 @@ import {
   BEAST_BREATH_QUICK_PUFF_DURATION,
   BEAST_DASH_DURATION,
   BEAST_LEAP_SLAM_DURATION,
+  BEAST_LEAP_STAGE2_HEIGHT,
+  BEAST_LEAP_STAGE2_UP_DURATION,
   BEAST_LEAP_UP_DURATION,
+  BEAST_SLAM_AFTERSHOCK_DELAY,
+  BEAST_SLAM_CHARGE_TIME,
+  BEAST_SLAM_STAGE2_CANCEL_TIME,
+  BEAST_SLAM_STAGE2_COOLDOWN,
   BEAST_SLASH_DURATION,
   BEAST_WALK_SPEED,
   INPUT_BUFFER_WINDOW,
@@ -354,4 +360,105 @@ test('Ferocious Bite layers cleanly over walking, triggers jaw snap at 0.14s, an
   );
   assert.equal(state.biteActive, false, `bite overlay should finish after ${BEAST_BITE_DURATION}s`);
   assert.equal(state.action, 'walk');
+});
+
+test('Meteor Slam Stage 2 charges over 0.85s at ~20% walk speed, fires apex flare, 50ms hitstop, wave 2 aftershock at 0.14s, roar finisher, and cancels early after 0.25s', () => {
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  input.slamHeld = true;
+  input.right = true;
+  input.slamTargetX = 6.5;
+  input.slamTargetZ = -3.0;
+
+  const startEv = stepBeastSimulation(state, input, 0.02);
+  assert.equal(startEv.slamChargeStarted, true);
+  assert.equal(state.action, 'leap_charge');
+
+  // Hold past 0.85s full charge
+  for (let i = 0; i < 45; i++) {
+    stepBeastSimulation(state, input, 0.02);
+  }
+  assert.equal(state.slamCharge, 1);
+  const chargeSpeed = Math.hypot(state.vx, state.vz);
+  assert.ok(
+    chargeSpeed <= BEAST_WALK_SPEED * 0.25,
+    `expected meteor charge movement <= 25% walk speed, got ${chargeSpeed.toFixed(2)}`,
+  );
+
+  // Release at full charge -> Stage 2 launch with 4.2s cooldown & higher peak
+  input.slamHeld = false;
+  input.slamReleased = true;
+  input.right = false;
+  const launchEv = stepBeastSimulation(state, input, 0.02);
+  assert.equal(launchEv.leapStarted, true);
+  assert.equal(state.action, 'leap_up');
+  assert.equal(state.slamStage, 2);
+  assert.ok(state.cooldowns.slam >= BEAST_SLAM_STAGE2_COOLDOWN - 0.05);
+  assert.equal(state.leapPeakY, BEAST_LEAP_STAGE2_HEIGHT);
+
+  let maxY = 0;
+  let apexFlared = false;
+  let impactStage = 0;
+  let hitstopAtImpact = 0;
+  let aftershockFired = false;
+  let aftershockDelay = -1;
+  let roarFired = false;
+  let timeSinceImpact = -1;
+
+  const totalSim = BEAST_LEAP_STAGE2_UP_DURATION + BEAST_LEAP_SLAM_DURATION + 0.5;
+  for (let t = 0; t < totalSim; t += 0.01) {
+    const ev = stepBeastSimulation(state, input, 0.01);
+    maxY = Math.max(maxY, state.y);
+    if (ev.slamApexFlare) apexFlared = true;
+    if (ev.slamImpact) {
+      impactStage = ev.slamImpact.stage;
+      hitstopAtImpact = state.hitstop;
+      timeSinceImpact = 0;
+    } else if (timeSinceImpact >= 0 && state.hitstop === 0) {
+      timeSinceImpact += 0.01;
+    }
+    if (ev.slamAftershock) {
+      aftershockFired = true;
+      aftershockDelay = timeSinceImpact;
+    }
+    if (ev.slamRoarFinisher) {
+      roarFired = true;
+    }
+    // Verify smooth early movement cancel after 0.25s of Stage 2 Roar Finisher
+    if (state.action === 'leap_recover' && state.actionTimer >= BEAST_SLAM_STAGE2_CANCEL_TIME) {
+      input.right = true;
+      stepBeastSimulation(state, input, 0.01);
+      assert.equal(state.action, 'walk', 'should allow early movement cancel after 0.25s on Stage 2 roar');
+      break;
+    }
+  }
+
+  assert.ok(maxY > 14.5, `Stage 2 should rocket higher than Stage 1, got maxY=${maxY.toFixed(2)}`);
+  assert.equal(apexFlared, true, 'Stage 2 should emit apex molten flare event');
+  assert.equal(impactStage, 2, 'Stage 2 impact should report stage === 2');
+  assert.ok(Math.abs(hitstopAtImpact - 0.05) < 1e-6, 'Stage 2 impact should apply 50ms hitstop');
+  assert.equal(aftershockFired, true, 'Stage 2 should fire Wave 2 rolling aftershock');
+  assert.ok(
+    aftershockDelay >= BEAST_SLAM_AFTERSHOCK_DELAY - 0.02 &&
+      aftershockDelay <= BEAST_SLAM_AFTERSHOCK_DELAY + 0.03,
+    `expected Wave 2 aftershock near ${BEAST_SLAM_AFTERSHOCK_DELAY}s, got ${aftershockDelay.toFixed(3)}s`,
+  );
+  assert.equal(roarFired, true, 'Stage 2 Phase 6 should trigger Predator Roar Finisher');
+
+  // Partial charge release (< 0.95) must fire Stage 1 with standard cooldown
+  const partialState = createInitialBeastState();
+  const partialInput = createEmptyInput();
+  partialInput.slamHeld = true;
+  stepBeastSimulation(partialState, partialInput, 0.02);
+  for (let i = 0; i < 15; i++) {
+    stepBeastSimulation(partialState, partialInput, 0.02);
+  }
+  assert.ok(partialState.slamCharge < 0.95 && partialState.slamCharge > 0.2);
+  partialInput.slamHeld = false;
+  partialInput.slamReleased = true;
+  const partialEv = stepBeastSimulation(partialState, partialInput, 0.02);
+  assert.equal(partialEv.leapStarted, true);
+  assert.equal(partialState.slamStage, 1);
+  assert.ok(partialState.cooldowns.slam <= SKILL_COOLDOWNS.slam + 0.01);
+  assert.equal(BEAST_SLAM_CHARGE_TIME, 0.85);
 });

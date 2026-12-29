@@ -1,5 +1,5 @@
 import { ReactNode } from 'react';
-import { HudSnapshot, SkillId } from '../game/types';
+import { BEAST_SLAM_STAGE2_COOLDOWN, HudSnapshot, SkillId } from '../game/types';
 
 interface GameHudProps {
   hud: HudSnapshot;
@@ -371,14 +371,29 @@ export function GameHud({
           <div className="pointer-events-auto flex items-stretch gap-1.5 bg-[#120e1c]/92 border-2 border-[#31264a] p-1.5 pixel-box">
             {skills.map((skill) => {
               const isBreath = skill.id === 'breath';
-              const charging = isBreath && hud.breathCharging;
-              const firing = isBreath && hud.breathFiring;
-              const fullCharge = charging && hud.breathCharge >= 0.95;
+              const isSlam = skill.id === 'slam';
+              const breathCharging = isBreath && hud.breathCharging;
+              const breathFiring = isBreath && hud.breathFiring;
+              const slamCharging = isSlam && hud.slamCharging;
+              const slamStage2Ready = slamCharging && hud.slamCharge >= 0.95;
+              const slamStage2Active =
+                isSlam &&
+                hud.slamStage === 2 &&
+                (hud.action === 'leap_up' || hud.action === 'leap_slam');
+              const charging = breathCharging || slamCharging;
+              const firing = breathFiring || slamStage2Active;
+              const fullCharge = (breathCharging && hud.breathCharge >= 0.95) || slamStage2Ready;
               const chargePct = isBreath
                 ? Math.round(Math.min(1, Math.max(0, hud.breathCharge)) * 100)
-                : 0;
+                : isSlam
+                  ? Math.round(Math.min(1, Math.max(0, hud.slamCharge)) * 100)
+                  : 0;
               const onCd = !charging && !firing && skill.remaining > 0.04;
-              const pct = onCd ? Math.min(100, (skill.remaining / skill.max) * 100) : 0;
+              const effectiveMax =
+                isSlam && hud.slamStage === 2
+                  ? Math.max(skill.max, BEAST_SLAM_STAGE2_COOLDOWN)
+                  : skill.max;
+              const pct = onCd ? Math.min(100, (skill.remaining / effectiveMax) * 100) : 0;
               return (
                 <button
                   key={skill.id}
@@ -390,13 +405,17 @@ export function GameHud({
                   }}
                   aria-label={`${skill.name} (${skill.keyLabel})`}
                   className={`relative overflow-hidden flex items-center gap-1.5 px-2 py-1 border-2 cursor-pointer transition-colors ${
-                    fullCharge || firing
-                      ? 'bg-[#2e2048] border-[#ffd93b] text-[#fff8d6] animate-pulse shadow-[0_0_10px_rgba(255,217,59,0.75)]'
-                      : charging
-                        ? 'bg-[#251a3d] border-[#a855f7] text-[#faf4e1]'
-                        : onCd
-                          ? 'bg-[#1a1528] border-[#29203d] text-[#8d82a8]'
-                          : 'bg-[#211a34] hover:bg-[#2d2448] border-[#ffd93b]/75 text-[#faf4e1]'
+                    slamStage2Ready || slamStage2Active
+                      ? 'bg-[#3c1d10] border-[#ff6a00] text-[#fff8d6] animate-pulse shadow-[0_0_12px_rgba(255,106,0,0.85)]'
+                      : slamCharging
+                        ? 'bg-[#2c1918] border-[#ffd93b] text-[#faf4e1]'
+                        : fullCharge || firing
+                          ? 'bg-[#2e2048] border-[#ffd93b] text-[#fff8d6] animate-pulse shadow-[0_0_10px_rgba(255,217,59,0.75)]'
+                          : charging
+                            ? 'bg-[#251a3d] border-[#a855f7] text-[#faf4e1]'
+                            : onCd
+                              ? 'bg-[#1a1528] border-[#29203d] text-[#8d82a8]'
+                              : 'bg-[#211a34] hover:bg-[#2d2448] border-[#ffd93b]/75 text-[#faf4e1]'
                   }`}
                 >
                   {/* Cooldown sweep curtain */}
@@ -407,19 +426,32 @@ export function GameHud({
                     />
                   )}
 
-                  {/* Live Black Flame charge gauge fill */}
+                  {/* Live Black Flame / Meteor Slam Stage 2 charge gauge fill */}
                   {(charging || firing) && (
                     <>
                       <span
-                        className="absolute inset-y-0 left-0 bg-[#a855f7]/30 pointer-events-none"
-                        style={{ width: `${firing ? 100 : chargePct}%` }}
+                        className="absolute inset-y-0 left-0 pointer-events-none"
+                        style={{
+                          width: `${firing ? 100 : chargePct}%`,
+                          backgroundColor: isSlam
+                            ? slamStage2Ready || slamStage2Active
+                              ? 'rgba(255, 106, 0, 0.42)'
+                              : 'rgba(255, 184, 46, 0.30)'
+                            : 'rgba(168, 85, 247, 0.30)',
+                        }}
                       />
                       <span className="absolute inset-x-0 bottom-0 h-1 bg-[#09080e]/85 pointer-events-none">
                         <span
                           className="block h-full transition-[width] duration-75"
                           style={{
                             width: `${firing ? 100 : chargePct}%`,
-                            backgroundColor: fullCharge || firing ? '#fff3b0' : '#ffd93b',
+                            backgroundColor: isSlam
+                              ? slamStage2Ready || slamStage2Active
+                                ? '#ff6a00'
+                                : '#ffd93b'
+                              : fullCharge || firing
+                                ? '#fff3b0'
+                                : '#ffd93b',
                           }}
                         />
                       </span>
@@ -442,15 +474,28 @@ export function GameHud({
                     </span>
                     <span
                       className="text-[8px] font-bold tracking-wider whitespace-nowrap"
-                      style={{ color: fullCharge || firing ? '#fff3b0' : skill.keyColor }}
+                      style={{
+                        color:
+                          slamStage2Ready || slamStage2Active
+                            ? '#ffd93b'
+                            : fullCharge || firing
+                              ? '#fff3b0'
+                              : skill.keyColor,
+                      }}
                     >
-                      {firing
-                        ? 'FIRE!'
-                        : fullCharge
-                          ? 'MAX!'
-                          : charging
+                      {isSlam
+                        ? slamStage2Ready || slamStage2Active
+                          ? 'STAGE 2'
+                          : slamCharging
                             ? `${chargePct}%`
-                            : skill.keyLabel}
+                            : skill.keyLabel
+                        : firing
+                          ? 'FIRE!'
+                          : fullCharge
+                            ? 'MAX!'
+                            : charging
+                              ? `${chargePct}%`
+                              : skill.keyLabel}
                     </span>
                   </span>
                 </button>

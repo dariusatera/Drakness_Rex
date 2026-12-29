@@ -4,6 +4,7 @@ export type BeastAction =
   | 'idle'
   | 'walk'
   | 'run'
+  | 'leap_charge'
   | 'leap_up'
   | 'leap_slam'
   | 'leap_recover'
@@ -46,6 +47,9 @@ export interface HudSnapshot {
   breathCharge: number;
   breathCharging: boolean;
   breathFiring: boolean;
+  slamCharge: number;
+  slamCharging: boolean;
+  slamStage: 1 | 2;
 }
 
 export interface InputState {
@@ -57,6 +61,10 @@ export interface InputState {
   moveAxisY: number;
   sprint: boolean;
   slamBuffered: number;
+  slamHeld: boolean;
+  slamReleased: boolean;
+  slamTargetX: number | null;
+  slamTargetZ: number | null;
   slashBuffered: number;
   dashBuffered: number;
   biteBuffered: number;
@@ -96,6 +104,14 @@ export interface BeastState {
   leapTargetX: number;
   leapTargetZ: number;
   slamImpacted: boolean;
+  slamCharge: number;
+  slamStage: 1 | 2;
+  slamApexFlared: boolean;
+  slamAftershockPending: boolean;
+  slamAftershockTimer: number;
+  slamAftershockX: number;
+  slamAftershockZ: number;
+  slamRoarFired: boolean;
   trenchEmitTimer: number;
   breathCharge: number;
   breathPower: number;
@@ -111,8 +127,12 @@ export interface BeastState {
 
 export interface StepEvents {
   footstep: boolean;
+  slamChargeStarted: boolean;
   leapStarted: boolean;
-  slamImpact: { x: number; z: number } | null;
+  slamApexFlare: boolean;
+  slamImpact: { x: number; z: number; stage: 1 | 2 } | null;
+  slamAftershock: { x: number; z: number } | null;
+  slamRoarFinisher: { x: number; z: number; dirX: number; dirZ: number } | null;
   slashTriggered: { x: number; z: number; dirX: number; dirZ: number } | null;
   dashStarted: { x: number; z: number; dirX: number; dirZ: number } | null;
   dashTrenchPoint: { x: number; z: number; dirX: number; dirZ: number } | null;
@@ -152,9 +172,20 @@ export const BEAST_WALK_SPEED = 6.5;
 export const BEAST_RUN_SPEED = 12.6;
 export const BEAST_DASH_SPEED = 36.0;
 export const BEAST_LEAP_HEIGHT = 11.5;
-export const BEAST_LEAP_UP_DURATION = 0.42;
-export const BEAST_LEAP_SLAM_DURATION = 0.22;
-export const BEAST_LEAP_RECOVER_DURATION = 0.34;
+export const BEAST_LEAP_STAGE2_HEIGHT = 15.2;
+export const METEOR_MELT_END = 0.14;
+export const METEOR_ASCENT_END = 0.42;
+export const BEAST_LEAP_UP_DURATION = 0.56;
+export const BEAST_LEAP_STAGE2_UP_DURATION = 0.71;
+export const BEAST_LEAP_SLAM_DURATION = 0.16;
+export const BEAST_LEAP_RECOVER_DURATION = 0.24;
+export const BEAST_LEAP_STAGE2_RECOVER_DURATION = 0.42;
+export const BEAST_SLAM_HOLD_THRESHOLD = 0.25;
+export const BEAST_SLAM_CHARGE_TIME = 0.85;
+export const BEAST_SLAM_STAGE2_COOLDOWN = 4.2;
+export const BEAST_SLAM_STAGE2_CANCEL_TIME = 0.25;
+export const BEAST_SLAM_AFTERSHOCK_DELAY = 0.14;
+export const BEAST_SLAM_MAX_AIM_RANGE = 18.0;
 export const BEAST_SLASH_DURATION = 0.38;
 export const BEAST_DASH_DURATION = 0.52;
 export const BEAST_BITE_DURATION = 0.36;

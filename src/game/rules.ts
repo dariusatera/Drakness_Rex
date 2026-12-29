@@ -11,13 +11,23 @@ import {
   BEAST_LEAP_HEIGHT,
   BEAST_LEAP_RECOVER_DURATION,
   BEAST_LEAP_SLAM_DURATION,
+  BEAST_LEAP_STAGE2_HEIGHT,
+  BEAST_LEAP_STAGE2_RECOVER_DURATION,
+  BEAST_LEAP_STAGE2_UP_DURATION,
   BEAST_LEAP_UP_DURATION,
   BEAST_RUN_SPEED,
+  BEAST_SLAM_AFTERSHOCK_DELAY,
+  BEAST_SLAM_CHARGE_TIME,
+  BEAST_SLAM_MAX_AIM_RANGE,
+  BEAST_SLAM_STAGE2_CANCEL_TIME,
+  BEAST_SLAM_STAGE2_COOLDOWN,
   BEAST_SLASH_DURATION,
   BEAST_WALK_SPEED,
   BeastState,
   DestructionStats,
   InputState,
+  METEOR_ASCENT_END,
+  METEOR_MELT_END,
   SKILL_COOLDOWNS,
   StepEvents,
   WORLD_HALF_EXTENT,
@@ -55,6 +65,14 @@ export function createInitialBeastState(): BeastState {
     leapTargetX: -3.5,
     leapTargetZ: 3.0,
     slamImpacted: false,
+    slamCharge: 0,
+    slamStage: 1,
+    slamApexFlared: false,
+    slamAftershockPending: false,
+    slamAftershockTimer: 0,
+    slamAftershockX: -3.5,
+    slamAftershockZ: 3.0,
+    slamRoarFired: false,
     trenchEmitTimer: 0,
     breathCharge: 0,
     breathPower: 0,
@@ -90,6 +108,10 @@ export function createEmptyInput(): InputState {
     moveAxisY: 0,
     sprint: false,
     slamBuffered: 0,
+    slamHeld: false,
+    slamReleased: false,
+    slamTargetX: null,
+    slamTargetZ: null,
     slashBuffered: 0,
     dashBuffered: 0,
     biteBuffered: 0,
@@ -168,8 +190,12 @@ export function stepBeastSimulation(
 
   const events: StepEvents = {
     footstep: false,
+    slamChargeStarted: false,
     leapStarted: false,
+    slamApexFlare: false,
     slamImpact: null,
+    slamAftershock: null,
+    slamRoarFinisher: null,
     slashTriggered: null,
     dashStarted: null,
     dashTrenchPoint: null,
@@ -200,6 +226,17 @@ export function stepBeastSimulation(
     return events;
   }
 
+  // Stage 2 Wave 2 Rolling Aftershock timer (fires cleanly at t = 0.14s after impact even if recovery is cancelled)
+  if (state.slamAftershockPending) {
+    state.slamAftershockTimer -= dt;
+    if (state.slamAftershockTimer <= 0) {
+      state.slamAftershockPending = false;
+      state.slamAftershockTimer = 0;
+      state.trauma = 1.0;
+      events.slamAftershock = { x: state.slamAftershockX, z: state.slamAftershockZ };
+    }
+  }
+
   const kbRight = (input.right ? 1 : 0) - (input.left ? 1 : 0);
   const kbUp = (input.up ? 1 : 0) - (input.down ? 1 : 0);
   const analogMag = Math.hypot(input.moveAxisX, input.moveAxisY);
@@ -209,16 +246,27 @@ export function stepBeastSimulation(
   const moveVec = screenInputToIsoWorld(rightAxis, upAxis);
   const hasMove = moveVec.x !== 0 || moveVec.z !== 0;
 
+  const recoverCancelReady =
+    state.action === 'leap_recover' &&
+    (state.slamStage === 2
+      ? state.actionTimer >= BEAST_SLAM_STAGE2_CANCEL_TIME
+      : state.actionTimer >= state.actionDuration * 0.55);
+
   const canStartSkill =
     state.action === 'idle' ||
     state.action === 'walk' ||
     state.action === 'run' ||
-    (state.action === 'leap_recover' && state.actionTimer >= state.actionDuration * 0.55);
+    recoverCancelReady;
 
   if (canStartSkill) {
     if (input.slamBuffered > 0 && state.cooldowns.slam <= 0) {
+      // Quick Tap (< 0.25s): Stage 1 Dark Smoke Slam immediately!
       input.slamBuffered = 0;
       state.biteActive = false;
+      state.slamCharge = 0;
+      state.slamStage = 1;
+      state.slamApexFlared = false;
+      state.slamRoarFired = false;
       state.cooldowns.slam = SKILL_COOLDOWNS.slam;
       state.action = 'leap_up';
       state.actionTimer = 0;
@@ -228,7 +276,7 @@ export function stepBeastSimulation(
       state.leapStartZ = state.z;
       const dirX = hasMove ? moveVec.x : Math.sin(state.facing);
       const dirZ = hasMove ? moveVec.z : Math.cos(state.facing);
-      const leapDist = hasMove ? 7.5 : 3.2;
+      const leapDist = hasMove ? 8.5 : 4.5;
       const clampedTarget = clampWorldPos(
         state.x + dirX * leapDist,
         state.z + dirZ * leapDist,
@@ -239,6 +287,19 @@ export function stepBeastSimulation(
       state.targetFacing = state.facing;
       state.leapPeakY = BEAST_LEAP_HEIGHT;
       events.leapStarted = true;
+    } else if ((input.slamHeld || input.slamReleased) && state.cooldowns.slam <= 0) {
+      // Hold (>= 0.25s): Enter Meteor Charge state for Stage 2 aiming & charge!
+      state.biteActive = false;
+      state.action = 'leap_charge';
+      state.actionTimer = 0;
+      state.slamCharge = 0;
+      state.slamStage = 1;
+      state.slamApexFlared = false;
+      state.slamRoarFired = false;
+      const initTarget = computeClampedSlamTarget(state, input, 0);
+      state.leapTargetX = initTarget.x;
+      state.leapTargetZ = initTarget.z;
+      events.slamChargeStarted = true;
     } else if (input.dashBuffered > 0 && state.cooldowns.dash <= 0) {
       input.dashBuffered = 0;
       state.biteActive = false;
@@ -352,14 +413,108 @@ export function stepBeastSimulation(
   }
 
   // Advance active state
-  if (state.action === 'leap_up') {
+  if (state.action === 'leap_charge') {
     state.actionTimer += dt;
-    const p = Math.min(1, state.actionTimer / state.actionDuration);
-    // Ease-out upward launch into swirling ball
-    const easeOut = 1 - Math.pow(1 - p, 2.3);
-    state.y = easeOut * state.leapPeakY;
-    state.x = state.leapStartX + (state.leapTargetX - state.leapStartX) * (p * 0.85);
-    state.z = state.leapStartZ + (state.leapTargetZ - state.leapStartZ) * (p * 0.85);
+    state.y = 0;
+    state.slamCharge = Math.min(1, state.slamCharge + dt / BEAST_SLAM_CHARGE_TIME);
+
+    // Slow movement to ~20% walk speed while crouching and charging Meteor Slam
+    const analogFactor = useAnalog ? 0.45 + 0.55 * Math.min(1, analogMag) : 1.0;
+    const targetSpeed = BEAST_WALK_SPEED * 0.2 * analogFactor;
+    const targetVx = hasMove ? moveVec.x * targetSpeed : 0;
+    const targetVz = hasMove ? moveVec.z * targetSpeed : 0;
+    const blend = 1 - Math.exp(-(hasMove ? 10 : 12) * dt);
+    state.vx += (targetVx - state.vx) * blend;
+    state.vz += (targetVz - state.vz) * blend;
+
+    const speed = Math.hypot(state.vx, state.vz);
+    if (speed > 0.05) {
+      const next = clampWorldPos(state.x + state.vx * dt, state.z + state.vz * dt);
+      state.x = next.x;
+      state.z = next.z;
+    }
+
+    // Aim ground landing target via cursor raycast (or forward direction if no cursor)
+    const aimed = computeClampedSlamTarget(state, input, state.slamCharge);
+    state.leapTargetX = aimed.x;
+    state.leapTargetZ = aimed.z;
+
+    const aimDx = aimed.x - state.x;
+    const aimDz = aimed.z - state.z;
+    if (Math.hypot(aimDx, aimDz) > 0.25) {
+      state.targetFacing = Math.atan2(aimDx, aimDz);
+      state.facing = turnAngleWeighted(state.facing, state.targetFacing, 6.5, 11.0, dt);
+    }
+
+    // Intense seismic tremor once Stage 2 Ready (>= 95%)
+    if (state.slamCharge >= 0.95) {
+      state.trauma = Math.max(state.trauma, 0.16);
+    }
+
+    // On Space keyup: release Stage 2 if >= 0.95 charge, else Stage 1!
+    if (!input.slamHeld || input.slamReleased) {
+      input.slamReleased = false;
+      const isStage2 = state.slamCharge >= 0.95;
+      state.slamStage = isStage2 ? 2 : 1;
+      state.slamCharge = 0;
+      state.slamImpacted = false;
+      state.slamApexFlared = false;
+      state.slamRoarFired = false;
+      state.cooldowns.slam = isStage2 ? BEAST_SLAM_STAGE2_COOLDOWN : SKILL_COOLDOWNS.slam;
+      state.action = 'leap_up';
+      state.actionTimer = 0;
+      state.actionDuration = isStage2 ? BEAST_LEAP_STAGE2_UP_DURATION : BEAST_LEAP_UP_DURATION;
+      state.leapPeakY = isStage2 ? BEAST_LEAP_STAGE2_HEIGHT : BEAST_LEAP_HEIGHT;
+      state.leapStartX = state.x;
+      state.leapStartZ = state.z;
+      const finalTarget = clampWorldPos(state.leapTargetX, state.leapTargetZ);
+      state.leapTargetX = finalTarget.x;
+      state.leapTargetZ = finalTarget.z;
+      const fdx = state.leapTargetX - state.leapStartX;
+      const fdz = state.leapTargetZ - state.leapStartZ;
+      if (Math.hypot(fdx, fdz) > 0.15) {
+        state.facing = Math.atan2(fdx, fdz);
+        state.targetFacing = state.facing;
+      }
+      state.vx = 0;
+      state.vz = 0;
+      events.leapStarted = true;
+    }
+  } else if (state.action === 'leap_up') {
+    state.actionTimer += dt;
+    const t = Math.min(state.actionDuration, state.actionTimer);
+    const dx = state.leapTargetX - state.leapStartX;
+    const dz = state.leapTargetZ - state.leapStartZ;
+
+    if (t < METEOR_MELT_END) {
+      // Phase 1 (0.00s - 0.14s): Melt / Squash into Smoke Puddle at launch spot
+      state.y = 0;
+      state.x = state.leapStartX;
+      state.z = state.leapStartZ;
+    } else if (t < METEOR_ASCENT_END) {
+      // Phase 2 (0.14s - 0.42s): Steep explosive rocket ascent along parabolic arc
+      const u = (t - METEOR_MELT_END) / (METEOR_ASCENT_END - METEOR_MELT_END);
+      const riseEase = 1 - Math.pow(1 - u, 2.35);
+      const horizEase = 0.52 * (1 - Math.pow(1 - u, 1.55));
+      state.y = riseEase * state.leapPeakY;
+      state.x = state.leapStartX + dx * horizEase;
+      state.z = state.leapStartZ + dz * horizEase;
+    } else {
+      // Phase 3: Apex hang-time coil & mid-air turnaround (Stage 2 gets +0.15s extra hang-time!)
+      const apexDur = Math.max(0.01, state.actionDuration - METEOR_ASCENT_END);
+      const u = Math.min(1, (t - METEOR_ASCENT_END) / apexDur);
+      const hoverCrest = Math.sin(u * Math.PI) * (state.slamStage === 2 ? 0.72 : 0.48) - u * u * 0.25;
+      const horizProgress = 0.52 + u * 0.06;
+      state.y = state.leapPeakY + hoverCrest;
+      state.x = state.leapStartX + dx * horizProgress;
+      state.z = state.leapStartZ + dz * horizProgress;
+
+      // Stage 2 Apex Molten Ignition Flare cue right before locking into plunge!
+      if (state.slamStage === 2 && !state.slamApexFlared && u >= 0.72) {
+        state.slamApexFlared = true;
+        events.slamApexFlare = true;
+      }
+    }
     state.vx = 0;
     state.vz = 0;
 
@@ -371,31 +526,59 @@ export function stepBeastSimulation(
   } else if (state.action === 'leap_slam') {
     state.actionTimer += dt;
     const p = Math.min(1, state.actionTimer / state.actionDuration);
-    // Accelerating vertical meteor slam downward
-    const easeIn = p * p * p;
-    state.y = state.leapPeakY * (1 - easeIn);
-    state.x = state.leapStartX + (state.leapTargetX - state.leapStartX) * (0.85 + p * 0.15);
-    state.z = state.leapStartZ + (state.leapTargetZ - state.leapStartZ) * (0.85 + p * 0.15);
+    // Phase 4: Violently accelerating straight steep diagonal plunge
+    const accel = 0.14 * p + 0.86 * p * p * p;
+    const startY = state.leapPeakY - 0.25;
+    state.y = startY * (1 - accel);
+    const horizProgress = 0.58 + 0.42 * accel;
+    state.x = state.leapStartX + (state.leapTargetX - state.leapStartX) * horizProgress;
+    state.z = state.leapStartZ + (state.leapTargetZ - state.leapStartZ) * horizProgress;
 
     if (state.actionTimer >= state.actionDuration) {
       state.y = 0;
       const clamped = clampWorldPos(state.x, state.z);
       state.x = clamped.x;
       state.z = clamped.z;
+      const isStage2 = state.slamStage === 2;
       state.action = 'leap_recover';
       state.actionTimer = 0;
-      state.actionDuration = BEAST_LEAP_RECOVER_DURATION;
+      state.actionDuration = isStage2
+        ? BEAST_LEAP_STAGE2_RECOVER_DURATION
+        : BEAST_LEAP_RECOVER_DURATION;
       state.slamImpacted = true;
-      state.hitstop = 0.06;
-      state.trauma = 0.95;
-      events.slamImpact = { x: state.x, z: state.z };
+      state.slamRoarFired = false;
+      state.hitstop = isStage2 ? 0.05 : 0.06;
+      state.trauma = isStage2 ? 1.0 : 0.95;
+      if (isStage2) {
+        state.slamAftershockPending = true;
+        state.slamAftershockTimer = BEAST_SLAM_AFTERSHOCK_DELAY;
+        state.slamAftershockX = state.x;
+        state.slamAftershockZ = state.z;
+      }
+      events.slamImpact = { x: state.x, z: state.z, stage: state.slamStage };
     }
   } else if (state.action === 'leap_recover') {
     state.actionTimer += dt;
     state.y = 0;
     state.vx *= Math.exp(-12 * dt);
     state.vz *= Math.exp(-12 * dt);
-    if (state.actionTimer >= state.actionDuration) {
+
+    // Stage 2 Phase 6: Predator Roar Finisher cue right as T-Rex snaps jaws open
+    if (state.slamStage === 2 && !state.slamRoarFired && state.actionTimer >= 0.07) {
+      state.slamRoarFired = true;
+      events.slamRoarFinisher = {
+        x: state.x,
+        z: state.z,
+        dirX: Math.sin(state.facing),
+        dirZ: Math.cos(state.facing),
+      };
+    }
+
+    // Smooth early movement cancel after 0.25s on Stage 2 Roar Finisher
+    if (state.slamStage === 2 && hasMove && state.actionTimer >= BEAST_SLAM_STAGE2_CANCEL_TIME) {
+      state.action = input.sprint ? 'run' : 'walk';
+      state.actionTimer = 0;
+    } else if (state.actionTimer >= state.actionDuration) {
       state.action = hasMove ? (input.sprint ? 'run' : 'walk') : 'idle';
       state.actionTimer = 0;
     }
@@ -649,8 +832,34 @@ export function stepBeastSimulation(
   if (state.action !== 'breath_charge') {
     input.breathReleased = false;
   }
+  if (state.action !== 'leap_charge') {
+    input.slamReleased = false;
+  }
 
   return events;
+}
+
+function computeClampedSlamTarget(
+  state: BeastState,
+  input: InputState,
+  charge: number,
+): { x: number; z: number } {
+  if (input.slamTargetX !== null && input.slamTargetZ !== null) {
+    const dx = input.slamTargetX - state.x;
+    const dz = input.slamTargetZ - state.z;
+    const dist = Math.hypot(dx, dz);
+    const maxRange = 6.5 + charge * (BEAST_SLAM_MAX_AIM_RANGE - 6.5);
+    if (dist > maxRange && dist > 1e-4) {
+      const s = maxRange / dist;
+      return clampWorldPos(state.x + dx * s, state.z + dz * s);
+    }
+    return clampWorldPos(input.slamTargetX, input.slamTargetZ);
+  }
+  const dist = 5.5 + charge * 6.5;
+  return clampWorldPos(
+    state.x + Math.sin(state.facing) * dist,
+    state.z + Math.cos(state.facing) * dist,
+  );
 }
 
 export function pointInBreathCone(

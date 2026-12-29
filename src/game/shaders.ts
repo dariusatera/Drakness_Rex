@@ -1463,3 +1463,879 @@ export function createPixelBlackFlameSheetTexture(): THREE.CanvasTexture {
   tex.needsUpdate = true;
   return tex;
 }
+
+export interface BlazingSmokeCloudUniforms extends SmokeShaderUniforms {
+  uHeat: { value: number };
+  uSilhouetteErode: { value: number };
+}
+
+export interface MeteorRibbonUniforms extends SmokeShaderUniforms {
+  uErodeFromTail: { value: number };
+  uTailFade: { value: number };
+  uFlowSpeed: { value: number };
+  uHeat: { value: number };
+  uSilhouetteErode: { value: number };
+}
+
+export interface BlazingFireUniforms {
+  uTime: { value: number };
+  uIntensity: { value: number };
+  uErosion: { value: number };
+}
+
+export interface SmolderingCraterUniforms {
+  uTime: { value: number };
+  uHeat: { value: number };
+  uFade: { value: number };
+  uSeed: { value: number };
+  uStage2: { value: number };
+}
+
+export interface TargetReticleUniforms {
+  uTime: { value: number };
+  uCharge: { value: number };
+  uReady: { value: number };
+}
+
+/**
+ * Smooth-shaded turbulent burning smoke cloud shader for Meteor Slam (`SPACE`).
+ * - Smooth normals (`flatShading: false`) — ZERO hard polygonal rock facets.
+ * - Animated 3D Simplex/FBM vertex boiling + Fresnel + 3D FBM silhouette `discard`
+ *   so outer cloud silhouettes ALWAYS read ragged, wispy, and turbulent like ink-smoke.
+ * - Blends a blazing inner-fire gradient (`#ff5a00 -> #ffb82e -> #fff3b0`) controlled
+ *   by `uHeat (0..1)` into our 3-tone charcoal-violet cel-shaded smoke (`#140f1d`, `#2f2542`, `#584a70`).
+ */
+export function createBlazingSmokeCloudMaterial(options?: {
+  displacement?: number;
+  speed?: number;
+  erosion?: number;
+  heat?: number;
+  silhouetteErode?: number;
+  coreHex?: string;
+  midHex?: string;
+  rimHex?: string;
+}): { material: THREE.Material; uniforms: BlazingSmokeCloudUniforms } {
+  const uniforms: BlazingSmokeCloudUniforms = {
+    uTime: { value: 0 },
+    uTurbulence: { value: 1.0 },
+    uDisplacement: { value: options?.displacement ?? 0.2 },
+    uSpeed: { value: options?.speed ?? 2.3 },
+    uErosion: { value: options?.erosion ?? 0.05 },
+    uHeat: { value: options?.heat ?? 0.0 },
+    uSilhouetteErode: { value: options?.silhouetteErode ?? 0.3 },
+    uCoreColor: { value: new THREE.Color(options?.coreHex ?? '#120e1c') },
+    uMidColor: { value: new THREE.Color(options?.midHex ?? '#28203d') },
+    uRimColor: { value: new THREE.Color(options?.rimHex ?? '#4e406b') },
+    uLightDir: { value: new THREE.Vector3(0.45, 0.88, 0.35).normalize() },
+  };
+
+  const material = new CustomShaderMaterial({
+    baseMaterial: THREE.MeshToonMaterial,
+    gradientMap: getToonGradientMap(),
+    color: 0xffffff,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    fog: false,
+    transparent: false,
+    vertexColors: false,
+    cacheKey: () => 'csm-blazing-smoke-cloud-v1',
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
+    vertexShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uTurbulence;
+      uniform float uDisplacement;
+      uniform float uSpeed;
+
+      varying vec3 vSmokeWorldPos;
+      varying float vSmokeNoise;
+      varying float vLocalNoise;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        float t = uTime * uSpeed;
+        vec3 baseWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+        vec3 nPos = baseWorld * 0.88 - vec3(0.0, t * 1.05, 0.0)
+          + vec3(sin(t * 0.7) * 0.45, 0.0, cos(t * 0.6) * 0.45);
+        float n = smokeFbm(nPos);
+        float n2 = snoise(position * 2.2 - vec3(0.0, t * 1.3, 0.0));
+        float combined = n * 0.72 + n2 * 0.28;
+        float disp = combined * uDisplacement * uTurbulence;
+        csm_Position = position + normalize(normal) * disp;
+
+        vSmokeWorldPos = (modelMatrix * vec4(csm_Position, 1.0)).xyz;
+        vSmokeNoise = combined * 0.5 + 0.5;
+        vLocalNoise = n2 * 0.5 + 0.5;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uSpeed;
+      uniform float uErosion;
+      uniform float uHeat;
+      uniform float uSilhouetteErode;
+      uniform vec3 uCoreColor;
+      uniform vec3 uMidColor;
+      uniform vec3 uRimColor;
+      uniform vec3 uLightDir;
+
+      varying vec3 vSmokeWorldPos;
+      varying float vSmokeNoise;
+      varying float vLocalNoise;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        float t = uTime * uSpeed;
+        vec3 N = normalize(vNormal);
+        if (!gl_FrontFacing) N = -N;
+        vec3 V = normalize(vViewPosition);
+        float ndv = abs(dot(N, V));
+        float fresnel = 1.0 - clamp(ndv, 0.0, 1.0);
+
+        // Multi-scale turbulent 3D FBM for ragged, wispy pixel-art smoke borders
+        float fbmA = smokeFbm(vSmokeWorldPos * 1.38 - vec3(0.0, t * 0.85, 0.0)) * 0.5 + 0.5;
+        float fbmB = snoise(vSmokeWorldPos * 2.75 - vec3(t * 0.45, t * 1.35, -t * 0.35)) * 0.5 + 0.5;
+        float edgeMask = fbmA * 0.56 + vSmokeNoise * 0.26 + fbmB * 0.18;
+
+        // Fresnel + 3D FBM silhouette tear so cloud edges are ALWAYS wispy & ragged, never hard spheres/rocks
+        float silhouetteCut = pow(fresnel, 1.55) * uSilhouetteErode;
+        float cut = uErosion + silhouetteCut;
+        if (edgeMask < cut) {
+          discard;
+        }
+
+        // Crisp 3-tone charcoal-violet cel-shaded smoke base (#140f1d / #2f2542 / #584a70)
+        vec3 L = normalize((viewMatrix * vec4(uLightDir, 0.0)).xyz);
+        float ndl = dot(N, L);
+        float toneVal = ndl * 0.58 + edgeMask * 0.50;
+        vec3 col = uCoreColor;
+        col = mix(col, uMidColor, step(0.41, toneVal));
+        float topRim = step(0.76, toneVal) + step(0.68, fresnel + (edgeMask - 0.5) * 0.24) * step(-0.1, ndl);
+        col = mix(col, uRimColor, clamp(topRim, 0.0, 1.0));
+
+        // Blazing inner-fire gradient (#ff5a00 -> #ffb82e -> #fff3b0) peeking through hot crevices & fiery rims
+        if (uHeat > 0.02) {
+          vec3 fireOrange = vec3(1.0, 0.353, 0.0);     // #ff5a00
+          vec3 fireAmber = vec3(1.0, 0.722, 0.180);    // #ffb82e
+          vec3 fireWhite = vec3(1.0, 0.953, 0.690);    // #fff3b0
+
+          // Hot crevices where boiling noise dips deep OR along burning inner margin near discard tears
+          float crevice = smoothstep(0.32, 0.78, 1.0 - fbmA * 0.65 + (fbmB - 0.5) * 0.45);
+          float burnMargin = 1.0 - smoothstep(cut, cut + 0.18, edgeMask);
+          float coreFacing = (1.0 - fresnel) * 0.45 + vLocalNoise * 0.55;
+          float heatField = uHeat * (crevice * 0.62 + burnMargin * 0.48 + coreFacing * 0.34);
+
+          if (heatField > 0.88) {
+            col = fireWhite;
+          } else if (heatField > 0.66) {
+            col = fireAmber;
+          } else if (heatField > 0.46) {
+            col = fireOrange;
+          }
+        } else if (edgeMask < cut + 0.065 && uErosion > 0.08) {
+          // Crisp dark-ink outline along dissolving cool smoke margin
+          col = uCoreColor;
+        }
+
+        csm_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+
+  return { material, uniforms };
+}
+
+/**
+ * Soft-edged, rapidly eroding fiery dark-smoke ribbon shader for `SmokeMeteorForm`.
+ * - Smooth normals (`flatShading: false`) + strong Fresnel-FBM silhouette `discard`
+ *   so the trail NEVER looks like a stiff geometric tube or smooth cylinder.
+ * - High-amplitude boiling turbulence + blazing fiery core gradient (`uHeat`) near the
+ *   meteor nose, cooling into ragged 3-tone charcoal-violet smoke wisps toward the tail.
+ * - Ramping `uErodeFromTail` from `0 -> 1.3` shreds the lingering dive stream from top to bottom.
+ */
+export function createMeteorSmokeRibbonMaterial(options?: {
+  displacement?: number;
+  speed?: number;
+  erosion?: number;
+  tailFade?: number;
+  flowSpeed?: number;
+  heat?: number;
+  silhouetteErode?: number;
+  coreHex?: string;
+  midHex?: string;
+  rimHex?: string;
+}): { material: THREE.Material; uniforms: MeteorRibbonUniforms } {
+  const uniforms: MeteorRibbonUniforms = {
+    uTime: { value: 0 },
+    uTurbulence: { value: 1.0 },
+    uDisplacement: { value: options?.displacement ?? 0.28 },
+    uSpeed: { value: options?.speed ?? 2.6 },
+    uErosion: { value: options?.erosion ?? 0.09 },
+    uErodeFromTail: { value: 0.0 },
+    uTailFade: { value: options?.tailFade ?? 0.34 },
+    uFlowSpeed: { value: options?.flowSpeed ?? 7.5 },
+    uHeat: { value: options?.heat ?? 0.0 },
+    uSilhouetteErode: { value: options?.silhouetteErode ?? 0.4 },
+    uCoreColor: { value: new THREE.Color(options?.coreHex ?? '#120e1c') },
+    uMidColor: { value: new THREE.Color(options?.midHex ?? '#28203d') },
+    uRimColor: { value: new THREE.Color(options?.rimHex ?? '#4e406b') },
+    uLightDir: { value: new THREE.Vector3(0.45, 0.88, 0.35).normalize() },
+  };
+
+  const material = new CustomShaderMaterial({
+    baseMaterial: THREE.MeshToonMaterial,
+    gradientMap: getToonGradientMap(),
+    color: 0xffffff,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    fog: false,
+    transparent: false,
+    vertexColors: false,
+    cacheKey: () => 'csm-meteor-smoke-ribbon-v2',
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
+    vertexShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uTurbulence;
+      uniform float uDisplacement;
+      uniform float uSpeed;
+      uniform float uFlowSpeed;
+
+      varying vec3 vSmokeWorldPos;
+      varying float vSmokeNoise;
+      varying vec2 vSmokeUv;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        float t = uTime * uSpeed;
+        vec3 baseWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+        // High-amplitude directional roaring FBM turbulence billowing along the flight stream
+        vec3 nPos = baseWorld * 0.68 + vec3(0.0, -t * 0.85, 0.0)
+          + vec3(uv.x * 2.4, uv.y * 5.2 - uTime * uFlowSpeed * 0.55, 0.0);
+        float n = smokeFbm(nPos);
+        float nFine = snoise(baseWorld * 1.65 - vec3(0.0, uTime * uFlowSpeed * 0.4, 0.0));
+        float combined = n * 0.72 + nFine * 0.28;
+        float alongAmp = mix(0.55, 1.55, smoothstep(0.0, 0.35, uv.y));
+        float disp = combined * uDisplacement * uTurbulence * alongAmp;
+        csm_Position = position + normalize(normal) * disp;
+
+        vSmokeWorldPos = (modelMatrix * vec4(csm_Position, 1.0)).xyz;
+        vSmokeNoise = combined * 0.5 + 0.5;
+        vSmokeUv = uv;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uSpeed;
+      uniform float uErosion;
+      uniform float uErodeFromTail;
+      uniform float uTailFade;
+      uniform float uFlowSpeed;
+      uniform float uHeat;
+      uniform float uSilhouetteErode;
+      uniform vec3 uCoreColor;
+      uniform vec3 uMidColor;
+      uniform vec3 uRimColor;
+      uniform vec3 uLightDir;
+
+      varying vec3 vSmokeWorldPos;
+      varying float vSmokeNoise;
+      varying vec2 vSmokeUv;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        float t = uTime * uSpeed;
+        vec3 N = normalize(vNormal);
+        if (!gl_FrontFacing) N = -N;
+        vec3 V = normalize(vViewPosition);
+        float ndv = abs(dot(N, V));
+        float fresnel = 1.0 - clamp(ndv, 0.0, 1.0);
+
+        vec3 samplePos = vSmokeWorldPos * 1.24 + vec3(0.0, -t * 0.75, 0.0)
+          + vec3(0.0, vSmokeUv.y * 3.8 - uTime * uFlowSpeed * 0.48, 0.0);
+        float erodeFbm = smokeFbm(samplePos) * 0.5 + 0.5;
+        float fineStreak = snoise(vSmokeWorldPos * 2.5 - vec3(0.0, uTime * uFlowSpeed * 0.5, 0.0)) * 0.5 + 0.5;
+        float edgeMask = erodeFbm * 0.55 + vSmokeNoise * 0.25 + fineStreak * 0.20;
+
+        // Strong Fresnel + FBM silhouette erosion completely dissolves straight tube borders into ragged smoke!
+        float borderTear = pow(fresnel, 1.28) * uSilhouetteErode;
+
+        // Natural ragged wispy shred toward the far tail (uv.y -> 1.0)
+        float tailTaper = smoothstep(1.0 - uTailFade, 1.0, vSmokeUv.y) * 0.68;
+
+        // Top-to-bottom impact column erosion: sweeps from uv.y = 1.0 down toward uv.y = 0.0
+        float sweepFront = 1.0 - uErodeFromTail;
+        float topDownCut = smoothstep(sweepFront - 0.22, sweepFront + 0.14, vSmokeUv.y) * 1.22;
+
+        float cut = uErosion + borderTear + tailTaper + topDownCut;
+        if (edgeMask < cut) {
+          discard;
+        }
+
+        // Crisp 3-tone charcoal-violet cel-shading (#140f1d / #2f2542 / #584a70)
+        vec3 L = normalize((viewMatrix * vec4(uLightDir, 0.0)).xyz);
+        float ndl = dot(N, L);
+        float toneVal = ndl * 0.58 + edgeMask * 0.50;
+        vec3 col = uCoreColor;
+        col = mix(col, uMidColor, step(0.42, toneVal));
+        float topRim = step(0.76, toneVal) + step(0.68, fresnel + (edgeMask - 0.5) * 0.24) * step(-0.15, ndl);
+        col = mix(col, uRimColor, clamp(topRim, 0.0, 1.0));
+
+        // Blazing fiery streaks burning inside the smoky wake near the meteor head (uv.y < 0.65)
+        if (uHeat > 0.02) {
+          vec3 fireOrange = vec3(1.0, 0.353, 0.0);     // #ff5a00
+          vec3 fireAmber = vec3(1.0, 0.722, 0.180);    // #ffb82e
+          vec3 fireWhite = vec3(1.0, 0.953, 0.690);    // #fff3b0
+
+          float headBias = 1.0 - smoothstep(0.05, 0.72, vSmokeUv.y);
+          float centerCore = 1.0 - fresnel;
+          float hotStreak = uHeat * (headBias * 0.72 + 0.28) * (centerCore * 0.56 + fineStreak * 0.52 + (1.0 - erodeFbm) * 0.32);
+
+          if (hotStreak > 0.92) {
+            col = fireWhite;
+          } else if (hotStreak > 0.70) {
+            col = fireAmber;
+          } else if (hotStreak > 0.50) {
+            col = fireOrange;
+          }
+        } else if (edgeMask < cut + 0.07 && cut > 0.16) {
+          col = uCoreColor;
+        }
+
+        csm_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+
+  return { material, uniforms };
+}
+
+/**
+ * Searing incandescent inner-fire & blazing impact ignition ring shader
+ * (`#ff4d00 -> #ffb82e -> #fff3b0`) with turbulent 3D FBM boiling and ragged pixel-art `discard`.
+ */
+export function createBlazingCoreFireMaterial(isRing = false): {
+  material: THREE.ShaderMaterial;
+  uniforms: BlazingFireUniforms;
+} {
+  const uniforms: BlazingFireUniforms = {
+    uTime: { value: 0 },
+    uIntensity: { value: 1.0 },
+    uErosion: { value: 0.12 },
+  };
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    fog: false,
+    transparent: false,
+    depthWrite: !isRing,
+    vertexShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uIntensity;
+
+      varying vec3 vWorldPos;
+      varying vec2 vUv;
+      varying float vNoise;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        vUv = uv;
+        vec3 baseWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+        float t = uTime * 9.5;
+        float n = smokeFbm(position * 2.4 - vec3(0.0, t * 0.85, 0.0));
+        vec3 displaced = position + normalize(normal) * (n * ${isRing ? '0.26' : '0.18'} * uIntensity);
+        vec4 wp = modelMatrix * vec4(displaced, 1.0);
+        vWorldPos = wp.xyz;
+        vNoise = n * 0.5 + 0.5;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uIntensity;
+      uniform float uErosion;
+
+      varying vec3 vWorldPos;
+      varying vec2 vUv;
+      varying float vNoise;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        float t = uTime * 11.0;
+        float f = smokeFbm(vWorldPos * 1.9 - vec3(0.0, t * 0.7, 0.0)) * 0.5 + 0.5;
+        float mask = mix(f, vNoise, 0.4);
+
+        ${
+          isRing
+            ? /* glsl */ `
+          // Jagged fiery expanding ignition shockwave ring on the ground
+          vec2 p = vUv * 2.0 - 1.0;
+          float r = length(p);
+          float ang = atan(p.y, p.x);
+          float jag = sin(ang * 11.0 + uTime * 14.0) * 0.09 + cos(ang * 7.0 - uTime * 10.0) * 0.07;
+          float ringDist = abs(r - (0.68 + jag));
+          float ringMask = 1.0 - smoothstep(0.04, 0.34, ringDist);
+          float density = ringMask * 0.85 + (mask - 0.35) * 0.7;
+          if (density < 0.28 + uErosion * 0.85 || r > 0.99) {
+            discard;
+          }
+          float hot = clamp(density * uIntensity, 0.0, 1.4);
+        `
+            : /* glsl */ `
+          if (mask < uErosion) {
+            discard;
+          }
+          float hot = clamp((mask + 0.18) * uIntensity, 0.0, 1.4);
+        `
+        }
+
+        vec3 fireRed = vec3(1.0, 0.302, 0.0);        // #ff4d00
+        vec3 fireAmber = vec3(1.0, 0.722, 0.180);    // #ffb82e
+        vec3 fireWhite = vec3(1.0, 0.953, 0.690);    // #fff3b0
+
+        vec3 col = fireRed;
+        if (hot > 0.78) {
+          col = fireWhite;
+        } else if (hot > 0.54) {
+          col = fireAmber;
+        }
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+
+  return { material, uniforms };
+}
+
+/**
+ * Pixel-art quantized smoldering molten crater decal for Meteor Slam (`SPACE`).
+ * Replaces permanent black spiderwebs with an irregular jagged charred scorch crater
+ * laced with pulsing molten orange-amber cracks (`#ff6a00 / #ffd93b / #fff3b0`) that
+ * cool smoothly into dark ash and erode/fade cleanly off the ground over 3.5s–5.0s.
+ */
+export function createSmolderingCraterMaterial(seed = 0, isStage2 = false): {
+  material: THREE.ShaderMaterial;
+  uniforms: SmolderingCraterUniforms;
+} {
+  const uniforms: SmolderingCraterUniforms = {
+    uTime: { value: 0 },
+    uHeat: { value: 1.0 },
+    uFade: { value: 1.0 },
+    uSeed: { value: seed },
+    uStage2: { value: isStage2 ? 1.0 : 0.0 },
+  };
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
+    transparent: true,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uHeat;
+      uniform float uFade;
+      uniform float uSeed;
+      uniform float uStage2;
+
+      varying vec2 vUv;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        // Chunky pixel-art quantization so scorch & molten fissures match the 384p pixel aesthetic
+        vec2 qUv = (floor(vUv * 44.0) + 0.5) / 44.0;
+        vec2 p = qUv * 2.0 - 1.0;
+        float r = length(p);
+        float ang = atan(p.y, p.x);
+
+        // Irregular jagged charred scorch footprint (NO hard box or boring circle)
+        float nShape = smokeFbm(vec3(p * 2.6 + vec2(uSeed, -uSeed * 0.7), uSeed * 0.35));
+        float jag = sin(ang * 7.0 + uSeed) * 0.08 + cos(ang * 13.0 - uSeed * 1.4) * 0.05;
+        float scorchField = 1.0 - r + nShape * 0.34 + jag;
+
+        // Hard-edged FBM erosion as the cooled crater fades away at end of life
+        float fadeCut = (1.0 - uFade) * 0.95;
+        if (scorchField < 0.14 + fadeCut || r > 0.97) {
+          discard;
+        }
+
+        // Branching radial molten fissures using ridged Simplex noise + radial spoke bias
+        float nCrackA = abs(snoise(vec3(p * 4.4 + vec2(uSeed * 1.3, uSeed * 0.4), 1.2)));
+        float nCrackB = abs(snoise(vec3(p * 8.2 - vec2(uSeed * 0.6, uSeed * 1.7), 3.7)));
+        float spokes = abs(sin(ang * 4.5 + nShape * 2.4 + uSeed));
+        float veinA = 1.0 - smoothstep(0.02, 0.15, nCrackA + spokes * 0.11);
+        float veinB = 1.0 - smoothstep(0.02, 0.12, nCrackB);
+        float radialMask = 1.0 - smoothstep(0.18, 0.74, r);
+        float corePool = 1.0 - smoothstep(0.05, 0.28, r + nShape * 0.12);
+        float crackMask = clamp((veinA * 0.92 + veinB * 0.42 + corePool * 0.85) * radialMask, 0.0, 1.0);
+
+        // Charcoal-ash scorch base palette
+        vec3 ashOuter = vec3(0.20, 0.15, 0.26);     // eroded ash rim
+        vec3 charMid = vec3(0.11, 0.08, 0.16);      // dark soot
+        vec3 charCore = vec3(0.055, 0.04, 0.085);   // deep charred crater heart
+
+        vec3 col = ashOuter;
+        float alpha = 0.62;
+        if (scorchField > 0.34) {
+          col = charMid;
+          alpha = 0.84;
+        }
+        if (scorchField > 0.56) {
+          col = charCore;
+          alpha = 0.94;
+        }
+
+        // Stage 2: glowing molten orange-amber fissures cooling smoothly to dark ash
+        // Stage 1: brief subtle pale-gold crater center glint cooling to dark charcoal ash
+        float pulse = 0.86 + 0.14 * sin(uTime * 7.5 + r * 8.0 + uSeed);
+        float glow = crackMask * uHeat * pulse;
+        if (uStage2 > 0.5) {
+          if (glow > 0.16) {
+            vec3 emberDeep = vec3(0.75, 0.18, 0.03);
+            vec3 moltenOrange = vec3(1.0, 0.416, 0.0);  // #ff6a00
+            vec3 moltenGold = vec3(1.0, 0.851, 0.231);  // #ffd93b
+            vec3 moltenHot = vec3(1.0, 0.953, 0.690);   // #fff3b0
+
+            if (glow > 0.72) {
+              col = moltenHot;
+            } else if (glow > 0.48) {
+              col = moltenGold;
+            } else if (glow > 0.28) {
+              col = moltenOrange;
+            } else {
+              col = emberDeep;
+            }
+            alpha = max(alpha, 0.97);
+          }
+        } else if (glow > 0.36) {
+          vec3 dimAshViolet = vec3(0.31, 0.25, 0.43); // #4e406b
+          vec3 paleGold = vec3(1.0, 0.851, 0.231);    // #ffd93b
+          vec3 hotCream = vec3(1.0, 0.953, 0.690);    // #fff3b0
+
+          if (glow > 0.78) {
+            col = hotCream;
+          } else if (glow > 0.56) {
+            col = paleGold;
+          } else {
+            col = dimAshViolet;
+          }
+          alpha = max(alpha, 0.94);
+        }
+
+        gl_FragColor = vec4(col, alpha * smoothstep(0.0, 0.35, uFade));
+      }
+    `,
+  });
+
+  return { material, uniforms };
+}
+
+/**
+ * Generates a crisp 64x64 (16x16 chunky pixel grid, NearestFilter) soft-stepped
+ * dark charcoal-violet ground shadow blob decal for the airborne Smoke Meteor.
+ */
+export function createPixelShadowBlobTexture(): THREE.CanvasTexture {
+  const cellRes = 16;
+  const pxScale = 4;
+  const size = cellRes * pxScale;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  for (let py = 0; py < cellRes; py++) {
+    for (let px = 0; px < cellRes; px++) {
+      const nx = ((px + 0.5) / cellRes) * 2 - 1;
+      const ny = ((py + 0.5) / cellRes) * 2 - 1;
+      const d = Math.hypot(nx, ny);
+      if (d > 0.94) continue;
+      if (d < 0.58) {
+        ctx.fillStyle = 'rgba(18, 13, 28, 0.72)';
+      } else if (d < 0.78) {
+        ctx.fillStyle = 'rgba(26, 20, 40, 0.46)';
+      } else {
+        ctx.fillStyle = 'rgba(38, 30, 56, 0.22)';
+      }
+      ctx.fillRect(px * pxScale, py * pxScale, pxScale, pxScale);
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export interface BlazingEyeUniforms {
+  uTime: { value: number };
+  uFlare: { value: number };
+}
+
+export interface BlazingEyeTrailUniforms {
+  uTime: { value: number };
+  uFade: { value: number };
+  uFlare: { value: number };
+}
+
+/**
+ * Animated blazing golden predator eye shader for `SmokeMeteorForm`.
+ * Flickers dynamically with searing white-cream core (`#fff9d1`), blazing golden-yellow
+ * iris (`#ffd93b`), and crackling amber-orange flame rim (`#ff7a0f`) so the eyes feel alive
+ * and fiercely burning instead of static flat polygons.
+ */
+export function createBlazingEyeMaterial(): {
+  material: THREE.ShaderMaterial;
+  uniforms: BlazingEyeUniforms;
+} {
+  const uniforms: BlazingEyeUniforms = {
+    uTime: { value: 0 },
+    uFlare: { value: 1.0 },
+  };
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    fog: false,
+    transparent: false,
+    vertexShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uFlare;
+
+      varying vec3 vLocalPos;
+      varying float vNoise;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        float t = uTime * 14.0;
+        float n = snoise(position * 6.5 - vec3(t * 0.4, t * 0.9, 0.0));
+        // Subtle living energy pulse along outer eye rim
+        vec3 displaced = position + normalize(normal) * (n * 0.026 * uFlare);
+        vLocalPos = position;
+        vNoise = n * 0.5 + 0.5;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uFlare;
+
+      varying vec3 vLocalPos;
+      varying float vNoise;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        float t = uTime * 16.0;
+        float f = snoise(vec3(vLocalPos.xy * 7.5, -t * 0.45)) * 0.5 + 0.5;
+        float flicker = mix(f, vNoise, 0.45);
+        float dist = length(vLocalPos.xy * vec2(1.9, 3.4));
+        float energy = (1.0 - smoothstep(0.12, 0.92, dist)) * 0.72 + flicker * 0.42 + (uFlare - 1.0) * 0.25;
+
+        vec3 emberRim = vec3(1.0, 0.48, 0.06);      // #ff7a0f fiery amber-orange edge lick
+        vec3 blazeGold = vec3(1.0, 0.851, 0.231);   // #ffd93b blazing golden-yellow
+        vec3 whiteHot = vec3(1.0, 0.976, 0.82);     // #fff9d1 incandescent white-gold core
+
+        vec3 col = emberRim;
+        if (energy > 0.72) {
+          col = whiteHot;
+        } else if (energy > 0.40) {
+          col = blazeGold;
+        }
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+
+  return { material, uniforms };
+}
+
+/**
+ * Dynamic blazing golden-flame eye streak trail shader (`uv.y = 0` at the burning eye,
+ * `uv.y = 1` at the trailing wispy tip, `uv.x` across ribbon width).
+ * Uses noisy hard-edged pixel-art flame erosion (`discard`) so both eyes leave expressive,
+ * fluid, crackling golden energy streaks during launch, apex turnaround, and meteor plunge.
+ */
+export function createBlazingEyeTrailMaterial(): {
+  material: THREE.ShaderMaterial;
+  uniforms: BlazingEyeTrailUniforms;
+} {
+  const uniforms: BlazingEyeTrailUniforms = {
+    uTime: { value: 0 },
+    uFade: { value: 1.0 },
+    uFlare: { value: 1.0 },
+  };
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    fog: false,
+    transparent: true,
+    depthWrite: false,
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+      void main() {
+        vUv = uv;
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uFade;
+      uniform float uFlare;
+
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        float t = uTime * 15.0;
+        float centerDist = abs(vUv.x - 0.5) * 2.0;
+
+        // Fast turbulent flame-lick noise streaming backward along the eye trail
+        float f1 = smokeFbm(vec3(vWorldPos.xz * 1.4, vUv.y * 5.2 - t * 0.55)) * 0.5 + 0.5;
+        float f2 = snoise(vec3(vUv.x * 4.5, vUv.y * 9.0 - t * 0.9, vWorldPos.y * 0.8)) * 0.5 + 0.5;
+        float noise = f1 * 0.62 + f2 * 0.38;
+
+        // Taper smoothly from eye corner to wispy crackling flame tip
+        float widthEnv = mix(0.96, 0.08, pow(vUv.y, 0.78));
+        float shape = (widthEnv - centerDist) + (noise - 0.44) * 0.78 - pow(vUv.y, 1.35) * 0.32;
+
+        float fadeCut = (1.0 - uFade) * 0.95;
+        if (shape < 0.04 + fadeCut) {
+          discard;
+        }
+
+        // Blazing plasma-gold gradient: white-hot core near eye -> golden-yellow streak -> fiery amber wisp tail
+        float heat = (1.0 - vUv.y * 0.76) * 0.62 + (1.0 - centerDist) * 0.36 + noise * 0.24 + (uFlare - 1.0) * 0.18;
+        vec3 emberTip = vec3(1.0, 0.46, 0.05);      // #ff750d fiery amber wisp edge/tail
+        vec3 blazeGold = vec3(1.0, 0.851, 0.231);   // #ffd93b bright golden streak
+        vec3 whiteHot = vec3(1.0, 0.976, 0.82);     // #fff9d1 searing hot head core
+
+        vec3 col = emberTip;
+        if (heat > 0.86 && vUv.y < 0.58) {
+          col = whiteHot;
+        } else if (heat > 0.54) {
+          col = blazeGold;
+        }
+
+        float alpha = smoothstep(0.04 + fadeCut, 0.24 + fadeCut, shape) * (1.0 - vUv.y * 0.22) * uFade;
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+      }
+    `,
+  });
+
+  return { material, uniforms };
+}
+
+/**
+ * Stylized pixel-art ground targeting ring / crater reticle for Meteor Charge (`Hold SPACE`).
+ * Expands smoothly with `uCharge` and flashes bright molten orange-gold (`#ff6a00` / `#ffd93b`)
+ * when reaching 100% Stage 2 Ready (`uReady >= 1.0`).
+ */
+export function createTargetReticleMaterial(): {
+  material: THREE.ShaderMaterial;
+  uniforms: TargetReticleUniforms;
+} {
+  const uniforms: TargetReticleUniforms = {
+    uTime: { value: 0 },
+    uCharge: { value: 0 },
+    uReady: { value: 0 },
+  };
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
+    transparent: true,
+    depthWrite: false,
+    toneMapped: false,
+    fog: false,
+    side: THREE.DoubleSide,
+    polygonOffset: true,
+    polygonOffsetFactor: -3,
+    polygonOffsetUnits: -3,
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uCharge;
+      uniform float uReady;
+
+      varying vec2 vUv;
+
+      void main() {
+        // Chunky pixel-art grid quantization
+        vec2 qUv = (floor(vUv * 40.0) + 0.5) / 40.0;
+        vec2 p = qUv * 2.0 - 1.0;
+        float r = length(p);
+        float ang = atan(p.y, p.x);
+
+        if (r > 0.98) discard;
+
+        // Rotating dashed outer perimeter ring + solid inner Stage-1 core ring + cardinal ticks
+        float rotAng = ang + uTime * (1.8 + uReady * 2.6);
+        float dash = step(-0.25, sin(rotAng * 8.0));
+        float outerRing = (1.0 - step(0.085, abs(r - 0.88))) * max(dash, uReady);
+        float innerRing = 1.0 - step(0.055, abs(r - 0.52));
+
+        // 4 chunky cardinal crosshair ticks pointing inward
+        float axisMask = max(1.0 - step(0.055, abs(p.x)), 1.0 - step(0.055, abs(p.y)));
+        float ticks = axisMask * step(0.24, r) * (1.0 - step(0.76, r));
+        float centerDot = 1.0 - step(0.11, r);
+
+        // Soft pulsing danger-zone interior tint
+        float innerFill = (1.0 - smoothstep(0.0, 0.88, r)) * (0.16 + uCharge * 0.16 + uReady * 0.12);
+        float lineMask = clamp(outerRing + innerRing * 0.85 + ticks * 0.9 + centerDot, 0.0, 1.0);
+
+        if (lineMask < 0.05 && innerFill < 0.04) discard;
+
+        float flash = 0.5 + 0.5 * sin(uTime * 18.0);
+        vec3 darkViolet = vec3(0.22, 0.16, 0.34);    // charging fill
+        vec3 chargeRim = vec3(0.58, 0.48, 0.78);     // violet charging ring
+        vec3 moltenOrange = vec3(1.0, 0.416, 0.0);   // #ff6a00
+        vec3 blazingGold = vec3(1.0, 0.851, 0.231);  // #ffd93b
+        vec3 whiteHot = vec3(1.0, 0.96, 0.72);       // #fff5b8
+
+        vec3 fillCol = mix(darkViolet, moltenOrange, uReady * 0.78);
+        vec3 lineCol = mix(mix(chargeRim, blazingGold, uCharge), mix(moltenOrange, whiteHot, flash * 0.7 + 0.2), uReady);
+
+        vec3 col = mix(fillCol, lineCol, step(0.2, lineMask));
+        float alpha = max(innerFill, lineMask * (0.78 + uReady * 0.2));
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.96));
+      }
+    `,
+  });
+
+  return { material, uniforms };
+}

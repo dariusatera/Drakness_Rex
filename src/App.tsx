@@ -41,6 +41,9 @@ export default function App() {
     breathCharge: 0,
     breathCharging: false,
     breathFiring: false,
+    slamCharge: 0,
+    slamCharging: false,
+    slamStage: 1,
   }));
 
   const [touchControlsEnabled, setTouchControlsEnabled] = useState<boolean>(() =>

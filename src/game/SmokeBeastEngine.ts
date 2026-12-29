@@ -16,11 +16,14 @@ import {
 } from './rules';
 import { createPixelBlitMaterial } from './shaders';
 import { SmokeBeastRig } from './smokeBeast';
+import { SmokeMeteorForm } from './smokeMeteorForm';
 import {
   BEAST_BREATH_MAX_LENGTH,
   BEAST_BREATH_MIN_CHARGE,
   BEAST_BREATH_MIN_LENGTH,
   BEAST_LMB_HOLD_THRESHOLD,
+  BEAST_SLAM_HOLD_THRESHOLD,
+  BEAST_SLAM_STAGE2_CANCEL_TIME,
   BeastState,
   DestructionStats,
   GamePhase,
@@ -42,6 +45,10 @@ const _ndc = new THREE.Vector2();
 const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _hitPoint = new THREE.Vector3();
 const _mouthPos = new THREE.Vector3();
+const _meteorCorePos = new THREE.Vector3();
+const _meteorVelDir = new THREE.Vector3();
+const _meteorColBottom = new THREE.Vector3();
+const _meteorColTop = new THREE.Vector3();
 
 function detectSoftwareGl(): boolean {
   try {
@@ -76,6 +83,7 @@ export class SmokeBeastEngine {
 
   private readonly farm: FarmWorld;
   private readonly beastRig: SmokeBeastRig;
+  private readonly meteorForm: SmokeMeteorForm;
   private readonly vfx: VfxSystem;
   private readonly sound: SoundEngine;
   private readonly gamepad = new XboxGamepadController();
@@ -90,6 +98,9 @@ export class SmokeBeastEngine {
   private lmbPressing = false;
   private lmbHoldTime = 0;
   private lmbHeld = false;
+  private spacePressing = false;
+  private spaceHoldTime = 0;
+  private spaceHeld = false;
   private gpBreathHeld = false;
   private touchMoveX = 0;
   private touchMoveY = 0;
@@ -105,6 +116,7 @@ export class SmokeBeastEngine {
 
   private camTargetX = -2.0;
   private camTargetZ = 1.5;
+  private camZoomFactor = 1.0;
   private stompCamDip = 0;
   private stompCamVel = 0;
   private elapsed = 0;
@@ -221,6 +233,9 @@ export class SmokeBeastEngine {
 
     this.beastRig = new SmokeBeastRig();
     this.scene.add(this.beastRig.root);
+
+    this.meteorForm = new SmokeMeteorForm();
+    this.scene.add(this.meteorForm.smokeMeteorGroup);
 
     this.vfx = new VfxSystem();
     this.scene.add(this.vfx.root);
@@ -366,6 +381,9 @@ export class SmokeBeastEngine {
     this.lmbPressing = false;
     this.lmbHoldTime = 0;
     this.lmbHeld = false;
+    this.spacePressing = false;
+    this.spaceHoldTime = 0;
+    this.spaceHeld = false;
     this.gpBreathHeld = false;
     this.touchMoveX = 0;
     this.touchMoveY = 0;
@@ -375,7 +393,10 @@ export class SmokeBeastEngine {
     this.touchBreathHeld = false;
     this.input.breathHeld = false;
     this.input.breathReleased = false;
+    this.input.slamHeld = false;
+    this.input.slamReleased = false;
     this.sound.stopBreathAudio();
+    this.sound.stopSlamCharge();
     this.gamepad.clearSprintToggle();
   }
 
@@ -502,7 +523,22 @@ export class SmokeBeastEngine {
 
     if (!e.repeat) {
       if (code === 'Space') {
-        this.input.slamBuffered = INPUT_BUFFER_WINDOW;
+        const recoverCancelReady =
+          this.beastState.action === 'leap_recover' &&
+          (this.beastState.slamStage === 2
+            ? this.beastState.actionTimer >= BEAST_SLAM_STAGE2_CANCEL_TIME
+            : this.beastState.actionTimer >= this.beastState.actionDuration * 0.55);
+        const canStartSlam =
+          this.beastState.cooldowns.slam <= 0 &&
+          (this.beastState.action === 'idle' ||
+            this.beastState.action === 'walk' ||
+            this.beastState.action === 'run' ||
+            recoverCancelReady);
+        if (canStartSlam) {
+          this.spacePressing = true;
+          this.spaceHoldTime = 0;
+          this.spaceHeld = false;
+        }
       } else if (code === 'KeyE') {
         this.input.aimDirX = null;
         this.input.aimDirZ = null;
@@ -524,6 +560,20 @@ export class SmokeBeastEngine {
     if (code === 'ShiftLeft' || code === 'ShiftRight') {
       this.kbSprint = false;
       this.input.sprint = false;
+    }
+    if (code === 'Space' && this.spacePressing) {
+      const wasCharging = this.spaceHeld;
+      this.spacePressing = false;
+      this.spaceHoldTime = 0;
+      this.spaceHeld = false;
+      if (!wasCharging) {
+        // Quick Tap (< 0.25s) -> Stage 1 Dark Smoke Slam immediately!
+        this.input.slamBuffered = INPUT_BUFFER_WINDOW;
+      } else {
+        // Release from Meteor Charge -> Stage 2 if >= 0.95 charge, else Stage 1!
+        this.input.slamHeld = false;
+        this.input.slamReleased = true;
+      }
     }
   };
 
@@ -654,6 +704,7 @@ export class SmokeBeastEngine {
   public resetFarm(): void {
     this.farm.reset();
     this.vfx.reset();
+    this.meteorForm.reset();
     this.beastState = createInitialBeastState();
     this.beastRig.resetGait(this.beastState);
     this.destruction = createInitialDestructionStats();
@@ -662,6 +713,9 @@ export class SmokeBeastEngine {
     this.clearHeldInputs();
     this.stompCamDip = 0;
     this.stompCamVel = 0;
+    this.camZoomFactor = 1.0;
+    this.camera.zoom = 1.0;
+    this.camera.updateProjectionMatrix();
     this.camTargetX = this.beastState.x;
     this.camTargetZ = this.beastState.z;
     this.emitHud();
@@ -864,10 +918,25 @@ export class SmokeBeastEngine {
         }
       }
 
-      // Keep cursor aiming synced for Bite & Black Flame charge/fire sweep
+      // Promote Space hold >= 0.25s into Meteor Charge State seamlessly
+      if (this.spacePressing && !this.spaceHeld) {
+        this.spaceHoldTime += dt;
+        if (this.spaceHoldTime >= BEAST_SLAM_HOLD_THRESHOLD) {
+          this.spaceHeld = true;
+          this.input.slamHeld = true;
+          this.input.slamReleased = false;
+        }
+      }
+
+      // Keep cursor aiming synced for Bite, Black Flame charge/fire sweep, & Meteor Charge ground reticle
       if (this.inputDevice === 'keyboard' && this.hasCursorWorld) {
         this.input.cursorAimX = this.cursorWorldX - this.beastState.x;
         this.input.cursorAimZ = this.cursorWorldZ - this.beastState.z;
+        this.input.slamTargetX = this.cursorWorldX;
+        this.input.slamTargetZ = this.cursorWorldZ;
+      } else {
+        this.input.slamTargetX = null;
+        this.input.slamTargetZ = null;
       }
 
       const events = stepBeastSimulation(this.beastState, this.input, dt);
@@ -955,16 +1024,69 @@ export class SmokeBeastEngine {
         this.vfx.spawnFootPlantVfx(this.beastState.x, this.beastState.z, this.beastState.facing, fallbackStrength, isRun);
       }
 
+      if (events.slamChargeStarted) {
+        this.sound.startSlamCharge();
+        this.emitHud();
+      }
+
+      if (this.beastState.action === 'leap_charge') {
+        this.sound.updateSlamCharge(this.beastState.slamCharge);
+        if (this.beastState.slamCharge >= 0.95) {
+          this.rumble('breath_charge');
+        }
+      }
+
       if (events.leapStarted) {
+        this.sound.stopSlamCharge();
         this.sound.playLeapStart();
+        this.meteorForm.onLeapStart(this.beastState);
+        this.emitHud();
+      }
+
+      if (events.slamApexFlare) {
+        this.sound.playStage2ApexFlare();
       }
 
       if (events.slamImpact) {
-        const { x, z } = events.slamImpact;
-        this.sound.playMeteorSlam();
+        const { x, z, stage } = events.slamImpact;
         this.rumble('slam');
-        this.vfx.spawnMeteorCrater(x, z);
-        this.farm.applyDestructionArea(x, z, 6.2, 0, 0, this.destruction, hitCallbacks);
+        this.meteorForm.onSlamImpact(x, z, this.beastState);
+        if (stage === 2) {
+          // Stage 2 Wave 1 — Blazing Core Starburst (radius 1.15x Stage 1)
+          this.sound.playStage2ImpactWave1();
+          this.vfx.spawnMeteorCrater(x, z, 2);
+          this.farm.applyDestructionArea(x, z, 6.2 * 1.15, 0, 0, this.destruction, hitCallbacks);
+        } else {
+          // Stage 1 — Crisp Dark Smoke Slam (standard radius 6.2)
+          this.sound.playMeteorSlam();
+          this.vfx.spawnMeteorCrater(x, z, 1);
+          this.farm.applyDestructionArea(x, z, 6.2, 0, 0, this.destruction, hitCallbacks);
+        }
+        this.emitHud();
+      }
+
+      if (events.slamAftershock) {
+        // Stage 2 Wave 2 (t = 0.14s) — Rolling Aftershock Ring (~1.7x Stage 1 radius)
+        const { x, z } = events.slamAftershock;
+        this.sound.playStage2AftershockWave2();
+        this.rumble('slam');
+        this.meteorForm.onSlamAftershock(x, z);
+        this.vfx.spawnMeteorAftershock(x, z);
+        this.farm.applyDestructionArea(x, z, 6.2 * 1.7, 0, 0, this.destruction, hitCallbacks);
+      }
+
+      if (events.slamRoarFinisher) {
+        // Stage 2 Phase 6 — Predator Roar Finisher SFX + dark smoke & golden spark exhale
+        const { dirX, dirZ } = events.slamRoarFinisher;
+        this.sound.playStage2RoarFinisher();
+        if (!this.beastRig.getMouthWorldPosition(_mouthPos)) {
+          _mouthPos.set(
+            this.beastState.x + dirX * 2.2,
+            this.beastState.y + 3.4,
+            this.beastState.z + dirZ * 2.2,
+          );
+        }
+        this.vfx.spawnRoarExhaleVfx(_mouthPos, dirX, dirZ);
       }
 
       if (events.slashTriggered) {
@@ -1031,7 +1153,19 @@ export class SmokeBeastEngine {
       );
     });
     this.beastRig.root.updateMatrixWorld(true);
-    this.vfx.syncBeastAura(this.beastState, this.beastRig, dt);
+    this.meteorForm.update(this.beastState, this.elapsed, dt);
+    const meteorTel = this.meteorForm.getFlightTelemetry(_meteorCorePos, _meteorVelDir);
+    const hasCol = this.meteorForm.getDissolvingColumnSegment(_meteorColBottom, _meteorColTop);
+    this.vfx.syncBeastAura(this.beastState, this.beastRig, dt, meteorTel.active ? _meteorCorePos : null);
+    this.vfx.syncMeteorChargeVfx(this.beastState, dt);
+    this.vfx.syncMeteorFlightVfx(
+      meteorTel,
+      _meteorCorePos,
+      _meteorVelDir,
+      hasCol ? _meteorColBottom : null,
+      hasCol ? _meteorColTop : null,
+      dt,
+    );
 
     // Sync Black Flame Breath VFX (mouth orb, torrent mesh, stream/sparks, scorching wake)
     if (!this.beastRig.getMouthWorldPosition(_mouthPos)) {
@@ -1087,7 +1221,9 @@ export class SmokeBeastEngine {
       this.beastState.action === 'leap_up' ||
       this.beastState.action === 'leap_slam'
         ? 0.28
-        : this.beastState.action === 'run' || this.beastState.action === 'breath_charge'
+        : this.beastState.action === 'run' ||
+            this.beastState.action === 'breath_charge' ||
+            this.beastState.action === 'leap_charge'
           ? 0.21
           : this.beastState.action === 'walk'
             ? 0.15
@@ -1111,10 +1247,13 @@ export class SmokeBeastEngine {
       this.farm.applyDestructionArea(wx, wz, 1.85, dx, dz, this.destruction, hitCallbacks);
     });
 
-    // Smooth damped orthographic camera follow with slight velocity lead
+    // Smooth damped orthographic camera follow with slight velocity lead + Meteor Charge aim preview
     let desiredX = this.beastState.x + this.beastState.vx * 0.16;
     let desiredZ = this.beastState.z + this.beastState.vz * 0.16;
-    if (this.phase === 'title') {
+    if (this.beastState.action === 'leap_charge') {
+      desiredX = THREE.MathUtils.lerp(this.beastState.x, this.beastState.leapTargetX, 0.24);
+      desiredZ = THREE.MathUtils.lerp(this.beastState.z, this.beastState.leapTargetZ, 0.24);
+    } else if (this.phase === 'title') {
       // Frame the Smoke Beast alongside the crossroads, barn, orange tractor, utility pole, and crops
       desiredX = this.beastState.x - 1.8 + Math.sin(this.elapsed * 0.45) * 0.65;
       desiredZ = this.beastState.z - 3.0 + Math.cos(this.elapsed * 0.35) * 0.45;
@@ -1123,6 +1262,29 @@ export class SmokeBeastEngine {
     const camBlend = 1 - Math.exp(-5.5 * dt);
     this.camTargetX += (desiredX - this.camTargetX) * camBlend;
     this.camTargetZ += (desiredZ - this.camTargetZ) * camBlend;
+
+    // Dynamic Orthographic Camera Zoom Framing (fixes Apex clipping & frames Stage 2 double-shockwave!)
+    let targetZoomFactor = 1.0;
+    const isAirborneMeteor =
+      this.beastState.action === 'leap_up' || this.beastState.action === 'leap_slam';
+    if (isAirborneMeteor) {
+      targetZoomFactor = this.beastState.slamStage === 2 ? 1.21 : 1.1;
+    } else if (this.beastState.action === 'leap_charge') {
+      targetZoomFactor = 1.0 + this.beastState.slamCharge * 0.09;
+    } else if (
+      this.beastState.action === 'leap_recover' &&
+      this.beastState.slamStage === 2 &&
+      (this.beastState.hitstop > 0 || this.beastState.actionTimer < 0.26)
+    ) {
+      targetZoomFactor = 1.18;
+    }
+    const zoomLambda = targetZoomFactor > this.camZoomFactor ? 7.5 : 3.6;
+    this.camZoomFactor += (targetZoomFactor - this.camZoomFactor) * (1 - Math.exp(-zoomLambda * dt));
+    const desiredCamZoom = 1 / this.camZoomFactor;
+    if (Math.abs(desiredCamZoom - this.camera.zoom) > 0.0004) {
+      this.camera.zoom = desiredCamZoom;
+      this.camera.updateProjectionMatrix();
+    }
 
     // Vertical camera thump spring on heavy footsteps
     this.stompCamVel += (-this.stompCamDip * 150 - this.stompCamVel * 20) * dt;
@@ -1134,10 +1296,13 @@ export class SmokeBeastEngine {
     const shakeY = shakeMag > 0.001 ? Math.cos(this.elapsed * 77) * shakeMag * 0.75 : 0;
     this.applyCameraTransform(shakeX, shakeY - this.stompCamDip);
 
-    // Throttle React HUD updates to ~12 Hz (or ~30 Hz during Black Flame charge gauge fill)
+    // Throttle React HUD updates to ~12 Hz (or ~30 Hz during Black Flame / Meteor charge gauge fill)
     this.hudThrottle -= dt;
     if (this.hudThrottle <= 0) {
-      this.hudThrottle = this.beastState.action === 'breath_charge' ? 0.033 : 0.08;
+      this.hudThrottle =
+        this.beastState.action === 'breath_charge' || this.beastState.action === 'leap_charge'
+          ? 0.033
+          : 0.08;
       this.emitHud();
     }
   }
@@ -1206,6 +1371,9 @@ export class SmokeBeastEngine {
       breathCharge: this.beastState.breathCharge,
       breathCharging: this.beastState.action === 'breath_charge',
       breathFiring: this.beastState.action === 'breath_fire',
+      slamCharge: this.beastState.slamCharge,
+      slamCharging: this.beastState.action === 'leap_charge',
+      slamStage: this.beastState.slamStage,
     });
   }
 
@@ -1233,6 +1401,7 @@ export class SmokeBeastEngine {
     this.renderer.domElement.removeEventListener('contextmenu', this.handleContextMenu);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     this.beastRig.dispose();
+    this.meteorForm.dispose();
     this.vfx.dispose();
     this.sound.dispose();
     this.renderTarget.dispose();
