@@ -1,0 +1,324 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  circleOverlap,
+  createEmptyInput,
+  createInitialBeastState,
+  createInitialDestructionStats,
+  findSpansToSnap,
+  pointInBreathCone,
+  registerDestruction,
+  screenInputToIsoWorld,
+  stepBeastSimulation,
+} from './rules';
+import {
+  BEAST_BREATH_CHARGE_TIME,
+  BEAST_BREATH_MAX_DURATION,
+  BEAST_BREATH_MAX_LENGTH,
+  BEAST_BREATH_MIN_DURATION,
+  BEAST_BREATH_MIN_LENGTH,
+  BEAST_BREATH_QUICK_PUFF_DURATION,
+  BEAST_DASH_DURATION,
+  BEAST_LEAP_SLAM_DURATION,
+  BEAST_LEAP_UP_DURATION,
+  BEAST_SLASH_DURATION,
+  BEAST_WALK_SPEED,
+  INPUT_BUFFER_WINDOW,
+  SKILL_COOLDOWNS,
+} from './types';
+
+test('isometric input projection maps screen right and screen up orthogonally', () => {
+  const right = screenInputToIsoWorld(1, 0);
+  const up = screenInputToIsoWorld(0, 1);
+  // Dot product must be 0 and both must be unit length
+  assert.ok(Math.abs(Math.hypot(right.x, right.z) - 1) < 1e-6);
+  assert.ok(Math.abs(Math.hypot(up.x, up.z) - 1) < 1e-6);
+  assert.ok(Math.abs(right.x * up.x + right.z * up.z) < 1e-6);
+  assert.ok(right.x > 0 && right.z < 0);
+  assert.ok(up.x < 0 && up.z < 0);
+});
+
+test('beast walks smoothly and emits footsteps proportional to distance traveled', () => {
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  input.right = true;
+
+  let steps = 0;
+  const startX = state.x;
+  for (let i = 0; i < 40; i++) {
+    const ev = stepBeastSimulation(state, input, 0.025);
+    if (ev.footstep) steps++;
+  }
+
+  assert.equal(state.action, 'walk');
+  assert.ok(state.x > startX + 3, 'beast should move along +X when pressing right');
+  assert.ok(steps >= 3, 'beast should emit footsteps during stride');
+});
+
+test('Meteor Leap & Ground Slam transitions through leap_up -> leap_slam -> impact -> recover', () => {
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  input.slamBuffered = INPUT_BUFFER_WINDOW;
+
+  const startEv = stepBeastSimulation(state, input, 0.016);
+  assert.equal(startEv.leapStarted, true);
+  assert.equal(state.action, 'leap_up');
+  assert.ok(state.cooldowns.slam > SKILL_COOLDOWNS.slam - 0.1);
+
+  let maxY = 0;
+  let impactEvent = null;
+  const totalTime = BEAST_LEAP_UP_DURATION + BEAST_LEAP_SLAM_DURATION + 0.15;
+  for (let t = 0; t < totalTime; t += 0.02) {
+    const ev = stepBeastSimulation(state, input, 0.02);
+    maxY = Math.max(maxY, state.y);
+    if (ev.slamImpact) impactEvent = ev.slamImpact;
+  }
+
+  assert.ok(maxY > 9.0, 'beast should leap high into the air');
+  assert.ok(impactEvent !== null, 'slam impact event should trigger on landing');
+  assert.equal(state.y, 0);
+  assert.ok(state.trauma > 0.5, 'slam should apply heavy camera shake trauma');
+});
+
+test('Shadow Smoke Slash fires claw wave and respects cooldown', () => {
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  input.slashBuffered = INPUT_BUFFER_WINDOW;
+
+  let slashCount = 0;
+  for (let t = 0; t < BEAST_SLASH_DURATION + 0.05; t += 0.02) {
+    const ev = stepBeastSimulation(state, input, 0.02);
+    if (ev.slashTriggered) slashCount++;
+  }
+
+  assert.equal(slashCount, 1);
+  assert.ok(state.cooldowns.slash > 0);
+});
+
+test('Shadow Comet Dash rockets forward and emits ground trench points', () => {
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  input.right = true;
+  input.dashBuffered = INPUT_BUFFER_WINDOW;
+
+  const startX = state.x;
+  let dashStarted = false;
+  let trenchPoints = 0;
+
+  for (let t = 0; t < BEAST_DASH_DURATION + 0.05; t += 0.02) {
+    const ev = stepBeastSimulation(state, input, 0.02);
+    if (ev.dashStarted) dashStarted = true;
+    if (ev.dashTrenchPoint) trenchPoints++;
+  }
+
+  assert.equal(dashStarted, true);
+  assert.ok(trenchPoints >= 6, 'dash should carve multiple ground trench points');
+  assert.ok(Math.hypot(state.x - startX, state.z - 3.5) > 10, 'dash should travel rapidly');
+});
+
+test('destruction stats and power-line snapping resolve correctly', () => {
+  const stats = createInitialDestructionStats();
+  registerDestruction(stats, 'poles', 5);
+  registerDestruction(stats, 'fences', 2);
+  assert.equal(stats.poles, 1);
+  assert.equal(stats.fences, 1);
+  assert.equal(stats.total, 7);
+
+  assert.equal(circleOverlap(0, 0, 2, 3, 0, 1.5), true);
+  assert.equal(circleOverlap(0, 0, 1, 5, 0, 1), false);
+
+  const spans = [
+    { id: 's1', poleA: 'p1', poleB: 'p2', snapped: false },
+    { id: 's2', poleA: 'p2', poleB: 'p3', snapped: false },
+    { id: 's3', poleA: 'p3', poleB: 'p4', snapped: true },
+  ];
+  const snapped = findSpansToSnap(spans, 'p2');
+  assert.equal(snapped.length, 2);
+  assert.equal(snapped[0].danglingFromPoleId, 'p1');
+  assert.equal(snapped[1].danglingFromPoleId, 'p3');
+});
+
+test('beast sprints in run action when holding Shift (sprint) and travels faster than walk', () => {
+  const walkState = createInitialBeastState();
+  const walkInput = createEmptyInput();
+  walkInput.right = true;
+  const startX = walkState.x;
+  for (let i = 0; i < 40; i++) {
+    stepBeastSimulation(walkState, walkInput, 0.025);
+  }
+  const walkDist = walkState.x - startX;
+
+  const runState = createInitialBeastState();
+  const runInput = createEmptyInput();
+  runInput.right = true;
+  runInput.sprint = true;
+  for (let i = 0; i < 40; i++) {
+    stepBeastSimulation(runState, runInput, 0.025);
+  }
+  const runDist = runState.x - startX;
+
+  assert.equal(walkState.action, 'walk');
+  assert.equal(runState.action, 'run');
+  assert.ok(runDist > walkDist * 1.7, `expected runDist (${runDist}) > walkDist*1.7 (${walkDist * 1.7})`);
+
+  // Right-click / aimed dash should dash toward aimDirX/Z
+  const dashState = createInitialBeastState();
+  const dashInput = createEmptyInput();
+  dashInput.aimDirX = 0;
+  dashInput.aimDirZ = -1;
+  dashInput.dashBuffered = INPUT_BUFFER_WINDOW;
+  const dashEv = stepBeastSimulation(dashState, dashInput, 0.016);
+  assert.ok(dashEv.dashStarted !== null);
+  assert.ok(dashState.dashDirZ < -0.95);
+  assert.equal(dashInput.aimDirX, null);
+  assert.equal(dashInput.aimDirZ, null);
+});
+
+test('beast turns with weighted angular rate instead of snapping instantaneously on reversal', () => {
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  input.right = true;
+  input.sprint = true;
+
+  // Build up running speed facing screen-right (+X, -Z)
+  for (let i = 0; i < 30; i++) {
+    stepBeastSimulation(state, input, 0.02);
+  }
+  const facingBefore = state.facing;
+
+  // Reverse immediately to screen-left (-X, +Z)
+  input.right = false;
+  input.left = true;
+  const dt = 0.02;
+  stepBeastSimulation(state, input, dt);
+
+  const rawDelta = Math.abs(Math.atan2(Math.sin(state.facing - facingBefore), Math.cos(state.facing - facingBefore)));
+  const angVel = rawDelta / dt;
+  const remaining = Math.abs(Math.atan2(Math.sin(state.targetFacing - state.facing), Math.cos(state.targetFacing - state.facing)));
+
+  assert.ok(angVel <= 6.5, `expected weighted turn rate <= 6.5 rad/s, got ${angVel.toFixed(2)}`);
+  assert.ok(remaining > 1.0, `expected beast still turning toward targetFacing, remaining=${remaining.toFixed(2)}`);
+
+  // Should converge cleanly over ~0.8s
+  for (let i = 0; i < 40; i++) {
+    stepBeastSimulation(state, input, 0.02);
+  }
+  const finalRemaining = Math.abs(Math.atan2(Math.sin(state.targetFacing - state.facing), Math.cos(state.targetFacing - state.facing)));
+  assert.ok(finalRemaining < 0.25, `expected turn to converge, remaining=${finalRemaining.toFixed(2)}`);
+});
+
+test('analog stick input supports 360-degree steering and proportional walk speed', () => {
+  const slowState = createInitialBeastState();
+  const slowInput = createEmptyInput();
+  slowInput.moveAxisX = 0.35;
+  slowInput.moveAxisY = 0;
+
+  const fullState = createInitialBeastState();
+  const fullInput = createEmptyInput();
+  fullInput.moveAxisX = 0.92;
+  fullInput.moveAxisY = 0.39; // non-45 degree angle
+
+  for (let i = 0; i < 40; i++) {
+    stepBeastSimulation(slowState, slowInput, 0.025);
+    stepBeastSimulation(fullState, fullInput, 0.025);
+  }
+
+  const slowSpeed = Math.hypot(slowState.vx, slowState.vz);
+  const fullSpeed = Math.hypot(fullState.vx, fullState.vz);
+  assert.equal(slowState.action, 'walk');
+  assert.equal(fullState.action, 'walk');
+  assert.ok(fullSpeed > slowSpeed * 1.25, `expected full analog (${fullSpeed.toFixed(2)}) > slow*1.25 (${(slowSpeed * 1.25).toFixed(2)})`);
+
+  // Verify holding sprint with analog stick reaches run action
+  const sprintState = createInitialBeastState();
+  const sprintInput = createEmptyInput();
+  sprintInput.moveAxisX = 0.8;
+  sprintInput.moveAxisY = -0.2;
+  sprintInput.sprint = true;
+  for (let i = 0; i < 40; i++) {
+    stepBeastSimulation(sprintState, sprintInput, 0.025);
+  }
+  assert.equal(sprintState.action, 'run');
+  assert.ok(Math.hypot(sprintState.vx, sprintState.vz) > 10.5);
+});
+
+test('Black Flame Breath charges over 1.1s at ~30% speed, fires on release, scales duration & cooldown', () => {
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  input.breathHeld = true;
+  input.right = true;
+
+  // Start charging
+  const startEv = stepBeastSimulation(state, input, 0.02);
+  assert.equal(startEv.breathChargeStarted, true);
+  assert.equal(state.action, 'breath_charge');
+
+  // Hold past full charge time (1.1s)
+  for (let i = 0; i < 60; i++) {
+    stepBeastSimulation(state, input, 0.02);
+  }
+  assert.equal(state.breathCharge, 1);
+  const chargeSpeed = Math.hypot(state.vx, state.vz);
+  assert.ok(
+    chargeSpeed <= BEAST_WALK_SPEED * 0.35,
+    `expected braced charge speed <= 35% walk, got ${chargeSpeed.toFixed(2)}`,
+  );
+
+  // Release LMB -> fires full-charge breath with hitstop & max duration
+  input.breathHeld = false;
+  input.breathReleased = true;
+  input.cursorAimX = 1;
+  input.cursorAimZ = 0;
+  const fireEv = stepBeastSimulation(state, input, 0.02);
+  assert.ok(fireEv.breathFired !== null);
+  assert.equal(fireEv.breathFired?.fullCharge, true);
+  assert.equal(state.action, 'breath_fire');
+  assert.ok(state.hitstop > 0, 'full charge should trigger brief impact hitstop');
+  assert.ok(Math.abs(state.actionDuration - BEAST_BREATH_MAX_DURATION) < 1e-6);
+
+  // Advance past hitstop & verify slow aiming sweep while firing
+  const facingBefore = state.facing;
+  for (let i = 0; i < 10; i++) {
+    stepBeastSimulation(state, input, 0.02);
+  }
+  const facingAfter = state.facing;
+  assert.notEqual(facingAfter, facingBefore, 'should slowly sweep aim toward cursor while firing');
+
+  // Advance until breath ends -> cooldown applied
+  for (let i = 0; i < 60; i++) {
+    stepBeastSimulation(state, input, 0.02);
+  }
+  assert.notEqual(state.action, 'breath_fire');
+  assert.ok(state.cooldowns.breath > 1.5 && state.cooldowns.breath <= SKILL_COOLDOWNS.breath);
+
+  // Quick-puff (< 0.12 charge)
+  const puffState = createInitialBeastState();
+  const puffInput = createEmptyInput();
+  puffInput.breathHeld = true;
+  stepBeastSimulation(puffState, puffInput, 0.02);
+  puffInput.breathHeld = false;
+  puffInput.breathReleased = true;
+  const puffEv = stepBeastSimulation(puffState, puffInput, 0.02);
+  assert.ok(puffEv.breathFired !== null);
+  assert.equal(puffEv.breathFired?.fullCharge, false);
+  assert.equal(puffState.actionDuration, BEAST_BREATH_QUICK_PUFF_DURATION);
+  assert.equal(BEAST_BREATH_CHARGE_TIME, 1.1);
+  assert.equal(BEAST_BREATH_MIN_DURATION, 0.5);
+  assert.equal(BEAST_BREATH_MAX_DURATION, 1.15);
+  assert.equal(BEAST_BREATH_MIN_LENGTH, 5.5);
+  assert.equal(BEAST_BREATH_MAX_LENGTH, 13.0);
+});
+
+test('pointInBreathCone accurately classifies targets in front cone vs behind/side/far', () => {
+  const cos22 = Math.cos((22 * Math.PI) / 180);
+  // Straight ahead inside cone
+  assert.equal(pointInBreathCone(0, 0, 1, 0, 6, 0, 0.5, 10, cos22), true);
+  // Near throat slightly off-axis
+  assert.equal(pointInBreathCone(0, 0, 1, 0, 0.5, 0.8, 0.3, 10, cos22), true);
+  // Behind mouth
+  assert.equal(pointInBreathCone(0, 0, 1, 0, -3, 0, 0.5, 10, cos22), false);
+  // Far outside side angle
+  assert.equal(pointInBreathCone(0, 0, 1, 0, 5, 7, 0.5, 10, cos22), false);
+  // Past max range
+  assert.equal(pointInBreathCone(0, 0, 1, 0, 13, 0, 0.5, 10, cos22), false);
+});

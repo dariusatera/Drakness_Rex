@@ -1,0 +1,368 @@
+import { ReactNode } from 'react';
+import { HudSnapshot, SkillId } from '../game/types';
+
+interface GameHudProps {
+  hud: HudSnapshot;
+  touchControlsEnabled: boolean;
+  onTriggerSkill: (skill: SkillId) => void;
+  onResetFarm: () => void;
+  onToggleMute: () => void;
+  onTogglePause: () => void;
+  onToggleTouchControls: () => void;
+}
+
+export function MeteorIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      {/* Swirling jagged black meteor with golden eye */}
+      <path
+        d="M12 2 L15 6 L20 5 L18 10 L22 14 L17 16 L18 21 L12 19 L6 21 L7 16 L2 14 L6 10 L4 5 L9 6 Z"
+        fill="#1a142a"
+        stroke="#09080e"
+        strokeWidth="1.8"
+      />
+      <polygon points="8,11 11.5,12.5 10,14.5 7.5,13" fill="#ffd93b" />
+      <polygon points="16,11 12.5,12.5 14,14.5 16.5,13" fill="#ffd93b" />
+      <path d="M5 22 L19 22" stroke="#ffd93b" strokeWidth="2" strokeLinecap="square" />
+    </svg>
+  );
+}
+
+export function SlashIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      {/* Three parallel serrated dark smoke claw waves */}
+      <path d="M3 19 L9 5 L12 6 L7 20 Z" fill="#2c2246" stroke="#09080e" strokeWidth="1.4" />
+      <path d="M9 19 L15 4 L18 5 L13 20 Z" fill="#ffd93b" stroke="#09080e" strokeWidth="1.4" />
+      <path d="M15 19 L20 6 L22 8 L18 20 Z" fill="#2c2246" stroke="#09080e" strokeWidth="1.4" />
+    </svg>
+  );
+}
+
+export function CometIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      {/* Elongated pointed jagged dark smoke spear with golden eye tip */}
+      <path
+        d="M2 15 L8 10 L6 7 L14 8 L22 12 L14 16 L6 17 L9 14 Z"
+        fill="#241b3c"
+        stroke="#09080e"
+        strokeWidth="1.6"
+      />
+      <polygon points="15,10.5 19.5,12 15,13.5" fill="#ffd93b" />
+      <line x1="2" y1="19" x2="15" y2="19" stroke="#e4b86a" strokeWidth="2" />
+    </svg>
+  );
+}
+
+export function BlackFlameIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      {/* Pitch-black jagged flame with vivid violet rim & glowing core */}
+      <path
+        d="M12 2 L14 7 L18 6 L17 11 L20 14 L17 20 L12 22 L7 20 L4 14 L7 11 L6 6 L10 7 Z"
+        fill="#0a0710"
+        stroke="#a855f7"
+        strokeWidth="1.6"
+      />
+      <path
+        d="M12 7 L14.5 12 L16.5 14 L14 19 L12 20 L10 19 L7.5 14 L9.5 12 Z"
+        fill="#ffd93b"
+      />
+      <polygon points="12,12 14,15.5 12,18.5 10,15.5" fill="#fff3b0" />
+    </svg>
+  );
+}
+
+export function GameHud({
+  hud,
+  touchControlsEnabled,
+  onTriggerSkill,
+  onResetFarm,
+  onToggleMute,
+  onTogglePause,
+  onToggleTouchControls,
+}: GameHudProps) {
+  const isXbox = hud.inputDevice === 'xbox';
+  const skills: Array<{
+    id: SkillId;
+    name: string;
+    keyLabel: string;
+    keyColor: string;
+    remaining: number;
+    max: number;
+    icon: ReactNode;
+  }> = [
+    {
+      id: 'slam',
+      name: 'Meteor Slam',
+      keyLabel: isXbox ? 'A' : 'SPACE',
+      keyColor: isXbox ? '#52d96c' : '#ffd93b',
+      remaining: hud.cooldowns.slam,
+      max: hud.maxCooldowns.slam,
+      icon: <MeteorIcon />,
+    },
+    {
+      id: 'slash',
+      name: 'Smoke Slash',
+      keyLabel: isXbox ? 'X / RT' : 'E',
+      keyColor: isXbox ? '#4db8ff' : '#ffd93b',
+      remaining: hud.cooldowns.slash,
+      max: hud.maxCooldowns.slash,
+      icon: <SlashIcon />,
+    },
+    {
+      id: 'dash',
+      name: 'Comet Dash',
+      keyLabel: isXbox ? 'B / RB' : 'SHIFT / K',
+      keyColor: isXbox ? '#ff6b6b' : '#ffd93b',
+      remaining: hud.cooldowns.dash,
+      max: hud.maxCooldowns.dash,
+      icon: <CometIcon />,
+    },
+    {
+      id: 'breath',
+      name: 'Black Flame',
+      keyLabel: isXbox ? 'HOLD R3' : 'HOLD LMB',
+      keyColor: isXbox ? '#c792ea' : '#ffd93b',
+      remaining: hud.cooldowns.breath,
+      max: hud.maxCooldowns.breath,
+      icon: <BlackFlameIcon />,
+    },
+  ];
+
+  return (
+    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-2.5 sm:p-4">
+      {/* Top Perimeter Row: Destruction Counter (left) & Compact Utility Controls (right) */}
+      <div className="flex items-start justify-between gap-2 sm:gap-4">
+        {/* Destruction Counter */}
+        <div
+          className="bg-[#120e1c]/90 border-2 border-[#31264a] px-3 py-1.5 sm:px-3.5 sm:py-2 pixel-box"
+          data-testid="destruction-counter"
+        >
+          <div className="flex items-baseline gap-2">
+            <span className="font-pixel text-[9px] sm:text-[10px] uppercase tracking-wider text-[#b9add4]">
+              Destruction
+            </span>
+            <span
+              className="font-pixel tabular-nums text-xl sm:text-2xl leading-none text-[#ffd93b]"
+              style={{ textShadow: '0 2px 0 #09080e' }}
+              data-testid="destruction-total"
+            >
+              {Math.round(hud.destruction.total)}
+            </span>
+            {hud.combo >= 3 && (
+              <span className="font-pixel tabular-nums text-[11px] text-[#c084fc]">
+                x{hud.combo}
+              </span>
+            )}
+          </div>
+          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] font-semibold text-[#c5badf] tabular-nums">
+            <span>Poles {hud.destruction.poles}</span>
+            <span aria-hidden="true">·</span>
+            <span>Fences {hud.destruction.fences}</span>
+            <span aria-hidden="true">·</span>
+            <span>Crops {hud.destruction.crops}</span>
+          </div>
+        </div>
+
+        {/* Top-Right Compact Utility Actions */}
+        <div className="flex items-center gap-1.5 pointer-events-auto">
+          {isXbox && (
+            <div
+              data-testid="xbox-badge"
+              className="flex items-center gap-1 bg-[#121f16]/94 border-2 border-[#52d96c]/80 px-2 py-1.5 text-[#c8f7d1] font-pixel text-[9px] tracking-wider whitespace-nowrap"
+            >
+              <span className="w-1.5 h-1.5 bg-[#52d96c] inline-block" aria-hidden="true" />
+              XBOX
+            </div>
+          )}
+
+          {/* Toggle Android / Touch Controls */}
+          <button
+            type="button"
+            tabIndex={-1}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleTouchControls();
+            }}
+            aria-label={touchControlsEnabled ? 'Hide Android Touch Controls' : 'Show Android Touch Controls'}
+            title="Toggle Android Touch Controls"
+            className={`pixel-btn w-9 h-9 flex items-center justify-center border-2 cursor-pointer ${
+              touchControlsEnabled
+                ? 'bg-[#2a1d47] border-[#a855f7] text-[#ffd93b]'
+                : 'bg-[#191427]/94 hover:bg-[#271f3d] border-[#3a2d5a] text-[#f5efdc]'
+            }`}
+          >
+            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.1">
+              <rect x="6" y="2" width="12" height="20" rx="2" />
+              <line x1="10" y1="18" x2="14" y2="18" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            tabIndex={-1}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onResetFarm();
+            }}
+            aria-label="Reset Farm"
+            className="font-pixel pixel-btn bg-[#191427]/94 hover:bg-[#271f3d] text-[#f5efdc] text-[10px] px-2.5 py-2 border-2 border-[#3a2d5a] cursor-pointer whitespace-nowrap"
+          >
+            Reset{!touchControlsEnabled && (
+              <span className="text-[#ffd93b] ml-1">{isXbox ? '[VIEW]' : '[R]'}</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            tabIndex={-1}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onToggleMute();
+            }}
+            aria-label={hud.muted ? 'Unmute Sound' : 'Mute Sound'}
+            title="Mute [M]"
+            className="pixel-btn bg-[#191427]/94 hover:bg-[#271f3d] text-[#f5efdc] w-9 h-9 flex items-center justify-center border-2 border-[#3a2d5a] cursor-pointer"
+          >
+            {hud.muted ? (
+              <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                <line x1="22" y1="9" x2="16" y2="15" />
+                <line x1="16" y1="9" x2="22" y2="15" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <path d="M11 5L6 9H2v6h4l5 4V5z" />
+                <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+                <path d="M19 5a9.5 9.5 0 0 1 0 14" />
+              </svg>
+            )}
+          </button>
+
+          <button
+            type="button"
+            tabIndex={-1}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onTogglePause();
+            }}
+            aria-label="Pause Game"
+            title="Pause [P / Esc]"
+            className="pixel-btn bg-[#191427]/94 hover:bg-[#271f3d] text-[#f5efdc] w-9 h-9 flex items-center justify-center border-2 border-[#3a2d5a] cursor-pointer"
+          >
+            <svg viewBox="0 0 24 24" className="w-4 h-4" fill="currentColor">
+              <rect x="6" y="5" width="4" height="14" />
+              <rect x="14" y="5" width="4" height="14" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      {/* Bottom-Center Compact Pixel Skill Bar (hidden when Android touch controls are active) */}
+      {!touchControlsEnabled && (
+        <div className="flex flex-col items-center gap-1">
+          <div className="pointer-events-auto flex items-stretch gap-1.5 bg-[#120e1c]/92 border-2 border-[#31264a] p-1.5 pixel-box">
+            {skills.map((skill) => {
+              const isBreath = skill.id === 'breath';
+              const charging = isBreath && hud.breathCharging;
+              const firing = isBreath && hud.breathFiring;
+              const fullCharge = charging && hud.breathCharge >= 0.95;
+              const chargePct = isBreath
+                ? Math.round(Math.min(1, Math.max(0, hud.breathCharge)) * 100)
+                : 0;
+              const onCd = !charging && !firing && skill.remaining > 0.04;
+              const pct = onCd ? Math.min(100, (skill.remaining / skill.max) * 100) : 0;
+              return (
+                <button
+                  key={skill.id}
+                  type="button"
+                  tabIndex={-1}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onTriggerSkill(skill.id);
+                  }}
+                  aria-label={`${skill.name} (${skill.keyLabel})`}
+                  className={`relative overflow-hidden flex items-center gap-1.5 px-2 py-1 border-2 cursor-pointer transition-colors ${
+                    fullCharge || firing
+                      ? 'bg-[#2e2048] border-[#ffd93b] text-[#fff8d6] animate-pulse shadow-[0_0_10px_rgba(255,217,59,0.75)]'
+                      : charging
+                        ? 'bg-[#251a3d] border-[#a855f7] text-[#faf4e1]'
+                        : onCd
+                          ? 'bg-[#1a1528] border-[#29203d] text-[#8d82a8]'
+                          : 'bg-[#211a34] hover:bg-[#2d2448] border-[#ffd93b]/75 text-[#faf4e1]'
+                  }`}
+                >
+                  {/* Cooldown sweep curtain */}
+                  {onCd && (
+                    <span
+                      className="absolute inset-x-0 bottom-0 bg-[#09080e]/75 pointer-events-none"
+                      style={{ height: `${pct}%` }}
+                    />
+                  )}
+
+                  {/* Live Black Flame charge gauge fill */}
+                  {(charging || firing) && (
+                    <>
+                      <span
+                        className="absolute inset-y-0 left-0 bg-[#a855f7]/30 pointer-events-none"
+                        style={{ width: `${firing ? 100 : chargePct}%` }}
+                      />
+                      <span className="absolute inset-x-0 bottom-0 h-1 bg-[#09080e]/85 pointer-events-none">
+                        <span
+                          className="block h-full transition-[width] duration-75"
+                          style={{
+                            width: `${firing ? 100 : chargePct}%`,
+                            backgroundColor: fullCharge || firing ? '#fff3b0' : '#ffd93b',
+                          }}
+                        />
+                      </span>
+                    </>
+                  )}
+
+                  <span className="relative z-10 flex items-center justify-center w-6 h-6 bg-[#0e0b16] border border-[#3a2d5a] shrink-0">
+                    {onCd ? (
+                      <span className="font-pixel tabular-nums text-[9px] text-[#ffd93b]">
+                        {skill.remaining.toFixed(1)}
+                      </span>
+                    ) : (
+                      skill.icon
+                    )}
+                  </span>
+
+                  <span className="relative z-10 flex flex-col items-start text-left leading-tight">
+                    <span className="font-pixel text-[9px] whitespace-nowrap">
+                      {skill.name}
+                    </span>
+                    <span
+                      className="text-[8px] font-bold tracking-wider whitespace-nowrap"
+                      style={{ color: fullCharge || firing ? '#fff3b0' : skill.keyColor }}
+                    >
+                      {firing
+                        ? 'FIRE!'
+                        : fullCharge
+                          ? 'MAX!'
+                          : charging
+                            ? `${chargePct}%`
+                            : skill.keyLabel}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <p
+            className="text-[10px] font-semibold text-[#faf6e8] tracking-wide"
+            style={{ textShadow: '0 1px 0 #09080e, 0 -1px 0 #09080e, 1px 0 0 #09080e, -1px 0 0 #09080e' }}
+          >
+            {isXbox
+              ? 'LS Walk · Hold LT / LB / L3 Run · A Slam · X / RT Slash · B / RB Dash · Hold R3 Black Flame'
+              : 'WASD Walk · Shift Run · Space Slam · E Slash · RMB / K Dash · Hold LMB Black Flame'}
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}

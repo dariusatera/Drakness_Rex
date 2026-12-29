@@ -1,0 +1,1126 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { SoundEngine } from './audio';
+import { FarmWorld } from './farmWorld';
+import {
+  pickActiveGamepad,
+  RumblePreset,
+  XboxGamepadController,
+} from './gamepad';
+import {
+  createEmptyInput,
+  createInitialBeastState,
+  createInitialDestructionStats,
+  screenInputToIsoWorld,
+  stepBeastSimulation,
+} from './rules';
+import { createPixelBlitMaterial } from './shaders';
+import { SmokeBeastRig } from './smokeBeast';
+import {
+  BEAST_BREATH_MAX_LENGTH,
+  BEAST_BREATH_MIN_CHARGE,
+  BEAST_BREATH_MIN_LENGTH,
+  BeastState,
+  DestructionStats,
+  GamePhase,
+  HudSnapshot,
+  INPUT_BUFFER_WINDOW,
+  InputDevice,
+  InputState,
+  SKILL_COOLDOWNS,
+  SkillId,
+} from './types';
+import { VfxSystem } from './vfxSystem';
+
+const LOW_RES_HEIGHT = 384; // Crisp 2.5D indie pixel art vertical resolution (360–420px target)
+const ISO_FRUSTUM_HEIGHT = 24.5; // Shows crossroads, beast, barn/tractor, utility poles, and crops cleanly
+const ISO_CAMERA_DIST = 42; // (+D, +D, +D) gives exact 35.264 deg pitch, 45 deg yaw
+
+const _raycaster = new THREE.Raycaster();
+const _ndc = new THREE.Vector2();
+const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const _hitPoint = new THREE.Vector3();
+const _mouthPos = new THREE.Vector3();
+
+function detectSoftwareGl(): boolean {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || '');
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return false;
+  }
+}
+
+export class SmokeBeastEngine {
+  private readonly container: HTMLElement;
+  private readonly onHudUpdate: (snapshot: HudSnapshot) => void;
+  private readonly isSoftwareGl: boolean;
+
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.OrthographicCamera;
+  private readonly dirLight: THREE.DirectionalLight;
+
+  // Low-res offscreen pixel-art pipeline
+  private renderTarget: THREE.WebGLRenderTarget;
+  private readonly blitScene: THREE.Scene;
+  private readonly blitCamera: THREE.OrthographicCamera;
+  private readonly blitMaterial: THREE.ShaderMaterial;
+
+  private readonly farm: FarmWorld;
+  private readonly beastRig: SmokeBeastRig;
+  private readonly vfx: VfxSystem;
+  private readonly sound: SoundEngine;
+  private readonly gamepad = new XboxGamepadController();
+
+  private beastState: BeastState;
+  private input: InputState;
+  private destruction: DestructionStats;
+  private phase: GamePhase = 'title';
+  private inputDevice: InputDevice = 'keyboard';
+  private gamepadConnected = false;
+  private kbSprint = false;
+  private lmbHeld = false;
+  private gpBreathHeld = false;
+  private touchMoveX = 0;
+  private touchMoveY = 0;
+  private touchSprint = false;
+  private touchBreathHeld = false;
+  private hasCursorWorld = false;
+  private cursorWorldX = 0;
+  private cursorWorldZ = 0;
+  private combo = 0;
+  private comboTimer = 0;
+
+  private camTargetX = -2.0;
+  private camTargetZ = 1.5;
+  private stompCamDip = 0;
+  private stompCamVel = 0;
+  private elapsed = 0;
+  private lastTime = 0;
+  private hudThrottle = 0;
+  private frameId = 0;
+  private disposed = false;
+
+  private readonly resizeObserver: ResizeObserver;
+
+  constructor(
+    container: HTMLElement,
+    onHudUpdate: (snapshot: HudSnapshot) => void,
+    initialPhase: GamePhase = 'title',
+  ) {
+    this.container = container;
+    this.onHudUpdate = onHudUpdate;
+    this.phase = initialPhase;
+    this.isSoftwareGl = detectSoftwareGl();
+
+    // 1. Pixel-crisp WebGLRenderer (antialias: false!)
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: false,
+      powerPreference: 'high-performance',
+      alpha: false,
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 0.94;
+    this.renderer.setPixelRatio(1);
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const canvas = this.renderer.domElement;
+    canvas.className = 'pixel-canvas block w-full h-full';
+    canvas.style.width = '100%';
+    canvas.style.height = '100%';
+    canvas.style.userSelect = 'none';
+    canvas.draggable = false;
+    canvas.dataset.testid = 'smoke-beast-canvas';
+    this.container.appendChild(canvas);
+
+    // 2. Bright sunlit pastel countryside scene & environment map
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color('#77a645');
+    this.scene.fog = new THREE.Fog('#9ec173', 78, 128);
+
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    // Balanced warm daylight sun + cool sky/meadow hemisphere fill (rich painterly contrast)
+    const hemi = new THREE.HemisphereLight(0xfff7dc, 0x4f6d31, 0.56);
+    hemi.position.set(0, 40, 0);
+    this.scene.add(hemi);
+
+    this.dirLight = new THREE.DirectionalLight(0xffedc4, 1.05);
+    this.dirLight.position.set(26, 44, 18);
+    this.dirLight.castShadow = !this.isSoftwareGl;
+    this.dirLight.shadow.mapSize.width = 1024;
+    this.dirLight.shadow.mapSize.height = 1024;
+    this.dirLight.shadow.camera.near = 5;
+    this.dirLight.shadow.camera.far = 115;
+    const sd = 28;
+    this.dirLight.shadow.camera.left = -sd;
+    this.dirLight.shadow.camera.right = sd;
+    this.dirLight.shadow.camera.top = sd;
+    this.dirLight.shadow.camera.bottom = -sd;
+    this.dirLight.shadow.bias = -0.0005;
+    this.dirLight.shadow.normalBias = 0.025;
+    this.scene.add(this.dirLight);
+    this.scene.add(this.dirLight.target);
+
+    // Subtle cool rim fill from opposite side for crisp rural color contrast
+    const fillLight = new THREE.DirectionalLight(0xc2dcff, 0.22);
+    fillLight.position.set(-22, 16, -24);
+    this.scene.add(fillLight);
+
+    // 3. Classic 2.5D Isometric Orthographic Camera (~35.264 deg pitch, 45 deg yaw)
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+    const aspect = width / height;
+    this.camera = new THREE.OrthographicCamera(
+      (-ISO_FRUSTUM_HEIGHT * aspect) / 2,
+      (ISO_FRUSTUM_HEIGHT * aspect) / 2,
+      ISO_FRUSTUM_HEIGHT / 2,
+      -ISO_FRUSTUM_HEIGHT / 2,
+      1,
+      200,
+    );
+
+    // 4. Low-resolution WebGLRenderTarget with THREE.NearestFilter
+    const lowW = Math.max(160, Math.round(LOW_RES_HEIGHT * aspect));
+    const lowH = LOW_RES_HEIGHT;
+    this.renderTarget = new THREE.WebGLRenderTarget(lowW, lowH, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      generateMipmaps: false,
+      depthBuffer: true,
+    });
+    this.renderer.setSize(lowW, lowH, false);
+
+    // Fullscreen blit scene
+    this.blitScene = new THREE.Scene();
+    this.blitCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.blitMaterial = createPixelBlitMaterial(this.renderTarget.texture);
+    const blitQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.blitMaterial);
+    this.blitScene.add(blitQuad);
+
+    // 5. Build world, Smoke Beast, VFX, and Sound
+    this.farm = new FarmWorld();
+    this.scene.add(this.farm.root);
+
+    this.beastRig = new SmokeBeastRig();
+    this.scene.add(this.beastRig.root);
+
+    this.vfx = new VfxSystem();
+    this.scene.add(this.vfx.root);
+
+    this.sound = new SoundEngine();
+
+    this.beastState = createInitialBeastState();
+    this.input = createEmptyInput();
+    this.destruction = createInitialDestructionStats();
+
+    this.camTargetX = this.beastState.x - 1.5;
+    this.camTargetZ = this.beastState.z - 2.5;
+    this.applyCameraTransform(0, 0);
+
+    // Pre-warm shaders on GPU
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    // Bind input & resize observers
+    this.bindEvents();
+    this.resizeObserver = new ResizeObserver(() => this.handleResize());
+    this.resizeObserver.observe(this.container);
+
+    this.emitHud();
+    this.lastTime = performance.now();
+    this.tick();
+  }
+
+  private bindEvents(): void {
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('pointerdown', this.handlePointerUnlock, { passive: true });
+    window.addEventListener('blur', this.handleBlur);
+    document.addEventListener('visibilitychange', this.handleVisibility);
+    window.addEventListener('gamepadconnected', this.handleGamepadConnected);
+    window.addEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
+    window.addEventListener('pointermove', this.handlePointerMove);
+    window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('pointercancel', this.handlePointerCancel);
+    this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
+    this.renderer.domElement.addEventListener('dragstart', this.handleDragStart);
+    this.renderer.domElement.addEventListener('contextmenu', this.handleContextMenu);
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
+  }
+
+  private handleDragStart = (e: Event): void => {
+    e.preventDefault();
+  };
+
+  private handlePointerUnlock = (): void => {
+    this.sound.unlock();
+  };
+
+  private handleContextMenu = (e: MouseEvent): void => {
+    e.preventDefault();
+  };
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+  };
+
+  private handleResize(): void {
+    if (this.disposed) return;
+    const width = Math.max(1, this.container.clientWidth);
+    const height = Math.max(1, this.container.clientHeight);
+    const aspect = width / height;
+
+    this.camera.left = (-ISO_FRUSTUM_HEIGHT * aspect) / 2;
+    this.camera.right = (ISO_FRUSTUM_HEIGHT * aspect) / 2;
+    this.camera.top = ISO_FRUSTUM_HEIGHT / 2;
+    this.camera.bottom = -ISO_FRUSTUM_HEIGHT / 2;
+    this.camera.updateProjectionMatrix();
+
+    const lowW = Math.max(160, Math.round(LOW_RES_HEIGHT * aspect));
+    const lowH = LOW_RES_HEIGHT;
+    this.renderTarget.setSize(lowW, lowH);
+    this.renderer.setSize(lowW, lowH, false);
+  }
+
+  private handleBlur = (): void => {
+    this.clearHeldInputs();
+  };
+
+  private handleVisibility = (): void => {
+    if (document.hidden) {
+      this.clearHeldInputs();
+    }
+  };
+
+  private handleGamepadConnected = (): void => {
+    this.gamepadConnected = true;
+    this.setInputDevice('xbox');
+    this.emitHud();
+  };
+
+  private handleGamepadDisconnected = (): void => {
+    const remaining =
+      typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
+        ? pickActiveGamepad(navigator.getGamepads())
+        : null;
+    if (!remaining) {
+      this.gamepadConnected = false;
+      this.inputDevice = 'keyboard';
+      this.input.moveAxisX = 0;
+      this.input.moveAxisY = 0;
+      this.gamepad.clearSprintToggle();
+      this.gamepad.resetEdgeState();
+      this.input.sprint = this.kbSprint;
+      this.emitHud();
+    }
+  };
+
+  private setInputDevice(next: InputDevice): void {
+    if (this.inputDevice === next) return;
+    this.inputDevice = next;
+    this.emitHud();
+  }
+
+  private rumble(preset: RumblePreset): void {
+    if (this.inputDevice !== 'xbox') return;
+    this.gamepad.triggerRumble(preset, performance.now());
+  }
+
+  public clearHeldInputs(): void {
+    this.input.up = false;
+    this.input.down = false;
+    this.input.left = false;
+    this.input.right = false;
+    this.kbSprint = false;
+    this.input.sprint = false;
+    this.input.moveAxisX = 0;
+    this.input.moveAxisY = 0;
+    this.lmbHeld = false;
+    this.gpBreathHeld = false;
+    this.touchMoveX = 0;
+    this.touchMoveY = 0;
+    this.touchSprint = false;
+    this.touchBreathHeld = false;
+    this.input.breathHeld = false;
+    this.input.breathReleased = false;
+    this.sound.stopBreathAudio();
+    this.gamepad.clearSprintToggle();
+  }
+
+  /**
+   * Drives 360-degree analog movement + sprint from the Android virtual thumbstick.
+   */
+  public setTouchMove(axisX: number, axisY: number, sprint: boolean): void {
+    this.sound.unlock();
+    this.setInputDevice('touch');
+    this.touchMoveX = axisX;
+    this.touchMoveY = axisY;
+    this.touchSprint = sprint;
+    if (this.phase !== 'playing') return;
+
+    this.input.moveAxisX = axisX;
+    this.input.moveAxisY = axisY;
+    this.input.sprint = this.kbSprint || sprint;
+
+    if (Math.hypot(axisX, axisY) > 0.08) {
+      const aimWorld = screenInputToIsoWorld(axisX, axisY);
+      if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
+        this.input.cursorAimX = aimWorld.x;
+        this.input.cursorAimZ = aimWorld.z;
+      }
+    }
+  }
+
+  /**
+   * Hold-to-charge, release-to-fire Black Flame Breath from the Android touch button.
+   */
+  public setTouchBreathHold(held: boolean): void {
+    this.sound.unlock();
+    this.setInputDevice('touch');
+    if (this.phase !== 'playing') {
+      this.touchBreathHeld = false;
+      this.input.breathHeld = false;
+      this.input.breathReleased = false;
+      return;
+    }
+
+    if (held) {
+      this.touchBreathHeld = true;
+      this.input.breathHeld = true;
+      this.input.breathReleased = false;
+      if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.08) {
+        const aimWorld = screenInputToIsoWorld(this.touchMoveX, this.touchMoveY);
+        if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
+          this.input.cursorAimX = aimWorld.x;
+          this.input.cursorAimZ = aimWorld.z;
+        }
+      }
+    } else if (this.touchBreathHeld) {
+      this.touchBreathHeld = false;
+      this.input.breathHeld = this.lmbHeld || this.gpBreathHeld;
+      if (!this.input.breathHeld) {
+        this.input.breathReleased = true;
+      }
+    }
+  }
+
+  private handleKeyDown = (e: KeyboardEvent): void => {
+    const code = e.code;
+
+    // Prevent page scroll on arrows / space
+    if (
+      code === 'Space' ||
+      code === 'ArrowUp' ||
+      code === 'ArrowDown' ||
+      code === 'ArrowLeft' ||
+      code === 'ArrowRight'
+    ) {
+      e.preventDefault();
+    }
+
+    this.sound.unlock();
+    this.setInputDevice('keyboard');
+
+    // Title screen start handshake on Enter / Space
+    if (this.phase === 'title') {
+      if (code === 'Enter' || code === 'Space') {
+        this.startGame();
+      }
+      return;
+    }
+
+    // Pause toggle on Escape or P
+    if ((code === 'Escape' || code === 'KeyP') && !e.repeat) {
+      this.setPhase(this.phase === 'playing' ? 'paused' : 'playing');
+      return;
+    }
+
+    // Mute toggle on M
+    if (code === 'KeyM' && !e.repeat) {
+      this.toggleMute();
+      return;
+    }
+
+    // Reset farm on R
+    if (code === 'KeyR' && !e.repeat && this.phase === 'playing') {
+      this.resetFarm();
+      return;
+    }
+
+    if (this.phase !== 'playing') return;
+
+    if (code === 'KeyW' || code === 'ArrowUp') this.input.up = true;
+    if (code === 'KeyS' || code === 'ArrowDown') this.input.down = true;
+    if (code === 'KeyA' || code === 'ArrowLeft') this.input.left = true;
+    if (code === 'KeyD' || code === 'ArrowRight') this.input.right = true;
+    if (code === 'ShiftLeft' || code === 'ShiftRight') {
+      this.kbSprint = true;
+      this.input.sprint = true;
+    }
+
+    if (!e.repeat) {
+      if (code === 'Space') {
+        this.input.slamBuffered = INPUT_BUFFER_WINDOW;
+      } else if (code === 'KeyE') {
+        this.input.aimDirX = null;
+        this.input.aimDirZ = null;
+        this.input.slashBuffered = INPUT_BUFFER_WINDOW;
+      } else if (code === 'KeyK') {
+        this.input.aimDirX = null;
+        this.input.aimDirZ = null;
+        this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+      }
+    }
+  };
+
+  private handleKeyUp = (e: KeyboardEvent): void => {
+    const code = e.code;
+    if (code === 'KeyW' || code === 'ArrowUp') this.input.up = false;
+    if (code === 'KeyS' || code === 'ArrowDown') this.input.down = false;
+    if (code === 'KeyA' || code === 'ArrowLeft') this.input.left = false;
+    if (code === 'KeyD' || code === 'ArrowRight') this.input.right = false;
+    if (code === 'ShiftLeft' || code === 'ShiftRight') {
+      this.kbSprint = false;
+      this.input.sprint = false;
+    }
+  };
+
+  private updateCursorWorld(clientX: number, clientY: number): boolean {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    _ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    _ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    _raycaster.setFromCamera(_ndc, this.camera);
+    if (_raycaster.ray.intersectPlane(_groundPlane, _hitPoint)) {
+      this.cursorWorldX = _hitPoint.x;
+      this.cursorWorldZ = _hitPoint.z;
+      this.hasCursorWorld = true;
+      return true;
+    }
+    return false;
+  }
+
+  private handlePointerMove = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch' || this.phase !== 'playing') return;
+    this.updateCursorWorld(e.clientX, e.clientY);
+  };
+
+  private handlePointerDown = (e: PointerEvent): void => {
+    if (e.pointerType === 'touch') return;
+    if (e.button !== 0 && e.button !== 2) return;
+    e.preventDefault();
+    this.sound.unlock();
+    this.setInputDevice('keyboard');
+    if (this.phase !== 'playing') return;
+
+    const hit = this.updateCursorWorld(e.clientX, e.clientY);
+    if (e.button === 0) {
+      // Hold LMB to charge Black Flame Breath; release to fire
+      this.lmbHeld = true;
+      this.input.breathHeld = true;
+      this.input.breathReleased = false;
+    } else {
+      // Right Click aims & fires Comet Dash
+      if (hit) {
+        const dx = this.cursorWorldX - this.beastState.x;
+        const dz = this.cursorWorldZ - this.beastState.z;
+        if (Math.hypot(dx, dz) > 0.3) {
+          this.input.aimDirX = dx;
+          this.input.aimDirZ = dz;
+        }
+      }
+      this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+    }
+  };
+
+  private handlePointerUp = (e: PointerEvent): void => {
+    if (e.button !== 0 || !this.lmbHeld) return;
+    this.lmbHeld = false;
+    this.input.breathHeld = this.gpBreathHeld;
+    if (!this.gpBreathHeld) {
+      this.input.breathReleased = true;
+    }
+  };
+
+  private handlePointerCancel = (): void => {
+    if (!this.lmbHeld) return;
+    this.lmbHeld = false;
+    this.input.breathHeld = this.gpBreathHeld;
+    if (!this.gpBreathHeld) {
+      this.input.breathReleased = true;
+    }
+  };
+
+  public startGame(): void {
+    this.sound.unlock();
+    this.clearHeldInputs();
+    this.phase = 'playing';
+    this.emitHud();
+  }
+
+  public setPhase(next: GamePhase): void {
+    this.phase = next;
+    this.clearHeldInputs();
+    this.emitHud();
+  }
+
+  public triggerSkill(skill: SkillId): void {
+    this.sound.unlock();
+    if (this.phase !== 'playing') return;
+    if (skill === 'slam') {
+      this.input.slamBuffered = INPUT_BUFFER_WINDOW;
+    } else if (skill === 'slash') {
+      this.input.aimDirX = null;
+      this.input.aimDirZ = null;
+      this.input.slashBuffered = INPUT_BUFFER_WINDOW;
+    } else if (skill === 'dash') {
+      this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+    } else if (skill === 'breath') {
+      this.input.breathReleased = true;
+    }
+  }
+
+  public toggleMute(): void {
+    this.sound.toggleMute();
+    this.emitHud();
+  }
+
+  public resetFarm(): void {
+    this.farm.reset();
+    this.vfx.reset();
+    this.beastState = createInitialBeastState();
+    this.beastRig.resetGait(this.beastState);
+    this.destruction = createInitialDestructionStats();
+    this.combo = 0;
+    this.comboTimer = 0;
+    this.clearHeldInputs();
+    this.stompCamDip = 0;
+    this.stompCamVel = 0;
+    this.camTargetX = this.beastState.x;
+    this.camTargetZ = this.beastState.z;
+    this.emitHud();
+  }
+
+  private bumpCombo(amount = 1): void {
+    this.combo += amount;
+    this.comboTimer = 2.6;
+  }
+
+  private makeHitCallbacks() {
+    return {
+      onPoleSnap: (x: number, y: number, z: number) => {
+        this.sound.playPoleSnap();
+        this.rumble('pole');
+        this.vfx.spawnElectricSparks(x, y, z);
+        this.vfx.spawnWoodBurst(x, z, 0x7c6853);
+        this.beastState.trauma = Math.min(1, this.beastState.trauma + 0.35);
+        this.bumpCombo(3);
+      },
+      onWoodBreak: (x: number, z: number, color: number) => {
+        this.sound.playWoodBreak();
+        this.rumble('wood');
+        this.vfx.spawnWoodBurst(x, z, color);
+        this.bumpCombo(1);
+      },
+      onCropFlatten: (x: number, z: number) => {
+        this.sound.playCropRustle();
+        this.vfx.spawnCropLeaves(x, z);
+      },
+      onTreeHit: (x: number, canopyY: number, z: number) => {
+        this.sound.playWoodBreak();
+        for (let i = 0; i < 6; i++) {
+          this.vfx.emitSmokeDroplet(
+            x + (Math.random() - 0.5) * 2.5,
+            canopyY + (Math.random() - 0.3) * 1.6,
+            z + (Math.random() - 0.5) * 2.5,
+            (Math.random() - 0.5) * 1.5,
+            1.4 + Math.random() * 1.2,
+            (Math.random() - 0.5) * 1.5,
+            0.9,
+            1.2,
+          );
+        }
+        this.bumpCombo(1);
+      },
+    };
+  }
+
+  private applyCameraTransform(shakeX: number, shakeY: number): void {
+    this.camera.position.set(
+      this.camTargetX + ISO_CAMERA_DIST + shakeX,
+      ISO_CAMERA_DIST + shakeY,
+      this.camTargetZ + ISO_CAMERA_DIST - shakeX * 0.5,
+    );
+    this.camera.lookAt(this.camTargetX + shakeX * 0.35, 0, this.camTargetZ - shakeX * 0.25);
+
+    // Keep tight directional shadow frustum centered near the beast
+    this.dirLight.position.set(this.camTargetX + 26, 44, this.camTargetZ + 18);
+    this.dirLight.target.position.set(this.camTargetX, 0, this.camTargetZ);
+  }
+
+  private pollGamepad(): void {
+    const gp = this.gamepad.poll();
+    if (gp.connected !== this.gamepadConnected) {
+      this.gamepadConnected = gp.connected;
+      if (!gp.connected) {
+        this.inputDevice = 'keyboard';
+        this.input.moveAxisX = 0;
+        this.input.moveAxisY = 0;
+        this.input.sprint = this.kbSprint;
+      }
+      this.emitHud();
+    }
+
+    if (!gp.connected) return;
+
+    if (gp.anyActivity) {
+      this.sound.unlock();
+      this.setInputDevice('xbox');
+    }
+
+    if (this.phase === 'title') {
+      if (gp.confirm || gp.pause) {
+        this.startGame();
+      }
+      return;
+    }
+
+    if (this.phase === 'paused') {
+      if (gp.pause || gp.confirm || gp.cancel) {
+        this.setPhase('playing');
+      } else if (gp.xButton) {
+        this.resetFarm();
+        this.setPhase('playing');
+      } else if (gp.yButton) {
+        this.resetFarm();
+        this.setPhase('title');
+      }
+      return;
+    }
+
+    // Playing phase
+    if (gp.pause) {
+      this.setPhase('paused');
+      return;
+    }
+    if (gp.reset) {
+      this.resetFarm();
+      return;
+    }
+    if (gp.yButton) {
+      this.toggleMute();
+    }
+
+    this.input.moveAxisX = Math.hypot(this.touchMoveX, this.touchMoveY) > 0.01 ? this.touchMoveX : gp.moveAxisX;
+    this.input.moveAxisY = Math.hypot(this.touchMoveX, this.touchMoveY) > 0.01 ? this.touchMoveY : gp.moveAxisY;
+    this.input.sprint = this.kbSprint || this.touchSprint || gp.sprint;
+
+    const applyAim = () => {
+      if (gp.hasAim) {
+        const aimWorld = screenInputToIsoWorld(gp.aimAxisX, gp.aimAxisY);
+        if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
+          this.input.aimDirX = aimWorld.x;
+          this.input.aimDirZ = aimWorld.z;
+          return;
+        }
+      }
+      this.input.aimDirX = null;
+      this.input.aimDirZ = null;
+    };
+
+    if (gp.slam) {
+      this.input.slamBuffered = INPUT_BUFFER_WINDOW;
+    }
+    if (gp.slash) {
+      applyAim();
+      this.input.slashBuffered = INPUT_BUFFER_WINDOW;
+    }
+    if (gp.dash) {
+      applyAim();
+      this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+    }
+
+    // Xbox R3 hold charges Black Flame Breath; release fires
+    if (gp.breathHold) {
+      this.gpBreathHeld = true;
+      this.input.breathHeld = true;
+      if (gp.hasAim) {
+        const aimWorld = screenInputToIsoWorld(gp.aimAxisX, gp.aimAxisY);
+        if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
+          this.input.cursorAimX = aimWorld.x;
+          this.input.cursorAimZ = aimWorld.z;
+        }
+      }
+    } else if (this.gpBreathHeld) {
+      this.gpBreathHeld = false;
+      this.input.breathHeld = this.lmbHeld || this.touchBreathHeld;
+      if (!this.input.breathHeld) {
+        this.input.breathReleased = true;
+      }
+    }
+  }
+
+  private stepFrame(rawDt: number): void {
+    const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+    this.elapsed += dt;
+
+    // Poll Xbox controller in all phases (title / playing / paused)
+    this.pollGamepad();
+
+    if (this.phase === 'paused') {
+      this.sound.updateSmokeAura(false, 0);
+      return;
+    }
+
+    if (this.comboTimer > 0) {
+      this.comboTimer = Math.max(0, this.comboTimer - dt);
+      if (this.comboTimer === 0) this.combo = 0;
+    }
+
+    const hitCallbacks = this.makeHitCallbacks();
+
+    if (this.phase === 'playing') {
+      // Keep cursor aiming synced for Black Flame charge & fire sweep
+      if (this.inputDevice === 'keyboard' && this.hasCursorWorld) {
+        this.input.cursorAimX = this.cursorWorldX - this.beastState.x;
+        this.input.cursorAimZ = this.cursorWorldZ - this.beastState.z;
+      }
+
+      const events = stepBeastSimulation(this.beastState, this.input, dt);
+
+      if (events.breathChargeStarted) {
+        this.sound.startBreathCharge();
+        this.emitHud();
+      }
+
+      if (events.breathFired) {
+        const { dirX, dirZ, power, fullCharge } = events.breathFired;
+        this.sound.playBreathFire(power, this.beastState.actionDuration, fullCharge);
+        this.rumble('breath_fire');
+        if (!this.beastRig.getMouthWorldPosition(_mouthPos)) {
+          _mouthPos.set(
+            this.beastState.x + Math.sin(this.beastState.facing) * 2.2,
+            this.beastState.y + 3.0,
+            this.beastState.z + Math.cos(this.beastState.facing) * 2.2,
+          );
+        }
+        this.vfx.spawnBlackFlameMuzzleBlast(_mouthPos, dirX, dirZ, fullCharge);
+        this.emitHud();
+      }
+
+      if (events.breathEnded) {
+        this.emitHud();
+      }
+
+      if (this.beastState.action === 'breath_charge') {
+        this.sound.updateBreathCharge(this.beastState.breathCharge);
+        if (this.beastState.breathCharge >= 0.95) {
+          this.rumble('breath_charge');
+        }
+      }
+
+      // Fallback footstep SFX/dust only before rigged GLB finishes loading
+      if (events.footstep && !this.beastRig.isLoaded()) {
+        const isRun = this.beastState.action === 'run';
+        const fallbackStrength = isRun ? 1.15 : 0.88;
+        this.sound.playFootstep(fallbackStrength, isRun);
+        this.vfx.spawnFootPlantVfx(this.beastState.x, this.beastState.z, this.beastState.facing, fallbackStrength, isRun);
+      }
+
+      if (events.leapStarted) {
+        this.sound.playLeapStart();
+      }
+
+      if (events.slamImpact) {
+        const { x, z } = events.slamImpact;
+        this.sound.playMeteorSlam();
+        this.rumble('slam');
+        this.vfx.spawnMeteorCrater(x, z);
+        this.farm.applyDestructionArea(x, z, 6.2, 0, 0, this.destruction, hitCallbacks);
+      }
+
+      if (events.slashTriggered) {
+        const { x, z, dirX, dirZ } = events.slashTriggered;
+        this.sound.playSmokeSlash();
+        this.rumble('slash');
+        this.vfx.spawnSmokeSlashWaves(x, z, dirX, dirZ);
+        this.farm.applyDestructionArea(
+          x + dirX * 2.2,
+          z + dirZ * 2.2,
+          3.4,
+          dirX,
+          dirZ,
+          this.destruction,
+          hitCallbacks,
+        );
+      }
+
+      if (events.dashStarted) {
+        this.sound.playCometDash();
+        this.rumble('dash');
+      }
+
+      if (events.dashTrenchPoint) {
+        const { x, z, dirX, dirZ } = events.dashTrenchPoint;
+        this.vfx.spawnDashTrenchSegment(x, z, dirX, dirZ);
+        this.farm.applyDestructionArea(
+          this.beastState.x + dirX * 1.4,
+          this.beastState.z + dirZ * 1.4,
+          3.2,
+          dirX,
+          dirZ,
+          this.destruction,
+          hitCallbacks,
+        );
+      }
+
+      // Heavy walking/running tramples crops underfoot
+      if (this.beastState.action === 'walk' || this.beastState.action === 'run') {
+        this.farm.trampleCropsAt(
+          this.beastState.x,
+          this.beastState.z,
+          1.75,
+          this.destruction,
+          hitCallbacks.onCropFlatten,
+        );
+      }
+    }
+
+    // Update Smoke Beast rig (foot-planting IK + spring-bone tail) and sync quarks aura
+    this.beastRig.update(this.beastState, this.elapsed, dt, (footX, footZ, facing, strength, isRun) => {
+      if (this.phase !== 'playing') return;
+      this.sound.playFootstep(strength, isRun);
+      this.rumble(isRun ? 'step_run' : 'step_walk');
+      this.vfx.spawnFootPlantVfx(footX, footZ, facing, strength, isRun);
+      this.stompCamVel += (isRun ? 3.1 : 1.95) * strength;
+      this.beastState.trauma = Math.max(this.beastState.trauma, (isRun ? 0.34 : 0.23) * strength);
+      this.farm.trampleCropsAt(
+        footX,
+        footZ,
+        1.9,
+        this.destruction,
+        hitCallbacks.onCropFlatten,
+      );
+    });
+    this.beastRig.root.updateMatrixWorld(true);
+    this.vfx.syncBeastAura(this.beastState, this.beastRig, dt);
+
+    // Sync Black Flame Breath VFX (mouth orb, torrent mesh, stream/sparks, scorching wake)
+    if (!this.beastRig.getMouthWorldPosition(_mouthPos)) {
+      _mouthPos.set(
+        this.beastState.x + Math.sin(this.beastState.facing) * 2.2,
+        this.beastState.y + 3.0,
+        this.beastState.z + Math.cos(this.beastState.facing) * 2.2,
+      );
+    }
+    this.vfx.syncBlackFlame(this.beastState, _mouthPos, dt);
+
+    // Sweeping Black Flame cone destruction hitbox while firing (5.5-13 units, 20-28 deg half-angle)
+    if (this.phase === 'playing' && this.beastState.action === 'breath_fire') {
+      const power = this.beastState.breathPower;
+      const beamLen =
+        power < BEAST_BREATH_MIN_CHARGE
+          ? 4.6
+          : BEAST_BREATH_MIN_LENGTH + power * (BEAST_BREATH_MAX_LENGTH - BEAST_BREATH_MIN_LENGTH);
+      const halfAngle = THREE.MathUtils.degToRad(20 + power * 8);
+      const dirX = this.beastState.breathDirX;
+      const dirZ = this.beastState.breathDirZ;
+      const breathHitCallbacks = {
+        ...hitCallbacks,
+        onPoleSnap: (px: number, py: number, pz: number) => {
+          hitCallbacks.onPoleSnap(px, py, pz);
+          this.vfx.spawnBlackFlameBurnBurst(px, pz, dirX, dirZ);
+        },
+        onWoodBreak: (wx: number, wz: number, color: number) => {
+          hitCallbacks.onWoodBreak(wx, wz, color);
+          this.vfx.spawnBlackFlameBurnBurst(wx, wz, dirX, dirZ);
+        },
+        onCropFlatten: (cx: number, cz: number) => {
+          hitCallbacks.onCropFlatten(cx, cz);
+          this.vfx.spawnBlackFlameCropChar(cx, cz, dirX, dirZ);
+        },
+      };
+      this.farm.applyDestructionCone(
+        _mouthPos.x,
+        _mouthPos.z,
+        dirX,
+        dirZ,
+        beamLen,
+        halfAngle,
+        this.destruction,
+        breathHitCallbacks,
+      );
+    }
+
+    // Living dark smoky wind ambient bed scaled by action intensity (silent on title/pause/mute)
+    const auraIntensity =
+      this.beastState.action === 'breath_fire' ||
+      this.beastState.action === 'dash' ||
+      this.beastState.action === 'leap_up' ||
+      this.beastState.action === 'leap_slam'
+        ? 0.28
+        : this.beastState.action === 'run' || this.beastState.action === 'breath_charge'
+          ? 0.21
+          : this.beastState.action === 'walk'
+            ? 0.15
+            : 0.09;
+    this.sound.updateSmokeAura(this.phase === 'playing', auraIntensity);
+
+    this.farm.update(dt, this.elapsed, (cx, cy, cz) => {
+      this.vfx.emitSmokeDroplet(
+        cx,
+        cy,
+        cz,
+        (Math.random() - 0.5) * 0.6,
+        1.1 + Math.random() * 0.9,
+        (Math.random() - 0.5) * 0.6,
+        0.75,
+        1.15,
+      );
+    });
+
+    this.vfx.update(dt, this.elapsed, (wx, wz, dx, dz) => {
+      this.farm.applyDestructionArea(wx, wz, 1.85, dx, dz, this.destruction, hitCallbacks);
+    });
+
+    // Smooth damped orthographic camera follow with slight velocity lead
+    let desiredX = this.beastState.x + this.beastState.vx * 0.16;
+    let desiredZ = this.beastState.z + this.beastState.vz * 0.16;
+    if (this.phase === 'title') {
+      // Frame the Smoke Beast alongside the crossroads, barn, orange tractor, utility pole, and crops
+      desiredX = this.beastState.x - 1.8 + Math.sin(this.elapsed * 0.45) * 0.65;
+      desiredZ = this.beastState.z - 3.0 + Math.cos(this.elapsed * 0.35) * 0.45;
+    }
+
+    const camBlend = 1 - Math.exp(-5.5 * dt);
+    this.camTargetX += (desiredX - this.camTargetX) * camBlend;
+    this.camTargetZ += (desiredZ - this.camTargetZ) * camBlend;
+
+    // Vertical camera thump spring on heavy footsteps
+    this.stompCamVel += (-this.stompCamDip * 150 - this.stompCamVel * 20) * dt;
+    this.stompCamDip += this.stompCamVel * dt;
+
+    // Decaying trauma^2 camera shake on slams, slashes, and pole snaps
+    const shakeMag = this.beastState.trauma * this.beastState.trauma * 1.15;
+    const shakeX = shakeMag > 0.001 ? Math.sin(this.elapsed * 62) * shakeMag : 0;
+    const shakeY = shakeMag > 0.001 ? Math.cos(this.elapsed * 77) * shakeMag * 0.75 : 0;
+    this.applyCameraTransform(shakeX, shakeY - this.stompCamDip);
+
+    // Throttle React HUD updates to ~12 Hz (or ~30 Hz during Black Flame charge gauge fill)
+    this.hudThrottle -= dt;
+    if (this.hudThrottle <= 0) {
+      this.hudThrottle = this.beastState.action === 'breath_charge' ? 0.033 : 0.08;
+      this.emitHud();
+    }
+  }
+
+  private renderScene(): void {
+    // Pass 1: Render 3D farm + Smoke Beast into crisp low-res WebGLRenderTarget (NearestFilter)
+    this.renderer.setRenderTarget(this.renderTarget);
+    this.renderer.render(this.scene, this.camera);
+
+    // Pass 2: Blit low-res target sharply to screen canvas with tone mapping & sRGB encoding
+    this.renderer.setRenderTarget(null);
+    this.renderer.render(this.blitScene, this.blitCamera);
+  }
+
+  private afterDraw(cb: () => void): void {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (typeof gl.fenceSync === 'function') {
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (this.disposed) {
+          if (sync) gl.deleteSync(sync);
+          return;
+        }
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          this.frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          this.frameId = window.setTimeout(cb, 80);
+        }
+      };
+      this.frameId = window.setTimeout(poll, 5);
+    } else {
+      this.frameId = window.setTimeout(cb, 80);
+    }
+  }
+
+  private tick = (): void => {
+    if (this.disposed) return;
+    const now = performance.now();
+    const rawDt = (now - this.lastTime) / 1000;
+    this.lastTime = now;
+
+    this.stepFrame(rawDt);
+    this.renderScene();
+
+    if (this.isSoftwareGl) {
+      this.afterDraw(this.tick);
+    } else {
+      this.frameId = requestAnimationFrame(this.tick);
+    }
+  };
+
+  private emitHud(): void {
+    this.onHudUpdate({
+      phase: this.phase,
+      action: this.beastState.action,
+      cooldowns: { ...this.beastState.cooldowns },
+      maxCooldowns: SKILL_COOLDOWNS,
+      destruction: { ...this.destruction },
+      muted: this.sound.isMuted(),
+      combo: this.combo,
+      inputDevice: this.inputDevice,
+      gamepadConnected: this.gamepadConnected,
+      breathCharge: this.beastState.breathCharge,
+      breathCharging: this.beastState.action === 'breath_charge',
+      breathFiring: this.beastState.action === 'breath_fire',
+    });
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    this.resizeObserver.disconnect();
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('pointerdown', this.handlePointerUnlock);
+    window.removeEventListener('blur', this.handleBlur);
+    document.removeEventListener('visibilitychange', this.handleVisibility);
+    window.removeEventListener('gamepadconnected', this.handleGamepadConnected);
+    window.removeEventListener('gamepaddisconnected', this.handleGamepadDisconnected);
+    window.removeEventListener('pointermove', this.handlePointerMove);
+    window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('pointercancel', this.handlePointerCancel);
+    this.renderer.domElement.removeEventListener('pointerdown', this.handlePointerDown);
+    this.renderer.domElement.removeEventListener('dragstart', this.handleDragStart);
+    this.renderer.domElement.removeEventListener('contextmenu', this.handleContextMenu);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.beastRig.dispose();
+    this.vfx.dispose();
+    this.sound.dispose();
+    this.renderTarget.dispose();
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentElement === this.container) {
+      this.container.removeChild(this.renderer.domElement);
+    }
+  }
+}

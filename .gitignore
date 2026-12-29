@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+build/
+dist/
+coverage/
+.vercel/
+
+# Local environment & logs
+.env*
+!.env.example
+*.log
+npm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local reference video (not used at runtime, keeps repo & Vercel deploy lean)
+public/assets/aistudio/

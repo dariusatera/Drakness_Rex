@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: 'Chakra Petch', system-ui, sans-serif;
+    background-color: #88b34c;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    touch-action: none;
+  }
+}
+
+.font-pixel {
+  font-family: 'Silkscreen', monospace;
+}
+
+.pixel-canvas {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.pixel-box {
+  box-shadow:
+    0 3px 0 0 #0b0912,
+    inset 0 2px 0 0 rgba(255, 248, 220, 0.14),
+    inset 0 -2px 0 0 rgba(0, 0, 0, 0.45);
+}
+
+.pixel-btn {
+  box-shadow:
+    0 3px 0 0 #09080e,
+    inset 0 2px 0 0 rgba(255, 255, 255, 0.22);
+  transition: transform 80ms ease-out, box-shadow 80ms ease-out, background-color 120ms ease-out;
+}
+
+.pixel-btn:active {
+  transform: translateY(2px);
+  box-shadow:
+    0 1px 0 0 #09080e,
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.14);
+}

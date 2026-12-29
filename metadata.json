@@ -1,0 +1,6 @@
+{
+  "name": "Smoke Beast",
+  "description": "A 2.5D isometric pixel-art action game where you rampage across a sunlit destructible countryside farm as a churning pitch-black Smoke Beast.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

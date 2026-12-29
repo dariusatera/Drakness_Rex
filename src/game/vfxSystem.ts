@@ -1,0 +1,2640 @@
+import * as THREE from 'three';
+import {
+  ApplyForce,
+  BatchedRenderer,
+  Bezier,
+  CircleEmitter,
+  ColorOverLife,
+  ConeEmitter,
+  ConstantColor,
+  ConstantValue,
+  EmitterMode,
+  FrameOverLife,
+  Gradient,
+  IntervalValue,
+  LimitSpeedOverLife,
+  Noise,
+  ParticleSystem,
+  PiecewiseBezier,
+  PointEmitter,
+  RenderMode,
+  RotationOverLife,
+  SizeOverLife,
+  SphereEmitter,
+  TurbulenceField,
+  Vector3 as QVec3,
+  Vector4 as QVec4,
+} from 'three.quarks';
+import {
+  BlackFlameBeamUniforms,
+  BlackFlameOrbUniforms,
+  createBlackFlameBeamMaterial,
+  createBlackFlameOrbMaterial,
+  createCelErodingSmokeMaterial,
+  createGroundFlameTongueMaterial,
+  createPixelBlackFlameSheetTexture,
+  createPixelBurstTexture,
+  createPixelFootprintTexture,
+  createPixelMistTexture,
+  createPixelScorchTexture,
+  createPixelSmokeSheetTexture,
+  GroundFlameUniforms,
+  SmokeShaderUniforms,
+} from './shaders';
+import {
+  BEAST_BREATH_MAX_LENGTH,
+  BEAST_BREATH_MIN_CHARGE,
+  BEAST_BREATH_MIN_LENGTH,
+  BeastState,
+} from './types';
+
+export interface BeastAuraAnchors {
+  neck: THREE.Vector3;
+  chest: THREE.Vector3;
+  spineMid: THREE.Vector3;
+  spineBack: THREE.Vector3;
+  tailBase: THREE.Vector3;
+  tailMid: THREE.Vector3;
+  tailTip: THREE.Vector3;
+  belly: THREE.Vector3;
+}
+
+export interface AuraAnchorProvider {
+  getAuraAnchorPositions(out: BeastAuraAnchors): boolean;
+}
+
+interface DebrisParticle {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  rotX: number;
+  rotY: number;
+  vRot: number;
+  scale: number;
+  age: number;
+  maxAge: number;
+  gravity: number;
+  color: THREE.Color;
+  smokeTrail: boolean;
+  trailTimer: number;
+}
+
+interface SmolderingPatch {
+  group: THREE.Group;
+  scorchMat: THREE.MeshBasicMaterial;
+  baseOpacity: number;
+  tongues: THREE.Group[];
+  tongueBaseScales: number[];
+  x: number;
+  z: number;
+  age: number;
+  maxAge: number;
+  smokeTimer: number;
+}
+
+interface SlashWave {
+  group: THREE.Group;
+  plumeSystem: ParticleSystem;
+  erodeUniforms: SmokeShaderUniforms;
+  x: number;
+  z: number;
+  dirX: number;
+  dirZ: number;
+  age: number;
+  maxAge: number;
+  speed: number;
+}
+
+interface GroundScar {
+  group: THREE.Group;
+  age: number;
+  maxAge: number;
+  materials?: THREE.MeshBasicMaterial[];
+  baseOpacity?: number;
+}
+
+const MAX_DEBRIS_PARTICLES = 180;
+const MAX_SCARS = 36;
+const MAX_CHARGE_WISPS = 28;
+const MAX_FIRE_PATCHES = 18;
+
+interface ChargeWisp {
+  active: boolean;
+  startX: number;
+  startY: number;
+  startZ: number;
+  age: number;
+  maxAge: number;
+  scale: number;
+}
+
+const _mat4 = new THREE.Matrix4();
+const _pos = new THREE.Vector3();
+const _quat = new THREE.Quaternion();
+const _scale = new THREE.Vector3();
+const _euler = new THREE.Euler();
+
+const _anchors: BeastAuraAnchors = {
+  neck: new THREE.Vector3(),
+  chest: new THREE.Vector3(),
+  spineMid: new THREE.Vector3(),
+  spineBack: new THREE.Vector3(),
+  tailBase: new THREE.Vector3(),
+  tailMid: new THREE.Vector3(),
+  tailTip: new THREE.Vector3(),
+  belly: new THREE.Vector3(),
+};
+
+function makeLinearCurve(from: number, to: number): PiecewiseBezier {
+  return new PiecewiseBezier([
+    [new Bezier(from, from + (to - from) * 0.33, from + (to - from) * 0.66, to), 0],
+  ]);
+}
+
+function makeSmokeSizeCurve(): PiecewiseBezier {
+  // Swell fast into chunky cel-shaded puff, stay full while eroding into ink wisps
+  return new PiecewiseBezier([
+    [new Bezier(0.45, 1.05, 1.25, 1.15), 0],
+    [new Bezier(1.15, 1.05, 0.88, 0.55), 0.55],
+  ]);
+}
+
+/**
+ * Stylized pixel-art cel-shaded VFX system powered by `three.quarks` (`BatchedRenderer`
+ * + 4 dedicated `ParticleSystem` presets) and `three-custom-shader-material/vanilla`
+ * eroding 3-tone charcoal-violet smoke shaders (`stegu/webgl-noise` 3D Simplex/FBM).
+ *
+ * Zero rigid spheres or vertical cone rows — all smoke billows, curls, and erodes into
+ * ragged pixel-art ink wisps.
+ */
+export class VfxSystem {
+  public readonly root = new THREE.Group();
+
+  private readonly batchRenderer = new BatchedRenderer();
+  private readonly smokeSheetTex: THREE.CanvasTexture;
+  private readonly mistTex: THREE.CanvasTexture;
+  private readonly burstTex: THREE.CanvasTexture;
+  private readonly scorchTex: THREE.CanvasTexture;
+  private readonly footprintTex: THREE.CanvasTexture;
+  private readonly smokeSpriteMat: THREE.MeshBasicMaterial;
+  private readonly mistSpriteMat: THREE.MeshBasicMaterial;
+  private readonly flashSpriteMat: THREE.MeshBasicMaterial;
+  private readonly dustSpriteMat: THREE.MeshBasicMaterial;
+
+  // Persistent preset #1: Beast Aura & Wake emitters attached to live T-Rex bones
+  private readonly auraSystems: Array<{
+    key: keyof BeastAuraAnchors;
+    system: ParticleSystem;
+    backForce: ApplyForce;
+    baseRate: number;
+    dashRate: number;
+    meteorRate: number;
+    walkRate: number;
+  }> = [];
+
+  // Persistent preset #1b: Floating dark ink-smoke wisps trailing around the body & tail
+  private readonly fleckSystem: ParticleSystem;
+  private readonly fleckBackForce: ApplyForce;
+
+  // Persistent preset #1c: Low-hanging translucent smoky ground mist pooling around legs/belly
+  private readonly groundMistSystem: ParticleSystem;
+  private readonly groundMistBackForce: ApplyForce;
+
+  // Persistent preset #3: Comet Dash turbulent wake emitter
+  private readonly cometWakeSystem: ParticleSystem;
+  private readonly cometCoreSystem: ParticleSystem;
+
+  // Black Flame Breath VFX resources
+  private readonly blackFlameSheetTex: THREE.CanvasTexture;
+  private readonly blackFlameSpriteMat: THREE.MeshBasicMaterial;
+  private readonly sparkSpriteMat: THREE.MeshBasicMaterial;
+  private readonly breathChargeOrb: THREE.Mesh;
+  private readonly breathOrbUniforms: BlackFlameOrbUniforms;
+  private readonly chargeWispInstanced: THREE.InstancedMesh;
+  private readonly chargeWisps: ChargeWisp[] = [];
+  private chargeWispCursor = 0;
+  private chargeWispEmitTimer = 0;
+  private readonly breathBeamGroup = new THREE.Group();
+  private readonly breathOuterUniforms: BlackFlameBeamUniforms;
+  private readonly breathInnerUniforms: BlackFlameBeamUniforms;
+  private readonly breathOuterMat: THREE.ShaderMaterial;
+  private readonly breathInnerMat: THREE.ShaderMaterial;
+  private readonly breathStreamSystem: ParticleSystem;
+  private readonly breathSparkSystem: ParticleSystem;
+  private readonly breathAshSystem: ParticleSystem;
+  private readonly breathSmokeSystem: ParticleSystem;
+  private readonly breathMistSystem: ParticleSystem;
+  private readonly breathChargeSmokeSystem: ParticleSystem;
+  private readonly groundFlameMat: THREE.ShaderMaterial;
+  private readonly groundFlameUniforms: GroundFlameUniforms;
+  private readonly groundFlameGeo: THREE.PlaneGeometry;
+  private readonly firePatches: SmolderingPatch[] = [];
+  private breathScorchEmitTimer = 0;
+  private breathCropCharCooldown = 0;
+
+  // Active one-shot systems tracked so reset() cleans them cleanly
+  private readonly transientSystems = new Set<ParticleSystem>();
+
+  // Pooled debris / wood / grass / electric spark cubes
+  private readonly debrisPool: DebrisParticle[] = [];
+  private readonly debrisInstanced: THREE.InstancedMesh;
+  private debrisCursor = 0;
+
+  // Active Smoke Slash waves & ground crack decals
+  private readonly slashWaves: SlashWave[] = [];
+  private readonly scars: GroundScar[] = [];
+  private readonly crackMat: THREE.MeshBasicMaterial;
+  private readonly clawGeo: THREE.BufferGeometry;
+  private readonly slashErodeMatPool: Array<{
+    material: THREE.Material;
+    uniforms: SmokeShaderUniforms;
+  }> = [];
+
+  private elapsed = 0;
+  private treeBurstCooldown = 0;
+
+  constructor() {
+    this.root.add(this.batchRenderer);
+
+    // Procedural crisp NearestFilter pixel-art 4x4 eroding cel-shaded smoke sprite sheet
+    this.smokeSheetTex = createPixelSmokeSheetTexture();
+    this.mistTex = createPixelMistTexture();
+    this.burstTex = createPixelBurstTexture();
+    this.scorchTex = createPixelScorchTexture();
+    this.footprintTex = createPixelFootprintTexture();
+
+    // Shared crisp cutout & translucent mist materials read by three.quarks SpriteBatch
+    this.smokeSpriteMat = new THREE.MeshBasicMaterial({
+      map: this.smokeSheetTex,
+      alphaTest: 0.42,
+      transparent: false,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+    });
+    this.mistSpriteMat = new THREE.MeshBasicMaterial({
+      map: this.mistTex,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.flashSpriteMat = new THREE.MeshBasicMaterial({
+      map: this.burstTex,
+      alphaTest: 0.35,
+      transparent: false,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.dustSpriteMat = new THREE.MeshBasicMaterial({
+      map: this.burstTex,
+      alphaTest: 0.35,
+      transparent: false,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+    });
+
+    this.crackMat = new THREE.MeshBasicMaterial({
+      color: 0x130e1c,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+
+    // Serrated swept smoke blade geometry for Smoke Slash cores (cel-shaded eroding CSM)
+    const clawShape = new THREE.Shape();
+    clawShape.moveTo(0, 0);
+    clawShape.lineTo(0.28, 0.9);
+    clawShape.lineTo(-0.08, 1.35);
+    clawShape.lineTo(0.36, 1.95);
+    clawShape.lineTo(0.15, 2.75);
+    clawShape.lineTo(-0.34, 2.05);
+    clawShape.lineTo(-0.14, 1.35);
+    clawShape.lineTo(-0.38, 0.55);
+    clawShape.closePath();
+    this.clawGeo = new THREE.ExtrudeGeometry(clawShape, {
+      depth: 0.34,
+      bevelEnabled: false,
+    });
+    this.clawGeo.center();
+    this.clawGeo.rotateX(Math.PI * 0.42);
+
+    // Prebuild 4 CSM eroding materials for Smoke Slash wave cores (storm-black charcoal-violet)
+    for (let i = 0; i < 4; i++) {
+      this.slashErodeMatPool.push(
+        createCelErodingSmokeMaterial({
+          displacement: 0.14,
+          speed: 2.8,
+          erosion: 0.08,
+          coreHex: '#110d1b',
+          midHex: '#251e38',
+          rimHex: '#42355c',
+        }),
+      );
+    }
+
+    // =========================================================================
+    // PRESET 1: BEAST AURA & WAKE (lush billowing storm smoke hugging neck/back/tail)
+    // =========================================================================
+    const auraSpecs: Array<{
+      key: keyof BeastAuraAnchors;
+      size: [number, number];
+      life: [number, number];
+      radius: number;
+      baseRate: number;
+      walkRate: number;
+      meteorRate: number;
+      dashRate: number;
+    }> = [
+      { key: 'neck', size: [1.1, 1.75], life: [0.58, 0.95], radius: 0.32, baseRate: 14, walkRate: 28, meteorRate: 36, dashRate: 34 },
+      { key: 'chest', size: [1.35, 2.15], life: [0.65, 1.08], radius: 0.42, baseRate: 16, walkRate: 32, meteorRate: 40, dashRate: 38 },
+      { key: 'spineMid', size: [1.45, 2.25], life: [0.68, 1.12], radius: 0.45, baseRate: 17, walkRate: 34, meteorRate: 42, dashRate: 40 },
+      { key: 'spineBack', size: [1.3, 2.05], life: [0.65, 1.08], radius: 0.38, baseRate: 15, walkRate: 30, meteorRate: 38, dashRate: 36 },
+      { key: 'tailBase', size: [1.1, 1.75], life: [0.62, 1.02], radius: 0.3, baseRate: 13, walkRate: 26, meteorRate: 34, dashRate: 32 },
+      { key: 'tailMid', size: [0.95, 1.55], life: [0.65, 1.08], radius: 0.24, baseRate: 13, walkRate: 26, meteorRate: 32, dashRate: 32 },
+      { key: 'tailTip', size: [0.75, 1.3], life: [0.75, 1.28], radius: 0.18, baseRate: 15, walkRate: 32, meteorRate: 34, dashRate: 38 },
+    ];
+
+    for (const spec of auraSpecs) {
+      const backForce = new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.2));
+      const sys = new ParticleSystem({
+        duration: 5,
+        looping: true,
+        worldSpace: true,
+        emissionOverTime: new ConstantValue(spec.baseRate),
+        shape: new SphereEmitter({ radius: spec.radius, thickness: 0.6 }),
+        startLife: new IntervalValue(spec.life[0], spec.life[1]),
+        startSpeed: new IntervalValue(0.28, 1.05),
+        startSize: new IntervalValue(spec.size[0], spec.size[1]),
+        startRotation: new IntervalValue(0, Math.PI * 2),
+        // Neutral multiplier preserves deep soot-black charcoal-violet tones without violet brightening
+        startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+        uTileCount: 4,
+        vTileCount: 4,
+        renderMode: RenderMode.BillBoard,
+        material: this.smokeSpriteMat,
+        behaviors: [
+          new SizeOverLife(makeSmokeSizeCurve()),
+          new FrameOverLife(makeLinearCurve(0, 15.9)),
+          new ColorOverLife(
+            new Gradient(
+              [
+                [new QVec3(1.02, 1.0, 1.05), 0],
+                [new QVec3(0.9, 0.88, 0.94), 0.52],
+                [new QVec3(0.7, 0.66, 0.76), 1],
+              ],
+              [
+                [1, 0],
+                [1, 1],
+              ],
+            ),
+          ),
+          new RotationOverLife(new IntervalValue(-1.6, 1.6)),
+          new Noise(
+            new ConstantValue(0.45),
+            new ConstantValue(0.9),
+            new ConstantValue(0.65),
+          ),
+          new TurbulenceField(
+            new QVec3(1.2, 1.2, 1.2),
+            2,
+            new QVec3(0.65, 0.85, 0.65),
+            new QVec3(0.4, 0.5, 0.4),
+          ),
+          backForce,
+        ],
+      });
+      this.root.add(sys.emitter);
+      this.batchRenderer.addSystem(sys);
+      this.auraSystems.push({
+        key: spec.key,
+        system: sys,
+        backForce,
+        baseRate: spec.baseRate,
+        walkRate: spec.walkRate,
+        meteorRate: spec.meteorRate,
+        dashRate: spec.dashRate,
+      });
+    }
+
+    // Trailing swirling dark ink-smoke wisps shedding around body & behind the tail
+    this.fleckBackForce = new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.0));
+    this.fleckSystem = new ParticleSystem({
+      duration: 5,
+      looping: true,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(18),
+      shape: new SphereEmitter({ radius: 1.35, thickness: 0.9 }),
+      startLife: new IntervalValue(0.75, 1.38),
+      startSpeed: new IntervalValue(0.45, 1.85),
+      startSize: new IntervalValue(0.48, 0.96),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(0.96, 0.94, 0.98, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(1.0, 0.35)),
+        new FrameOverLife(makeLinearCurve(9, 15.9)),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.98, 1.02), 0],
+              [new QVec3(0.75, 0.72, 0.8), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+        new RotationOverLife(new IntervalValue(-3.2, 3.2)),
+        new Noise(
+          new ConstantValue(0.55),
+          new ConstantValue(1.1),
+          new ConstantValue(0.8),
+        ),
+        this.fleckBackForce,
+      ],
+    });
+    this.root.add(this.fleckSystem.emitter);
+    this.batchRenderer.addSystem(this.fleckSystem);
+
+    // Low-hanging translucent smoky ground mist pooling under the belly, legs, and wake
+    this.groundMistBackForce = new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(1.3));
+    this.groundMistSystem = new ParticleSystem({
+      duration: 5,
+      looping: true,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(12),
+      shape: new SphereEmitter({ radius: 1.45, thickness: 0.85 }),
+      startLife: new IntervalValue(0.85, 1.45),
+      startSpeed: new IntervalValue(0.4, 1.4),
+      startSize: new IntervalValue(2.2, 3.6),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.mistSpriteMat,
+      behaviors: [
+        new SizeOverLife(
+          new PiecewiseBezier([
+            [new Bezier(0.65, 1.05, 1.22, 1.25), 0],
+            [new Bezier(1.25, 1.32, 1.4, 1.45), 0.5],
+          ]),
+        ),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.98, 1.04), 0],
+              [new QVec3(0.85, 0.82, 0.9), 1],
+            ],
+            [
+              [0, 0],
+              [0.85, 0.18],
+              [0.55, 0.65],
+              [0, 1],
+            ],
+          ),
+        ),
+        new RotationOverLife(new IntervalValue(-0.9, 0.9)),
+        new Noise(
+          new ConstantValue(0.35),
+          new ConstantValue(0.65),
+          new ConstantValue(0.5),
+        ),
+        this.groundMistBackForce,
+      ],
+    });
+    this.root.add(this.groundMistSystem.emitter);
+    this.batchRenderer.addSystem(this.groundMistSystem);
+
+    // =========================================================================
+    // PRESET 3: COMET DASH TRAIL (dense roaring storm-smoke wake, NO cones!)
+    // =========================================================================
+    this.cometWakeSystem = new ParticleSystem({
+      duration: 5,
+      looping: true,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      shape: new SphereEmitter({ radius: 0.95, thickness: 0.78 }),
+      startLife: new IntervalValue(0.62, 1.22),
+      startSpeed: new IntervalValue(1.4, 4.2),
+      startSize: new IntervalValue(1.75, 2.95),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeSmokeSizeCurve()),
+        new FrameOverLife(makeLinearCurve(0, 15.9)),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.02, 1.0, 1.05), 0],
+              [new QVec3(0.9, 0.88, 0.94), 0.55],
+              [new QVec3(0.7, 0.66, 0.76), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+        new RotationOverLife(new IntervalValue(-3.0, 3.0)),
+        new Noise(
+          new ConstantValue(0.6),
+          new ConstantValue(2.2),
+          new ConstantValue(1.0),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.8)),
+      ],
+    });
+    this.root.add(this.cometWakeSystem.emitter);
+    this.batchRenderer.addSystem(this.cometWakeSystem);
+
+    // Dense roaring shroud wrapping shoulders & neck during Comet Dash (eyes stay clear at snout)
+    this.cometCoreSystem = new ParticleSystem({
+      duration: 5,
+      looping: true,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      shape: new SphereEmitter({ radius: 0.72, thickness: 0.8 }),
+      startLife: new IntervalValue(0.28, 0.52),
+      startSpeed: new IntervalValue(1.8, 4.4),
+      startSize: new IntervalValue(1.5, 2.4),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeSmokeSizeCurve()),
+        new FrameOverLife(makeLinearCurve(1, 15.9)),
+        new RotationOverLife(new IntervalValue(-4.0, 4.0)),
+        new Noise(
+          new ConstantValue(0.75),
+          new ConstantValue(2.0),
+          new ConstantValue(0.85),
+        ),
+      ],
+    });
+    this.root.add(this.cometCoreSystem.emitter);
+    this.batchRenderer.addSystem(this.cometCoreSystem);
+
+    // =========================================================================
+    // BLACK FLAME BREATH VFX (mouth orb, inward wisps, tapered beam, short stream)
+    // =========================================================================
+    this.blackFlameSheetTex = createPixelBlackFlameSheetTexture();
+    this.blackFlameSpriteMat = new THREE.MeshBasicMaterial({
+      map: this.blackFlameSheetTex,
+      alphaTest: 0.42,
+      transparent: false,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+    });
+    this.sparkSpriteMat = new THREE.MeshBasicMaterial({
+      map: this.burstTex,
+      alphaTest: 0.35,
+      transparent: false,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+
+    // Charge orb inside open jaws
+    const orbBundle = createBlackFlameOrbMaterial();
+    this.breathOrbUniforms = orbBundle.uniforms;
+    this.breathChargeOrb = new THREE.Mesh(
+      new THREE.IcosahedronGeometry(0.55, 2),
+      orbBundle.material,
+    );
+    this.breathChargeOrb.frustumCulled = false;
+    this.breathChargeOrb.visible = false;
+    this.root.add(this.breathChargeOrb);
+
+    // Strictly bounded pool of 28 inward-sucking charge wisps/embers
+    const wispGeo = new THREE.OctahedronGeometry(0.18, 0);
+    const wispMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
+    this.chargeWispInstanced = new THREE.InstancedMesh(wispGeo, wispMat, MAX_CHARGE_WISPS);
+    this.chargeWispInstanced.frustumCulled = false;
+    this.root.add(this.chargeWispInstanced);
+    const wispColors = [
+      new THREE.Color('#0a0710'),
+      new THREE.Color('#584a70'),
+      new THREE.Color('#ffd93b'),
+    ];
+    for (let i = 0; i < MAX_CHARGE_WISPS; i++) {
+      this.chargeWisps.push({
+        active: false,
+        startX: 0,
+        startY: 0,
+        startZ: 0,
+        age: 0,
+        maxAge: 0.25,
+        scale: 1,
+      });
+      _mat4.makeScale(0, 0, 0);
+      this.chargeWispInstanced.setMatrixAt(i, _mat4);
+      this.chargeWispInstanced.setColorAt(i, wispColors[i % wispColors.length]);
+    }
+    if (this.chargeWispInstanced.instanceColor) {
+      this.chargeWispInstanced.instanceColor.needsUpdate = true;
+    }
+
+    // Layer 1 — Short high-pressure ignition nozzle jet (first 30-35% of range only)
+    const outerGeo = new THREE.CylinderGeometry(1.15, 0.24, 1.0, 16, 18, true);
+    outerGeo.translate(0, 0.5, 0);
+    outerGeo.rotateX(Math.PI / 2);
+    const outerBundle = createBlackFlameBeamMaterial(false);
+    this.breathOuterMat = outerBundle.material;
+    this.breathOuterUniforms = outerBundle.uniforms;
+    const outerBeam = new THREE.Mesh(outerGeo, this.breathOuterMat);
+    outerBeam.frustumCulled = false;
+    this.breathBeamGroup.add(outerBeam);
+
+    const innerGeo = new THREE.CylinderGeometry(0.62, 0.14, 0.72, 12, 12, true);
+    innerGeo.translate(0, 0.36, 0);
+    innerGeo.rotateX(Math.PI / 2);
+    const innerBundle = createBlackFlameBeamMaterial(true);
+    this.breathInnerMat = innerBundle.material;
+    this.breathInnerUniforms = innerBundle.uniforms;
+    const innerBeam = new THREE.Mesh(innerGeo, this.breathInnerMat);
+    innerBeam.frustumCulled = false;
+    this.breathBeamGroup.add(innerBeam);
+
+    this.breathBeamGroup.visible = false;
+    this.root.add(this.breathBeamGroup);
+
+    // Layer 3 shared ground flame tongue material & plane geometry (pooled across max 18 patches)
+    const gfBundle = createGroundFlameTongueMaterial();
+    this.groundFlameMat = gfBundle.material;
+    this.groundFlameUniforms = gfBundle.uniforms;
+    this.groundFlameGeo = new THREE.PlaneGeometry(0.68, 1.05);
+    this.groundFlameGeo.translate(0, 0.525, 0);
+
+    // Layer 2 — Main Rolling Flame-to-Smoke Flamethrower Billows (strong air drag + upward buoyancy)
+    this.breathStreamSystem = new ParticleSystem({
+      duration: 5,
+      looping: true,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      shape: new ConeEmitter({ radius: 0.24, angle: 0.28, thickness: 0.85 }),
+      startLife: new IntervalValue(0.62, 0.88),
+      startSpeed: new IntervalValue(18, 26),
+      startSize: new IntervalValue(1.55, 2.65),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1, 1, 1, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.blackFlameSpriteMat,
+      behaviors: [
+        new SizeOverLife(
+          new PiecewiseBezier([
+            [new Bezier(0.42, 1.08, 1.48, 1.58), 0],
+            [new Bezier(1.58, 1.46, 1.24, 0.85), 0.55],
+          ]),
+        ),
+        new FrameOverLife(makeLinearCurve(0, 15.9)),
+        new RotationOverLife(new IntervalValue(-3.2, 3.2)),
+        new LimitSpeedOverLife(makeLinearCurve(4.5, 1.2), 0.13),
+        new Noise(new ConstantValue(0.55), new ConstantValue(1.8), new ConstantValue(0.85)),
+        new TurbulenceField(
+          new QVec3(1.3, 1.3, 1.3),
+          2,
+          new QVec3(0.85, 1.05, 0.85),
+          new QVec3(0.45, 0.55, 0.45),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(6.2)),
+      ],
+    });
+    this.root.add(this.breathStreamSystem.emitter);
+    this.batchRenderer.addSystem(this.breathStreamSystem);
+
+    // Layer 4a — Rising crisp pixel sparks (#ffd93b / #a855f7 / #7c3aed) floating up out of rolling smoke plumes
+    this.breathSparkSystem = new ParticleSystem({
+      duration: 5,
+      looping: true,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      shape: new ConeEmitter({ radius: 0.24, angle: 0.3, thickness: 0.9 }),
+      startLife: new IntervalValue(0.45, 0.82),
+      startSpeed: new IntervalValue(16, 28),
+      startSize: new IntervalValue(0.24, 0.5),
+      startColor: new ConstantColor(new QVec4(0.95, 0.88, 1.0, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.sparkSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(1.0, 0.14)),
+        new LimitSpeedOverLife(makeLinearCurve(3.0, 1.2), 0.13),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.92, 0.52), 0],
+              [new QVec3(0.75, 0.52, 0.99), 0.35],
+              [new QVec3(0.66, 0.33, 0.97), 0.72],
+              [new QVec3(0.35, 0.29, 0.44), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+        new Noise(new ConstantValue(0.4), new ConstantValue(1.4), new ConstantValue(0.7)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(4.8)),
+      ],
+    });
+    this.root.add(this.breathSparkSystem.emitter);
+    this.batchRenderer.addSystem(this.breathSparkSystem);
+
+    // Layer 4b — Dark ash flecks drifting upward out of the rolling dark smoke clouds
+    this.breathAshSystem = new ParticleSystem({
+      duration: 5,
+      looping: true,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      shape: new ConeEmitter({ radius: 0.32, angle: 0.36, thickness: 0.9 }),
+      startLife: new IntervalValue(0.55, 0.95),
+      startSpeed: new IntervalValue(12, 22),
+      startSize: new IntervalValue(0.18, 0.38),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(0.14, 0.11, 0.2, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.sparkSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(1.0, 0.2)),
+        new LimitSpeedOverLife(makeLinearCurve(2.5, 0.8), 0.14),
+        new RotationOverLife(new IntervalValue(-4.5, 4.5)),
+        new Noise(new ConstantValue(0.45), new ConstantValue(1.5), new ConstantValue(0.8)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.6)),
+      ],
+    });
+    this.root.add(this.breathAshSystem.emitter);
+    this.batchRenderer.addSystem(this.breathAshSystem);
+
+    // Secondary outer cel-shaded dark smoke curl wrapping the main flame-to-smoke billows
+    this.breathSmokeSystem = new ParticleSystem({
+      duration: 5,
+      looping: true,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      shape: new ConeEmitter({ radius: 0.38, angle: 0.34, thickness: 0.88 }),
+      startLife: new IntervalValue(0.55, 0.9),
+      startSpeed: new IntervalValue(12, 22),
+      startSize: new IntervalValue(1.9, 3.25),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeSmokeSizeCurve()),
+        new FrameOverLife(makeLinearCurve(0, 15.9)),
+        new RotationOverLife(new IntervalValue(-2.8, 2.8)),
+        new LimitSpeedOverLife(makeLinearCurve(3.8, 1.1), 0.15),
+        new Noise(new ConstantValue(0.6), new ConstantValue(2.0), new ConstantValue(0.9)),
+        new TurbulenceField(
+          new QVec3(1.4, 1.4, 1.4),
+          2,
+          new QVec3(0.9, 1.1, 0.9),
+          new QVec3(0.5, 0.6, 0.5),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(6.6)),
+      ],
+    });
+    this.root.add(this.breathSmokeSystem.emitter);
+    this.batchRenderer.addSystem(this.breathSmokeSystem);
+
+    // Subtle translucent smoky haze depth around the jet (kept restrained so it never clouds the screen)
+    this.breathMistSystem = new ParticleSystem({
+      duration: 5,
+      looping: true,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      shape: new ConeEmitter({ radius: 0.44, angle: 0.4, thickness: 0.88 }),
+      startLife: new IntervalValue(0.48, 0.78),
+      startSpeed: new IntervalValue(10, 18),
+      startSize: new IntervalValue(2.4, 3.9),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.mistSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(0.65, 1.4)),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.98, 1.04), 0],
+              [new QVec3(0.82, 0.78, 0.88), 1],
+            ],
+            [
+              [0, 0],
+              [0.68, 0.18],
+              [0.35, 0.65],
+              [0, 1],
+            ],
+          ),
+        ),
+        new LimitSpeedOverLife(makeLinearCurve(2.2, 1.0), 0.14),
+        new Noise(new ConstantValue(0.45), new ConstantValue(1.2), new ConstantValue(0.7)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.8)),
+      ],
+    });
+    this.root.add(this.breathMistSystem.emitter);
+    this.batchRenderer.addSystem(this.breathMistSystem);
+
+    // Steaming dark smoke boiling off the jaws while charging Black Flame
+    this.breathChargeSmokeSystem = new ParticleSystem({
+      duration: 5,
+      looping: true,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      shape: new SphereEmitter({ radius: 0.36, thickness: 0.85 }),
+      startLife: new IntervalValue(0.4, 0.68),
+      startSpeed: new IntervalValue(0.7, 2.1),
+      startSize: new IntervalValue(1.15, 1.95),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeSmokeSizeCurve()),
+        new FrameOverLife(makeLinearCurve(0, 15.9)),
+        new RotationOverLife(new IntervalValue(-2.2, 2.2)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.8)),
+      ],
+    });
+    this.root.add(this.breathChargeSmokeSystem.emitter);
+    this.batchRenderer.addSystem(this.breathChargeSmokeSystem);
+
+    // Pooled wood / dirt / grass / electric spark cubes (InstancedMesh)
+    const debrisGeo = new THREE.BoxGeometry(0.26, 0.22, 0.42);
+    const debrisMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    this.debrisInstanced = new THREE.InstancedMesh(
+      debrisGeo,
+      debrisMat,
+      MAX_DEBRIS_PARTICLES,
+    );
+    this.debrisInstanced.frustumCulled = false;
+    this.root.add(this.debrisInstanced);
+
+    for (let i = 0; i < MAX_DEBRIS_PARTICLES; i++) {
+      this.debrisPool.push({
+        active: false,
+        x: 0,
+        y: -50,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        rotX: 0,
+        rotY: 0,
+        vRot: 0,
+        scale: 0,
+        age: 0,
+        maxAge: 1,
+        gravity: 18,
+        color: new THREE.Color('#c89c68'),
+        smokeTrail: false,
+        trailTimer: 0,
+      });
+      _mat4.makeScale(0, 0, 0);
+      this.debrisInstanced.setMatrixAt(i, _mat4);
+      this.debrisInstanced.setColorAt(i, this.debrisPool[i].color);
+    }
+  }
+
+  private registerTransient(sys: ParticleSystem): void {
+    this.root.add(sys.emitter);
+    this.batchRenderer.addSystem(sys);
+    this.transientSystems.add(sys);
+    sys.addEventListener('destroy', () => {
+      this.transientSystems.delete(sys);
+    });
+  }
+
+  /**
+   * Moves & tunes the persistent Preset #1 (Beast Aura & Wake) and Preset #3 (Comet Dash Trail)
+   * emitters to hug the live animated T-Rex skeleton every frame.
+   */
+  public syncBeastAura(
+    state: BeastState,
+    provider: AuraAnchorProvider,
+    dt: number,
+  ): void {
+    if (this.treeBurstCooldown > 0) {
+      this.treeBurstCooldown = Math.max(0, this.treeBurstCooldown - dt);
+    }
+
+    const ok = provider.getAuraAnchorPositions(_anchors);
+    const backX = -Math.sin(state.facing);
+    const backZ = -Math.cos(state.facing);
+    const isDash = state.action === 'dash';
+    const isMeteor = state.action === 'leap_up' || state.action === 'leap_slam';
+    const isRun = state.action === 'run';
+    const isWalk = state.action === 'walk';
+    const backPull = isDash ? 7.5 : isRun ? 5.8 : isWalk ? 3.2 : 1.5;
+    const upPull = isDash ? 1.2 : isRun ? 1.45 : isWalk ? 1.85 : 2.1;
+    const forceMag = Math.hypot(backX * backPull, upPull, backZ * backPull);
+
+    for (const item of this.auraSystems) {
+      const rate = isDash
+        ? item.dashRate
+        : isMeteor
+          ? item.meteorRate
+          : isRun
+            ? item.walkRate
+            : isWalk
+              ? Math.round(item.baseRate + (item.walkRate - item.baseRate) * 0.65)
+              : item.baseRate;
+      (item.system.emissionOverTime as ConstantValue).value = rate;
+      item.backForce.direction.set(backX * backPull, upPull, backZ * backPull).normalize();
+      item.backForce.magnitudeValue = forceMag;
+
+      if (ok) {
+        item.system.emitter.position.copy(_anchors[item.key]);
+      } else {
+        item.system.emitter.position.set(
+          state.x + backX * 1.2,
+          state.y + 2.4,
+          state.z + backZ * 1.2,
+        );
+      }
+    }
+
+    // Stream drifting dark ink-smoke wisps around spineBack/tailMid and behind the monster
+    (this.fleckSystem.emissionOverTime as ConstantValue).value =
+      isDash ? 54 : isMeteor ? 48 : isRun ? 44 : isWalk ? 30 : 18;
+    this.fleckBackForce.direction.set(backX * backPull, upPull, backZ * backPull).normalize();
+    this.fleckBackForce.magnitudeValue = forceMag * 0.92;
+    if (ok) {
+      this.fleckSystem.emitter.position.set(
+        (_anchors.spineBack.x + _anchors.tailMid.x) * 0.5,
+        (_anchors.spineBack.y + _anchors.tailMid.y) * 0.5 + 0.22,
+        (_anchors.spineBack.z + _anchors.tailMid.z) * 0.5,
+      );
+    } else {
+      this.fleckSystem.emitter.position.set(
+        state.x + backX * 1.4,
+        state.y + 2.1,
+        state.z + backZ * 1.4,
+      );
+    }
+
+    // Low-hanging translucent smoky ground mist pooling under the belly, legs, and wake
+    (this.groundMistSystem.emissionOverTime as ConstantValue).value =
+      isDash ? 44 : isMeteor ? 38 : isRun ? 32 : isWalk ? 22 : 12;
+    this.groundMistBackForce.direction
+      .set(backX * (backPull * 0.65), 0.75, backZ * (backPull * 0.65))
+      .normalize();
+    this.groundMistBackForce.magnitudeValue = Math.max(1.0, forceMag * 0.5);
+    if (ok) {
+      this.groundMistSystem.emitter.position.copy(_anchors.belly);
+    } else {
+      this.groundMistSystem.emitter.position.set(
+        state.x + backX * 0.6,
+        state.y + 0.85,
+        state.z + backZ * 0.6,
+      );
+    }
+
+    // Toggle Preset #3: Comet Dash turbulent wake & roaring shoulder shroud (eyes stay unobstructed)
+    (this.cometWakeSystem.emissionOverTime as ConstantValue).value = isDash ? 125 : 0;
+    (this.cometCoreSystem.emissionOverTime as ConstantValue).value = isDash ? 72 : 0;
+    if (isDash) {
+      this.cometWakeSystem.emitter.position.set(
+        state.x + backX * 1.35,
+        state.y + 1.65,
+        state.z + backZ * 1.35,
+      );
+      this.cometCoreSystem.emitter.position.set(
+        state.x + backX * 0.35,
+        state.y + 1.9,
+        state.z + backZ * 0.35,
+      );
+    }
+  }
+
+  /**
+   * Drives the Black Flame Breath charge orb, inward-sucking wisps, tapered eroding
+   * flame torrent mesh, short-lived stream/spark particles, and scorching ground wake.
+   */
+  public syncBlackFlame(state: BeastState, mouthPos: THREE.Vector3, dt: number): void {
+    const isCharging = state.action === 'breath_charge';
+    const isFiring = state.action === 'breath_fire';
+
+    // 1. Charge Orb & inward-sucking wisps anchored directly to the mouth
+    if (isCharging) {
+      const c = state.breathCharge;
+      const pulse = 1 + Math.sin(this.elapsed * (c >= 0.95 ? 36 : 16)) * (0.06 + c * 0.08);
+      const s = (0.28 + c * 1.12) * pulse;
+      this.breathChargeOrb.visible = true;
+      this.breathChargeOrb.position.copy(mouthPos);
+      this.breathChargeOrb.scale.setScalar(s);
+      this.breathOrbUniforms.uTime.value = this.elapsed;
+      this.breathOrbUniforms.uCharge.value = c;
+
+      // Boil steaming dark smoke off the open jaws while inhaling
+      (this.breathChargeSmokeSystem.emissionOverTime as ConstantValue).value = 16 + c * 28;
+      this.breathChargeSmokeSystem.emitter.position.copy(mouthPos);
+
+      this.chargeWispEmitTimer -= dt;
+      if (this.chargeWispEmitTimer <= 0) {
+        this.chargeWispEmitTimer = 0.018 + (1 - c) * 0.016;
+        const idx = this.chargeWispCursor;
+        this.chargeWispCursor = (this.chargeWispCursor + 1) % MAX_CHARGE_WISPS;
+        const w = this.chargeWisps[idx];
+        const theta = Math.random() * Math.PI * 2;
+        const phi = (Math.random() - 0.5) * Math.PI * 0.75;
+        const rad = 1.3 + Math.random() * 1.2;
+        w.active = true;
+        w.startX = mouthPos.x + Math.cos(theta) * Math.cos(phi) * rad;
+        w.startY = mouthPos.y + Math.sin(phi) * rad;
+        w.startZ = mouthPos.z + Math.sin(theta) * Math.cos(phi) * rad;
+        w.age = 0;
+        w.maxAge = 0.22 + Math.random() * 0.06;
+        w.scale = 0.75 + c * 0.85;
+      }
+    } else {
+      this.breathChargeOrb.visible = false;
+      (this.breathChargeSmokeSystem.emissionOverTime as ConstantValue).value = 0;
+    }
+
+    // Update active inward charge wisps (bounded pool of 28)
+    let wispDirty = false;
+    for (let i = 0; i < MAX_CHARGE_WISPS; i++) {
+      const w = this.chargeWisps[i];
+      if (!w.active) continue;
+      wispDirty = true;
+      w.age += dt;
+      if (w.age >= w.maxAge) {
+        w.active = false;
+        _mat4.makeScale(0, 0, 0);
+        this.chargeWispInstanced.setMatrixAt(i, _mat4);
+        continue;
+      }
+      const t = w.age / w.maxAge;
+      const pull = t * t;
+      _pos.set(
+        THREE.MathUtils.lerp(w.startX, mouthPos.x, pull),
+        THREE.MathUtils.lerp(w.startY, mouthPos.y, pull),
+        THREE.MathUtils.lerp(w.startZ, mouthPos.z, pull),
+      );
+      _euler.set(this.elapsed * 12 + i, this.elapsed * 9, 0);
+      _quat.setFromEuler(_euler);
+      const sc = w.scale * (1 - t * 0.55);
+      _scale.set(sc, sc, sc);
+      _mat4.compose(_pos, _quat, _scale);
+      this.chargeWispInstanced.setMatrixAt(i, _mat4);
+    }
+    if (wispDirty) {
+      this.chargeWispInstanced.instanceMatrix.needsUpdate = true;
+    }
+
+    // 2. Firing: Layer 1 Short Ignition Jet (30-35% range) + Layer 2 Rolling Billows + Layer 3 Fire Patches + Layer 4 Sparks/Ash
+    if (isFiring) {
+      const p = Math.min(1, state.actionTimer / Math.max(0.01, state.actionDuration));
+      const power = state.breathPower;
+      const isQuick = power < BEAST_BREATH_MIN_CHARGE;
+      const targetLen = isQuick
+        ? 4.6
+        : BEAST_BREATH_MIN_LENGTH + power * (BEAST_BREATH_MAX_LENGTH - BEAST_BREATH_MIN_LENGTH);
+      const growT = Math.min(1, state.actionTimer / 0.065);
+      const beamLen = Math.max(0.8, targetLen * growT);
+      // Layer 1 nozzle stays strictly compact (30-35% of total range) so there is NO rigid laser cone
+      const nozzleLen = Math.max(0.75, beamLen * (0.3 + power * 0.05));
+      const widthScale = isQuick ? 0.55 : 0.68 + power * 0.52;
+      const fade = p > 0.72 ? Math.max(0, 1 - (p - 0.72) / 0.28) : 1.0;
+
+      this.breathBeamGroup.visible = true;
+      this.breathBeamGroup.position.copy(mouthPos);
+      this.breathBeamGroup.lookAt(
+        mouthPos.x + state.breathDirX * 10,
+        mouthPos.y - 1.35,
+        mouthPos.z + state.breathDirZ * 10,
+      );
+      this.breathBeamGroup.scale.set(widthScale, widthScale, nozzleLen);
+
+      this.breathOuterUniforms.uTime.value = this.elapsed;
+      this.breathOuterUniforms.uPower.value = power;
+      this.breathOuterUniforms.uFade.value = fade;
+      this.breathInnerUniforms.uTime.value = this.elapsed;
+      this.breathInnerUniforms.uPower.value = power;
+      this.breathInnerUniforms.uFade.value = fade;
+
+      // Dynamically tune Layer 2 billow velocity & lifetime (0.55-0.95s) so travel range scales 5.5-13u with charge
+      const streamSpeed = this.breathStreamSystem.startSpeed as IntervalValue;
+      streamSpeed.a = isQuick ? 13 : 14 + power * 10;
+      streamSpeed.b = isQuick ? 19 : 21 + power * 12;
+      const streamLife = this.breathStreamSystem.startLife as IntervalValue;
+      streamLife.a = isQuick ? 0.48 : 0.55 + power * 0.2;
+      streamLife.b = isQuick ? 0.64 : 0.72 + power * 0.23;
+
+      const streamRate = fade > 0.14 ? 68 + power * 48 : 0;
+      const sparkRate = fade > 0.15 ? 42 + power * 36 : 0;
+      const ashRate = fade > 0.15 ? 30 + power * 28 : 0;
+      const smokeRate = fade > 0.12 ? 32 + power * 26 : 0;
+      const mistRate = fade > 0.12 ? 14 + power * 12 : 0;
+      (this.breathStreamSystem.emissionOverTime as ConstantValue).value = streamRate;
+      (this.breathSparkSystem.emissionOverTime as ConstantValue).value = sparkRate;
+      (this.breathAshSystem.emissionOverTime as ConstantValue).value = ashRate;
+      (this.breathSmokeSystem.emissionOverTime as ConstantValue).value = smokeRate;
+      (this.breathMistSystem.emissionOverTime as ConstantValue).value = mistRate;
+
+      const aimX = mouthPos.x + state.breathDirX * 10;
+      const aimY = mouthPos.y - 1.05;
+      const aimZ = mouthPos.z + state.breathDirZ * 10;
+      this.breathStreamSystem.emitter.position.copy(mouthPos);
+      this.breathStreamSystem.emitter.lookAt(aimX, aimY, aimZ);
+      this.breathSparkSystem.emitter.position.copy(mouthPos);
+      this.breathSparkSystem.emitter.lookAt(aimX, aimY, aimZ);
+      this.breathAshSystem.emitter.position.copy(mouthPos);
+      this.breathAshSystem.emitter.lookAt(aimX, aimY, aimZ);
+      this.breathSmokeSystem.emitter.position.copy(mouthPos);
+      this.breathSmokeSystem.emitter.lookAt(aimX, aimY, aimZ);
+      this.breathMistSystem.emitter.position.copy(mouthPos);
+      this.breathMistSystem.emitter.lookAt(aimX, aimY, aimZ);
+
+      // Layer 3 — Active smoldering ground fire patches spaced organically along the swept path (max 18 pooled)
+      this.breathScorchEmitTimer -= dt;
+      if (this.breathScorchEmitTimer <= 0 && fade > 0.25) {
+        this.breathScorchEmitTimer = 0.075;
+        const dist = 2.0 + Math.random() * Math.max(1.5, beamLen - 2.4);
+        const spread = (Math.random() - 0.5) * (0.9 + dist * 0.3);
+        const sx = mouthPos.x + state.breathDirX * dist - state.breathDirZ * spread;
+        const sz = mouthPos.z + state.breathDirZ * dist + state.breathDirX * spread;
+        this.spawnSmolderingPatch(sx, sz, power);
+      }
+    } else {
+      this.breathBeamGroup.visible = false;
+      (this.breathStreamSystem.emissionOverTime as ConstantValue).value = 0;
+      (this.breathSparkSystem.emissionOverTime as ConstantValue).value = 0;
+      (this.breathAshSystem.emissionOverTime as ConstantValue).value = 0;
+      (this.breathSmokeSystem.emissionOverTime as ConstantValue).value = 0;
+      (this.breathMistSystem.emissionOverTime as ConstantValue).value = 0;
+    }
+  }
+
+  private spawnSmolderingPatch(x: number, z: number, power: number): void {
+    // Organic spacing so patches distribute cleanly along the swept ground arc
+    for (const existing of this.firePatches) {
+      if (Math.hypot(existing.x - x, existing.z - z) < 1.35) {
+        return;
+      }
+    }
+
+    if (this.firePatches.length >= MAX_FIRE_PATCHES) {
+      const oldest = this.firePatches.shift()!;
+      this.disposeSmolderingPatch(oldest);
+      this.root.remove(oldest.group);
+    }
+
+    const group = new THREE.Group();
+    group.position.set(x, 0.044, z);
+
+    const baseOpacity = 0.72;
+    const scorchMat = new THREE.MeshBasicMaterial({
+      map: this.scorchTex,
+      transparent: true,
+      opacity: baseOpacity,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const patchSz = 1.4 + power * 0.85 + Math.random() * 0.5;
+    const decal = new THREE.Mesh(new THREE.PlaneGeometry(patchSz, patchSz), scorchMat);
+    decal.rotation.x = -Math.PI / 2;
+    decal.rotation.z = Math.random() * Math.PI * 2;
+    group.add(decal);
+
+    // 2-3 small flickering jagged black-and-amber flame tongues licking upward
+    const tongueCount = Math.random() < 0.55 ? 3 : 2;
+    const tongues: THREE.Group[] = [];
+    const tongueBaseScales: number[] = [];
+    for (let i = 0; i < tongueCount; i++) {
+      const tGroup = new THREE.Group();
+      const ang = (i / tongueCount) * Math.PI * 2 + Math.random() * 0.9;
+      const rad = i === 0 ? 0.12 : 0.24 + Math.random() * 0.34;
+      tGroup.position.set(Math.cos(ang) * rad, 0.02, Math.sin(ang) * rad);
+      tGroup.rotation.y = Math.random() * Math.PI;
+
+      const planeA = new THREE.Mesh(this.groundFlameGeo, this.groundFlameMat);
+      planeA.frustumCulled = false;
+      const planeB = new THREE.Mesh(this.groundFlameGeo, this.groundFlameMat);
+      planeB.rotation.y = Math.PI / 2;
+      planeB.frustumCulled = false;
+      tGroup.add(planeA, planeB);
+
+      const baseScale = (0.55 + Math.random() * 0.42) * (0.85 + power * 0.35);
+      tGroup.scale.setScalar(baseScale);
+      group.add(tGroup);
+      tongues.push(tGroup);
+      tongueBaseScales.push(baseScale);
+    }
+
+    this.root.add(group);
+    this.firePatches.push({
+      group,
+      scorchMat,
+      baseOpacity,
+      tongues,
+      tongueBaseScales,
+      x,
+      z,
+      age: 0,
+      maxAge: 2.5 + Math.random() * 1.0,
+      smokeTimer: 0.08 + Math.random() * 0.12,
+    });
+  }
+
+  private disposeSmolderingPatch(patch: SmolderingPatch): void {
+    patch.scorchMat.dispose();
+    patch.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.isMesh && mesh.geometry && mesh.geometry !== this.groundFlameGeo) {
+        mesh.geometry.dispose();
+      }
+    });
+  }
+
+  public spawnBlackFlameMuzzleBlast(
+    mouthPos: THREE.Vector3,
+    dirX: number,
+    dirZ: number,
+    fullCharge: boolean,
+  ): void {
+    const count = fullCharge ? 18 : 9;
+    for (let i = 0; i < count; i++) {
+      const spread = (Math.random() - 0.5) * 1.25;
+      const spd = (fullCharge ? 12 : 8) + Math.random() * 10;
+      const vx = (dirX - dirZ * spread) * spd;
+      const vz = (dirZ + dirX * spread) * spd;
+      this.emitDebris(
+        mouthPos.x,
+        mouthPos.y,
+        mouthPos.z,
+        vx,
+        (Math.random() - 0.3) * 5.0,
+        vz,
+        i % 3 === 0 ? 0xfff3b0 : i % 3 === 1 ? 0xffd93b : 0x584a70,
+        fullCharge ? 0.85 : 0.62,
+        0.36,
+        9.0,
+      );
+    }
+
+    const flash = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.16,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(fullCharge ? 5 : 3),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new SphereEmitter({ radius: 0.35, thickness: 0.6 }),
+      startLife: new IntervalValue(0.12, 0.2),
+      startSpeed: new IntervalValue(1.5, 4.5),
+      startSize: new IntervalValue(fullCharge ? 2.8 : 1.8, fullCharge ? 4.2 : 2.6),
+      startColor: new ConstantColor(new QVec4(1.0, 0.9, 0.38, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.sparkSpriteMat,
+      behaviors: [new SizeOverLife(makeLinearCurve(1.0, 0.1))],
+    });
+    flash.emitter.position.copy(mouthPos);
+    this.registerTransient(flash);
+
+    // Billowing smoky ignition burst shooting forward from the muzzle
+    const smokeBlast = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.16,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(fullCharge ? 20 : 12),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new ConeEmitter({ radius: 0.42, angle: 0.5, thickness: 0.85 }),
+      startLife: new IntervalValue(0.45, 0.82),
+      startSpeed: new IntervalValue(fullCharge ? 9 : 6, fullCharge ? 18 : 13),
+      startSize: new IntervalValue(fullCharge ? 2.2 : 1.7, fullCharge ? 3.5 : 2.6),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeSmokeSizeCurve()),
+        new FrameOverLife(makeLinearCurve(0, 15.9)),
+        new RotationOverLife(new IntervalValue(-2.8, 2.8)),
+        new LimitSpeedOverLife(makeLinearCurve(2.2, 2.2), 0.14),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(4.2)),
+      ],
+    });
+    smokeBlast.emitter.position.copy(mouthPos);
+    smokeBlast.emitter.lookAt(
+      mouthPos.x + dirX * 10,
+      mouthPos.y - 0.8,
+      mouthPos.z + dirZ * 10,
+    );
+    this.registerTransient(smokeBlast);
+  }
+
+  public spawnBlackFlameBurnBurst(
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+  ): void {
+    // 4 charred flying debris chunks trailing dark smoke wisps + 4 bright purple-gold embers
+    const charredColors = [0x140f1d, 0x251e38, 0x140f1d, 0x2f2542];
+    const emberColors = [0xa855f7, 0x7c3aed, 0xffd93b, 0xc084fc];
+    for (let i = 0; i < 4; i++) {
+      const spread = (Math.random() - 0.5) * 1.1;
+      const spd = 4.8 + Math.random() * 6.5;
+      this.emitDebris(
+        x + (Math.random() - 0.5) * 0.5,
+        0.5 + Math.random() * 0.5,
+        z + (Math.random() - 0.5) * 0.5,
+        (dirX - dirZ * spread) * spd,
+        4.6 + Math.random() * 4.5,
+        (dirZ + dirX * spread) * spd,
+        charredColors[i],
+        0.85 + Math.random() * 0.42,
+        0.72,
+        16,
+        true,
+      );
+    }
+    for (let i = 0; i < 4; i++) {
+      const spread = (Math.random() - 0.5) * 1.25;
+      const spd = 5.2 + Math.random() * 7.2;
+      this.emitDebris(
+        x + (Math.random() - 0.5) * 0.45,
+        0.45 + Math.random() * 0.5,
+        z + (Math.random() - 0.5) * 0.45,
+        (dirX - dirZ * spread) * spd,
+        4.2 + Math.random() * 4.8,
+        (dirZ + dirX * spread) * spd,
+        emberColors[i],
+        0.58 + Math.random() * 0.3,
+        0.52,
+        11,
+        false,
+      );
+    }
+    for (let i = 0; i < 2; i++) {
+      this.emitSmokeDroplet(
+        x + (Math.random() - 0.5) * 0.5,
+        0.55 + Math.random() * 0.45,
+        z + (Math.random() - 0.5) * 0.5,
+        dirX * 1.8 + (Math.random() - 0.5) * 1.2,
+        2.8 + Math.random() * 1.4,
+        dirZ * 1.8 + (Math.random() - 0.5) * 1.2,
+        1.05,
+        0.75,
+      );
+    }
+  }
+
+  public spawnBlackFlameCropChar(
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+  ): void {
+    if (this.breathCropCharCooldown > 0) return;
+    this.breathCropCharCooldown = 0.16;
+    for (let i = 0; i < 2; i++) {
+      const spread = (Math.random() - 0.5) * 1.1;
+      const spd = 3.2 + Math.random() * 3.8;
+      this.emitDebris(
+        x,
+        0.35,
+        z,
+        (dirX - dirZ * spread) * spd,
+        3.2 + Math.random() * 2.5,
+        (dirZ + dirX * spread) * spd,
+        i === 0 ? 0x140f1d : 0xa855f7,
+        0.58,
+        0.48,
+        12,
+        i === 0,
+      );
+    }
+    this.emitSmokeDroplet(x, 0.42, z, dirX * 1.2, 2.5, dirZ * 1.2, 0.72, 0.58);
+  }
+
+  /**
+   * Emits a cel-shaded pixel smoke puff at any world position (used by farm chimney,
+   * tree hits, and footstep accents). Zero marble spheres!
+   */
+  public emitSmokeDroplet(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    scale = 0.9,
+    maxAge = 0.85,
+  ): void {
+    const sys = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.12,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(1),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new PointEmitter(),
+      startLife: new ConstantValue(maxAge),
+      startSpeed: new ConstantValue(Math.max(0.25, Math.hypot(vx, vy, vz))),
+      startSize: new ConstantValue(Math.max(0.8, scale * 1.85)),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeSmokeSizeCurve()),
+        new FrameOverLife(makeLinearCurve(0, 15.9)),
+        new RotationOverLife(new IntervalValue(-2.0, 2.0)),
+        new Noise(new ConstantValue(0.5), new ConstantValue(1.5), new ConstantValue(0.8)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.2)),
+      ],
+    });
+    sys.emitter.position.set(x, y, z);
+    const dirLen = Math.hypot(vx, vy, vz);
+    if (dirLen > 0.05) {
+      sys.emitter.lookAt(x + vx, y + vy, z + vz);
+    }
+    this.registerTransient(sys);
+  }
+
+  public emitDebris(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    colorHex: number,
+    scale = 0.9,
+    maxAge = 0.75,
+    gravity = 19,
+    smokeTrail = false,
+  ): void {
+    const idx = this.debrisCursor;
+    const p = this.debrisPool[idx];
+    this.debrisCursor = (this.debrisCursor + 1) % MAX_DEBRIS_PARTICLES;
+
+    p.active = true;
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    p.vx = vx;
+    p.vy = vy;
+    p.vz = vz;
+    p.rotX = Math.random() * Math.PI;
+    p.rotY = Math.random() * Math.PI;
+    p.vRot = (Math.random() - 0.5) * 14;
+    p.scale = scale;
+    p.age = 0;
+    p.maxAge = maxAge;
+    p.gravity = gravity;
+    p.smokeTrail = smokeTrail;
+    p.trailTimer = 0.04;
+    p.color.setHex(colorHex);
+
+    this.debrisInstanced.setColorAt(idx, p.color);
+    if (this.debrisInstanced.instanceColor) {
+      this.debrisInstanced.instanceColor.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Spawns a heavy tan dust shock-ring, chunkier dirt clods, eroding dark cel-shaded smoke wisps,
+   * and a bold fading 3-toed T-Rex footprint decal at the exact world-space coordinate of a planted foot.
+   */
+  public spawnFootPlantVfx(
+    x: number,
+    z: number,
+    facing = 0,
+    strength = 1,
+    isRun = false,
+  ): void {
+    const s = THREE.MathUtils.clamp(strength, 0.5, 1.45);
+
+    // Bold fading 3-toed T-Rex footprint decal stamped onto the dirt
+    const printGroup = new THREE.Group();
+    printGroup.position.set(x, 0.038, z);
+    // Canvas toes point toward -Z after rotation.x = -PI/2; +PI aligns them with +facing travel dir
+    printGroup.rotation.y = facing + Math.PI;
+    const baseOpacity = 0.55;
+    const printMat = new THREE.MeshBasicMaterial({
+      map: this.footprintTex,
+      transparent: true,
+      opacity: baseOpacity,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const printW = isRun ? 1.65 : 1.52;
+    const printL = isRun ? 1.88 : 1.72;
+    const printMesh = new THREE.Mesh(new THREE.PlaneGeometry(printW, printL), printMat);
+    printMesh.rotation.x = -Math.PI / 2;
+    printGroup.add(printMesh);
+    this.pushScar({
+      group: printGroup,
+      age: 0,
+      maxAge: 5.0,
+      materials: [printMat],
+      baseOpacity,
+    });
+
+    // Chunkier soil & tan dirt clods kicked outward and up from the stomp
+    const clodCount = isRun ? 9 : 6;
+    const clodColors = [0x6b4b2d, 0xcba16e, 0x9c7648];
+    for (let i = 0; i < clodCount; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = (1.6 + Math.random() * (isRun ? 3.2 : 2.3)) * s;
+      this.emitDebris(
+        x + Math.cos(a) * 0.45,
+        0.14,
+        z + Math.sin(a) * 0.45,
+        Math.cos(a) * spd,
+        (1.8 + Math.random() * (isRun ? 2.1 : 1.5)) * s,
+        Math.sin(a) * spd,
+        clodColors[i % clodColors.length],
+        (isRun ? 0.78 : 0.68) * s,
+        0.46,
+        11.0,
+      );
+    }
+
+    // Crisp low radial tan dust shock-ring hugging the ground at the exact planted foot
+    const dustCount = isRun ? 11 : 7;
+    const dustPuff = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.14,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        { time: 0, count: new ConstantValue(dustCount), cycle: 1, interval: 0.1, probability: 1 },
+      ],
+      shape: new CircleEmitter({ radius: 0.65, thickness: 0.35, mode: EmitterMode.Random }),
+      startLife: new IntervalValue(0.32, 0.54),
+      startSpeed: new IntervalValue(1.8 * s, 4.2 * s),
+      startSize: new IntervalValue(0.9 * s, 1.5 * s),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(0.86, 0.7, 0.48, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.dustSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(0.82, 0.08)),
+        new LimitSpeedOverLife(makeLinearCurve(1.0, 1.0), 0.16),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(0.94, 0.8, 0.58), 0],
+              [new QVec3(0.72, 0.56, 0.36), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(1.6)),
+      ],
+    });
+    dustPuff.emitter.position.set(x, 0.22, z);
+    dustPuff.emitter.rotation.x = -Math.PI / 2;
+    this.registerTransient(dustPuff);
+
+    // Dark eroding storm-smoke wisps curling out heavily from the stomped ankle
+    const wispCount = isRun ? 9 : 6;
+    const smokeWisp = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.14,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        { time: 0, count: new ConstantValue(wispCount), cycle: 1, interval: 0.1, probability: 1 },
+      ],
+      shape: new CircleEmitter({ radius: 0.6, thickness: 0.4, mode: EmitterMode.Random }),
+      startLife: new IntervalValue(0.55, 0.95),
+      startSpeed: new IntervalValue(1.0, 2.5),
+      startSize: new IntervalValue(1.35 * s, 2.25 * s),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeSmokeSizeCurve()),
+        new FrameOverLife(makeLinearCurve(1, 15.9)),
+        new RotationOverLife(new IntervalValue(-2.2, 2.2)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.4)),
+      ],
+    });
+    smokeWisp.emitter.position.set(x, 0.34, z);
+    smokeWisp.emitter.rotation.x = -Math.PI / 2;
+    this.registerTransient(smokeWisp);
+
+    // Translucent smoky ground mist pooling outward from each heavy stomp
+    const mistCount = isRun ? 5 : 3;
+    const footMist = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.14,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        { time: 0, count: new ConstantValue(mistCount), cycle: 1, interval: 0.1, probability: 1 },
+      ],
+      shape: new CircleEmitter({ radius: 0.72, thickness: 0.4, mode: EmitterMode.Random }),
+      startLife: new IntervalValue(0.55, 0.95),
+      startSpeed: new IntervalValue(1.2, 2.8),
+      startSize: new IntervalValue(1.7 * s, 2.7 * s),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.mistSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(0.7, 1.35)),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.98, 1.04), 0],
+              [new QVec3(0.82, 0.78, 0.88), 1],
+            ],
+            [
+              [0, 0],
+              [0.82, 0.2],
+              [0.45, 0.65],
+              [0, 1],
+            ],
+          ),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(1.1)),
+      ],
+    });
+    footMist.emitter.position.set(x, 0.28, z);
+    footMist.emitter.rotation.x = -Math.PI / 2;
+    this.registerTransient(footMist);
+  }
+
+  public spawnFootstepDust(x: number, z: number): void {
+    this.spawnFootPlantVfx(x, z, 0, 0.85);
+  }
+
+  public spawnWoodBurst(x: number, z: number, colorHex: number): void {
+    for (let i = 0; i < 12; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 3.5 + Math.random() * 6.5;
+      this.emitDebris(
+        x + (Math.random() - 0.5) * 0.6,
+        0.55 + Math.random() * 0.6,
+        z + (Math.random() - 0.5) * 0.6,
+        Math.cos(a) * spd,
+        5.5 + Math.random() * 5.0,
+        Math.sin(a) * spd,
+        colorHex,
+        0.95 + Math.random() * 0.65,
+        0.75 + Math.random() * 0.35,
+        22,
+      );
+    }
+    this.spawnHitDustPuff(x, 0.7, z, 5, 0.95);
+  }
+
+  public spawnElectricSparks(x: number, y: number, z: number): void {
+    for (let i = 0; i < 16; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 4.0 + Math.random() * 8.0;
+      this.emitDebris(
+        x,
+        y,
+        z,
+        Math.cos(a) * spd,
+        2.5 + Math.random() * 6.0,
+        Math.sin(a) * spd,
+        i % 2 === 0 ? 0xffe45e : 0xfffce0,
+        0.65,
+        0.42,
+        16,
+      );
+    }
+    // Brief bright yellow spark flash on utility pole snap
+    const flash = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.16,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        { time: 0, count: new ConstantValue(3), cycle: 1, interval: 0.1, probability: 1 },
+      ],
+      shape: new SphereEmitter({ radius: 0.4, thickness: 0.5 }),
+      startLife: new IntervalValue(0.14, 0.22),
+      startSpeed: new IntervalValue(0.5, 2.0),
+      startSize: new IntervalValue(1.4, 2.2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.92, 0.42, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.flashSpriteMat,
+      behaviors: [new SizeOverLife(makeLinearCurve(1.0, 0.08))],
+    });
+    flash.emitter.position.set(x, y, z);
+    this.registerTransient(flash);
+  }
+
+  public spawnCropLeaves(x: number, z: number): void {
+    for (let i = 0; i < 3; i++) {
+      const a = Math.random() * Math.PI * 2;
+      this.emitDebris(
+        x,
+        0.3,
+        z,
+        Math.cos(a) * 2.8,
+        3.2 + Math.random() * 2.5,
+        Math.sin(a) * 2.8,
+        i % 2 === 0 ? 0x6ba63e : 0x8cc24f,
+        0.62,
+        0.55,
+        16,
+      );
+    }
+  }
+
+  private spawnHitDustPuff(x: number, y: number, z: number, count: number, size: number): void {
+    if (this.treeBurstCooldown > 0 && count <= 5) return;
+    const puff = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.15,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        { time: 0, count: new ConstantValue(count), cycle: 1, interval: 0.1, probability: 1 },
+      ],
+      shape: new SphereEmitter({ radius: 0.55, thickness: 0.6 }),
+      startLife: new IntervalValue(0.35, 0.65),
+      startSpeed: new IntervalValue(2.5, 5.5),
+      startSize: new IntervalValue(size * 0.9, size * 1.55),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(0.84, 0.68, 0.45, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.dustSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(0.8, 0.05)),
+        new LimitSpeedOverLife(makeLinearCurve(1.1, 1.1), 0.15),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.2)),
+      ],
+    });
+    puff.emitter.position.set(x, y, z);
+    this.registerTransient(puff);
+  }
+
+  /**
+   * PRESET 2: METEOR SLAM BURST
+   * - Spiderweb ground crack decal (NO rigid cones!)
+   * - Massive starburst emission of 48-56 outward-rolling cel-shaded eroding smoke clouds
+   * - Brief pale-yellow impact core flash
+   * - Outward-rolling tan dust ring
+   */
+  public spawnMeteorCrater(x: number, z: number): void {
+    const group = new THREE.Group();
+    group.position.set(x, 0.035, z);
+
+    // Central impact scorched earth disc
+    const coreCrack = new THREE.Mesh(new THREE.CircleGeometry(1.5, 9), this.crackMat);
+    coreCrack.rotation.x = -Math.PI / 2;
+    group.add(coreCrack);
+
+    // Spiderweb radial branching fracture lines
+    const branchCount = 11;
+    for (let i = 0; i < branchCount; i++) {
+      const baseAngle = (i / branchCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.25;
+      let cx = 0;
+      let cz = 0;
+      let ang = baseAngle;
+      const segs = 3 + (i % 2);
+      for (let s = 0; s < segs; s++) {
+        const segLen = 1.45 + Math.random() * 1.1;
+        const width = Math.max(0.08, 0.28 - s * 0.065);
+        const nx = cx + Math.cos(ang) * segLen;
+        const nz = cz + Math.sin(ang) * segLen;
+
+        const strip = new THREE.Mesh(new THREE.PlaneGeometry(segLen, width), this.crackMat);
+        strip.rotation.x = -Math.PI / 2;
+        strip.rotation.z = -ang;
+        strip.position.set((cx + nx) * 0.5, 0.005, (cz + nz) * 0.5);
+        group.add(strip);
+
+        if (s === 1) {
+          const forkAng = ang + (i % 2 === 0 ? 0.65 : -0.65);
+          const forkLen = 1.3 + Math.random() * 0.9;
+          const fork = new THREE.Mesh(new THREE.PlaneGeometry(forkLen, width * 0.72), this.crackMat);
+          fork.rotation.x = -Math.PI / 2;
+          fork.rotation.z = -forkAng;
+          fork.position.set(
+            nx + Math.cos(forkAng) * forkLen * 0.5,
+            0.005,
+            nz + Math.sin(forkAng) * forkLen * 0.5,
+          );
+          group.add(fork);
+        }
+
+        cx = nx;
+        cz = nz;
+        ang += (Math.random() - 0.5) * 0.55;
+      }
+    }
+
+    // Concentric spiderweb cross-cracks
+    for (let r = 0; r < 8; r++) {
+      const a = (r / 8) * Math.PI * 2 + 0.2;
+      const rad = 2.25 + (r % 2) * 1.15;
+      const chord = new THREE.Mesh(new THREE.PlaneGeometry(1.65, 0.11), this.crackMat);
+      chord.rotation.x = -Math.PI / 2;
+      chord.rotation.z = -(a + Math.PI / 2);
+      chord.position.set(Math.cos(a) * rad, 0.006, Math.sin(a) * rad);
+      group.add(chord);
+    }
+
+    this.pushScar({ group, age: 0, maxAge: 28 });
+
+    // 1. Massive starburst of 65 rapid outward-rolling cel-shaded smoke clouds
+    const smokeBurst = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.25,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(65),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new SphereEmitter({ radius: 1.25, thickness: 0.9 }),
+      startLife: new IntervalValue(0.85, 1.65),
+      startSpeed: new IntervalValue(7.5, 18.0),
+      startSize: new IntervalValue(2.5, 4.4),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeSmokeSizeCurve()),
+        new FrameOverLife(makeLinearCurve(0, 15.9)),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.02, 1.0, 1.05), 0],
+              [new QVec3(0.9, 0.88, 0.94), 0.45],
+              [new QVec3(0.7, 0.66, 0.76), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+        new RotationOverLife(new IntervalValue(-3.0, 3.0)),
+        new LimitSpeedOverLife(makeLinearCurve(1.8, 1.8), 0.12),
+        new Noise(new ConstantValue(0.6), new ConstantValue(2.6), new ConstantValue(1.0)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(5.0)),
+      ],
+    });
+    smokeBurst.emitter.position.set(x, 0.85, z);
+    this.registerTransient(smokeBurst);
+
+    // 2. Brief pale-yellow impact core flash
+    const coreFlash = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.22,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(6),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new SphereEmitter({ radius: 0.6, thickness: 0.5 }),
+      startLife: new IntervalValue(0.14, 0.24),
+      startSpeed: new IntervalValue(1.5, 4.5),
+      startSize: new IntervalValue(3.4, 5.2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.96, 0.68, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.flashSpriteMat,
+      behaviors: [
+        new SizeOverLife(
+          new PiecewiseBezier([
+            [new Bezier(0.65, 1.35, 1.15, 0.08), 0],
+          ]),
+        ),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.98, 0.8), 0],
+              [new QVec3(1.0, 0.85, 0.25), 0.5],
+              [new QVec3(0.9, 0.68, 0.2), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+      ],
+    });
+    coreFlash.emitter.position.set(x, 1.05, z);
+    this.registerTransient(coreFlash);
+
+    // 3. Outward-rolling tan dust ring
+    const dustRing = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.22,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(26),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new CircleEmitter({
+        radius: 2.1,
+        thickness: 0.25,
+        mode: EmitterMode.Random,
+      }),
+      startLife: new IntervalValue(0.42, 0.78),
+      startSpeed: new IntervalValue(6.5, 12.5),
+      startSize: new IntervalValue(1.35, 2.35),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(0.84, 0.67, 0.45, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.dustSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(0.85, 0.06)),
+        new LimitSpeedOverLife(makeLinearCurve(1.5, 1.5), 0.14),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(0.92, 0.78, 0.55), 0],
+              [new QVec3(0.7, 0.54, 0.34), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.6)),
+      ],
+    });
+    dustRing.emitter.position.set(x, 0.35, z);
+    dustRing.emitter.rotation.x = -Math.PI / 2;
+    this.registerTransient(dustRing);
+
+    // 4. Expanding translucent storm-smoke shock-fog ring
+    const mistRing = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.22,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(22),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new CircleEmitter({
+        radius: 1.9,
+        thickness: 0.35,
+        mode: EmitterMode.Random,
+      }),
+      startLife: new IntervalValue(0.9, 1.5),
+      startSpeed: new IntervalValue(5.0, 10.5),
+      startSize: new IntervalValue(2.8, 4.8),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.mistSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(0.75, 1.45)),
+        new LimitSpeedOverLife(makeLinearCurve(1.4, 1.4), 0.14),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.98, 1.04), 0],
+              [new QVec3(0.82, 0.78, 0.88), 1],
+            ],
+            [
+              [0, 0],
+              [0.85, 0.16],
+              [0.52, 0.62],
+              [0, 1],
+            ],
+          ),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.0)),
+      ],
+    });
+    mistRing.emitter.position.set(x, 0.55, z);
+    mistRing.emitter.rotation.x = -Math.PI / 2;
+    this.registerTransient(mistRing);
+
+    // Physical dirt & rock chunks kicked outward
+    for (let i = 0; i < 24; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 4.5 + Math.random() * 6.5;
+      this.emitDebris(
+        x + Math.cos(a) * 1.1,
+        0.3,
+        z + Math.sin(a) * 1.1,
+        Math.cos(a) * spd,
+        3.2 + Math.random() * 4.0,
+        Math.sin(a) * spd,
+        i % 3 === 0 ? 0x6f5135 : 0xcfa36f,
+        0.95 + Math.random() * 0.6,
+        0.65,
+        14,
+      );
+    }
+  }
+
+  /**
+   * PRESET 4: SMOKE SLASH PLUMES
+   * 4 surging serrated waves of cel-shaded eroding dark smoke (CSM) paired with
+   * `three.quarks` billowing smoke plume emitters following each wave path.
+   */
+  public spawnSmokeSlashWaves(x: number, z: number, dirX: number, dirZ: number): void {
+    const yaw = Math.atan2(dirX, dirZ);
+    const perpX = -dirZ;
+    const perpZ = dirX;
+
+    const offsets = [-2.25, -0.78, 0.78, 2.25];
+    const leadOffsets = [-0.45, 0.45, 0.45, -0.45];
+
+    offsets.forEach((lat, idx) => {
+      const matBundle = this.slashErodeMatPool[idx % this.slashErodeMatPool.length];
+      const grp = new THREE.Group();
+      const startX = x + perpX * lat + dirX * leadOffsets[idx];
+      const startZ = z + perpZ * lat + dirZ * leadOffsets[idx];
+      grp.position.set(startX, 0.92, startZ);
+      grp.rotation.y = yaw;
+
+      // Primary serrated dark cel-shaded smoke scythe blade (CSM + FBM erosion)
+      const mainClaw = new THREE.Mesh(this.clawGeo, matBundle.material);
+      mainClaw.scale.set(1.25, 1.32, 1.55);
+      mainClaw.castShadow = true;
+      grp.add(mainClaw);
+
+      // Accompanying three.quarks billowing plume emitter trailing the slashing blade
+      const plumeSystem = new ParticleSystem({
+        duration: 0.46,
+        looping: false,
+        autoDestroy: true,
+        worldSpace: true,
+        emissionOverTime: new ConstantValue(82),
+        shape: new SphereEmitter({ radius: 0.65, thickness: 0.75 }),
+        startLife: new IntervalValue(0.45, 0.85),
+        startSpeed: new IntervalValue(1.5, 4.2),
+        startSize: new IntervalValue(1.65, 2.85),
+        startRotation: new IntervalValue(0, Math.PI * 2),
+        startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+        uTileCount: 4,
+        vTileCount: 4,
+        renderMode: RenderMode.BillBoard,
+        material: this.smokeSpriteMat,
+        behaviors: [
+          new SizeOverLife(makeSmokeSizeCurve()),
+          new FrameOverLife(makeLinearCurve(0, 15.9)),
+          new RotationOverLife(new IntervalValue(-3.0, 3.0)),
+          new Noise(new ConstantValue(0.7), new ConstantValue(2.5), new ConstantValue(1.0)),
+          new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.4)),
+        ],
+      });
+      plumeSystem.emitter.position.set(startX, 0.85, startZ);
+      this.registerTransient(plumeSystem);
+
+      this.root.add(grp);
+      this.slashWaves.push({
+        group: grp,
+        plumeSystem,
+        erodeUniforms: matBundle.uniforms,
+        x: startX,
+        z: startZ,
+        dirX,
+        dirZ,
+        age: 0,
+        maxAge: 0.46,
+        speed: 28.0,
+      });
+    });
+  }
+
+  /**
+   * PRESET 3 (ground scorch): COMET DASH TRAIL
+   * Irregular fading pixel-art scorch marks + billowing `three.quarks` cel-shaded smoke plumes.
+   * Zero solid black railroad-track rectangles or vertical ticks!
+   */
+  public spawnDashTrenchSegment(x: number, z: number, dirX: number, dirZ: number): void {
+    const group = new THREE.Group();
+    const perpX = -dirZ;
+    const perpZ = dirX;
+    const jitterLat = (Math.random() - 0.5) * 0.7;
+    group.position.set(x + perpX * jitterLat, 0.045, z + perpZ * jitterLat);
+
+    const scorchMats: THREE.MeshBasicMaterial[] = [];
+    const baseOpacity = 0.56;
+    const patchCount = Math.random() < 0.45 ? 2 : 1;
+    for (let i = 0; i < patchCount; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        map: this.scorchTex,
+        transparent: true,
+        opacity: baseOpacity,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+      });
+      scorchMats.push(mat);
+
+      const sx = 1.85 + Math.random() * 0.9;
+      const sz = 1.95 + Math.random() * 0.95;
+      const patch = new THREE.Mesh(new THREE.PlaneGeometry(sx, sz), mat);
+      patch.rotation.x = -Math.PI / 2;
+      patch.rotation.z = Math.random() * Math.PI * 2;
+      patch.position.set(
+        (Math.random() - 0.5) * 0.75,
+        i * 0.004,
+        (Math.random() - 0.5) * 0.75,
+      );
+      group.add(patch);
+    }
+
+    this.pushScar({
+      group,
+      age: 0,
+      maxAge: 3.4,
+      materials: scorchMats,
+      baseOpacity,
+    });
+
+    // Turbulent billowing smoke plume erupting along each scorch mark
+    const trenchBurst = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.14,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        { time: 0, count: new ConstantValue(11), cycle: 1, interval: 0.1, probability: 1 },
+      ],
+      shape: new SphereEmitter({ radius: 0.85, thickness: 0.82 }),
+      startLife: new IntervalValue(0.65, 1.35),
+      startSpeed: new IntervalValue(1.8, 5.2),
+      startSize: new IntervalValue(1.8, 3.1),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeSmokeSizeCurve()),
+        new FrameOverLife(makeLinearCurve(0, 15.9)),
+        new RotationOverLife(new IntervalValue(-2.5, 2.5)),
+        new Noise(new ConstantValue(0.65), new ConstantValue(2.4), new ConstantValue(1.0)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.2)),
+      ],
+    });
+    trenchBurst.emitter.position.set(x, 0.55, z);
+    this.registerTransient(trenchBurst);
+
+    // Dirt & grass kicked sideways from the dash
+    for (const side of [-1, 1]) {
+      this.emitDebris(
+        x + perpX * side * 0.7,
+        0.35,
+        z + perpZ * side * 0.7,
+        perpX * side * (4.0 + Math.random() * 3.5) - dirX * 2.5,
+        4.2 + Math.random() * 3.5,
+        perpZ * side * (4.0 + Math.random() * 3.5) - dirZ * 2.5,
+        Math.random() < 0.5 ? 0x6da83d : 0x9b7247,
+        0.82,
+        0.58,
+        18,
+      );
+    }
+  }
+
+  private pushScar(scar: GroundScar): void {
+    this.root.add(scar.group);
+    this.scars.push(scar);
+    if (this.scars.length > MAX_SCARS) {
+      const oldest = this.scars.shift()!;
+      this.disposeScar(oldest);
+      this.root.remove(oldest.group);
+    }
+  }
+
+  private disposeScar(scar: GroundScar): void {
+    if (scar.materials) {
+      for (const m of scar.materials) m.dispose();
+    }
+    scar.group.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.isMesh && mesh.geometry) {
+        mesh.geometry.dispose();
+      }
+    });
+  }
+
+  public update(
+    dt: number,
+    elapsed: number,
+    onSlashSweep: (x: number, z: number, dirX: number, dirZ: number) => void,
+  ): void {
+    this.elapsed = elapsed;
+    if (this.breathCropCharCooldown > 0) {
+      this.breathCropCharCooldown = Math.max(0, this.breathCropCharCooldown - dt);
+    }
+
+    // 1. Update three.quarks BatchedRenderer simulation every frame
+    this.batchRenderer.update(dt);
+
+    // 2. Update pooled dirt/wood/grass/spark debris (+ smoking charred debris trails)
+    for (let i = 0; i < MAX_DEBRIS_PARTICLES; i++) {
+      const p = this.debrisPool[i];
+      if (!p.active) continue;
+      p.age += dt;
+      if (p.age >= p.maxAge) {
+        p.active = false;
+        p.smokeTrail = false;
+        _mat4.makeScale(0, 0, 0);
+        this.debrisInstanced.setMatrixAt(i, _mat4);
+        continue;
+      }
+      const t = p.age / p.maxAge;
+      p.vy -= p.gravity * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      if (p.y < 0.08) {
+        p.y = 0.08;
+        p.vy = Math.abs(p.vy) * 0.32;
+        p.vx *= 0.6;
+        p.vz *= 0.6;
+      }
+      p.rotX += p.vRot * dt;
+      p.rotY += p.vRot * 0.7 * dt;
+
+      // Flying charred debris chunks trail tiny dark smoke wisps & occasional golden embers
+      if (p.smokeTrail && t < 0.85) {
+        p.trailTimer -= dt;
+        if (p.trailTimer <= 0) {
+          p.trailTimer = 0.095;
+          this.emitSmokeDroplet(p.x, p.y, p.z, 0, 1.4, 0, 0.42, 0.36);
+          if (Math.random() < 0.4) {
+            this.emitDebris(
+              p.x,
+              p.y,
+              p.z,
+              (Math.random() - 0.5) * 1.4,
+              1.6 + Math.random() * 1.4,
+              (Math.random() - 0.5) * 1.4,
+              0xffd93b,
+              0.36,
+              0.3,
+              6.0,
+              false,
+            );
+          }
+        }
+      }
+
+      const s = p.scale * (1 - t * 0.65);
+      _pos.set(p.x, p.y, p.z);
+      _euler.set(p.rotX, p.rotY, 0);
+      _quat.setFromEuler(_euler);
+      _scale.set(s, s, s);
+      _mat4.compose(_pos, _quat, _scale);
+      this.debrisInstanced.setMatrixAt(i, _mat4);
+    }
+    this.debrisInstanced.instanceMatrix.needsUpdate = true;
+
+    // 3. Update active Shadow Smoke Slash waves (CSM erosion + quarks plume tracking)
+    for (const matBundle of this.slashErodeMatPool) {
+      matBundle.uniforms.uTime.value = this.elapsed;
+      matBundle.uniforms.uErosion.value = 0.08;
+    }
+    for (let i = this.slashWaves.length - 1; i >= 0; i--) {
+      const w = this.slashWaves[i];
+      w.age += dt;
+      if (w.age >= w.maxAge) {
+        this.root.remove(w.group);
+        this.slashWaves.splice(i, 1);
+        continue;
+      }
+      const p = w.age / w.maxAge;
+      w.x += w.dirX * w.speed * dt;
+      w.z += w.dirZ * w.speed * dt;
+      w.group.position.set(w.x, 0.92 * (1 - p * 0.32), w.z);
+      w.plumeSystem.emitter.position.set(w.x, 0.85, w.z);
+      const shrink = 1 - p * 0.45;
+      w.group.scale.set(1 + p * 0.35, shrink, 1 + p * 0.25);
+
+      // Tear apart blade via hard-edged FBM noise erosion as it expires
+      w.erodeUniforms.uErosion.value = 0.06 + Math.pow(p, 1.4) * 0.82;
+
+      onSlashSweep(w.x, w.z, w.dirX, w.dirZ);
+    }
+
+    // 4. Update lingering ground crack scars & fading Comet Dash scorch decals
+    for (let i = this.scars.length - 1; i >= 0; i--) {
+      const scar = this.scars[i];
+      scar.age += dt;
+      if (scar.age >= scar.maxAge) {
+        this.disposeScar(scar);
+        this.root.remove(scar.group);
+        this.scars.splice(i, 1);
+        continue;
+      }
+      if (scar.materials && scar.baseOpacity !== undefined) {
+        const lifeT = scar.age / scar.maxAge;
+        const opacity = scar.baseOpacity * Math.pow(1 - lifeT, 1.35);
+        for (const m of scar.materials) {
+          m.opacity = opacity;
+        }
+      } else if (scar.age > scar.maxAge - 2.0) {
+        const fade = Math.max(0.01, (scar.maxAge - scar.age) / 2.0);
+        scar.group.scale.set(fade, 1, fade);
+      }
+    }
+
+    // 5. Update Layer 3 active smoldering ground fire patches (flickering tongues + rising smoke wisps)
+    this.groundFlameUniforms.uTime.value = this.elapsed;
+    for (let i = this.firePatches.length - 1; i >= 0; i--) {
+      const patch = this.firePatches[i];
+      patch.age += dt;
+      if (patch.age >= patch.maxAge) {
+        this.disposeSmolderingPatch(patch);
+        this.root.remove(patch.group);
+        this.firePatches.splice(i, 1);
+        continue;
+      }
+      const lifeT = patch.age / patch.maxAge;
+      // Scorch decal stays dark while burning, then fades smoothly across the final 35%
+      const scorchFade = lifeT > 0.65 ? Math.max(0, 1 - (lifeT - 0.65) / 0.35) : 1.0;
+      patch.scorchMat.opacity = patch.baseOpacity * scorchFade;
+
+      // Flickering black-and-amber flame tongues burn down and extinguish cleanly over 55-95% life
+      const burnEnv = lifeT > 0.55 ? Math.max(0, 1 - (lifeT - 0.55) / 0.4) : 1.0;
+      for (let t = 0; t < patch.tongues.length; t++) {
+        const tg = patch.tongues[t];
+        const base = patch.tongueBaseScales[t];
+        const flick = 1 + Math.sin(this.elapsed * 22 + i * 2.1 + t * 1.7) * 0.18;
+        const s = base * burnEnv;
+        tg.visible = s > 0.03;
+        if (tg.visible) {
+          tg.scale.set(s, s * flick, s);
+        }
+      }
+
+      // Continuous thin stream of dark cel-shaded smoke wisps curling up from the burning ground
+      if (lifeT < 0.86) {
+        patch.smokeTimer -= dt;
+        if (patch.smokeTimer <= 0) {
+          patch.smokeTimer = 0.28 + Math.random() * 0.16;
+          this.emitSmokeDroplet(
+            patch.x + (Math.random() - 0.5) * 0.65,
+            0.34,
+            patch.z + (Math.random() - 0.5) * 0.65,
+            (Math.random() - 0.5) * 0.7,
+            2.4 + Math.random() * 1.2,
+            (Math.random() - 0.5) * 0.7,
+            0.65 * (0.55 + 0.45 * burnEnv),
+            0.62,
+          );
+          if (burnEnv > 0.35 && Math.random() < 0.45) {
+            this.emitDebris(
+              patch.x + (Math.random() - 0.5) * 0.55,
+              0.24,
+              patch.z + (Math.random() - 0.5) * 0.55,
+              (Math.random() - 0.5) * 1.1,
+              2.1 + Math.random() * 1.8,
+              (Math.random() - 0.5) * 1.1,
+              Math.random() < 0.35 ? 0xffd93b : 0xa855f7,
+              0.38,
+              0.42,
+              2.5,
+              false,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  public reset(): void {
+    for (let i = 0; i < MAX_DEBRIS_PARTICLES; i++) {
+      this.debrisPool[i].active = false;
+      _mat4.makeScale(0, 0, 0);
+      this.debrisInstanced.setMatrixAt(i, _mat4);
+    }
+    this.debrisInstanced.instanceMatrix.needsUpdate = true;
+
+    for (const w of this.slashWaves) {
+      this.root.remove(w.group);
+    }
+    this.slashWaves.length = 0;
+
+    for (const sc of this.scars) {
+      this.disposeScar(sc);
+      this.root.remove(sc.group);
+    }
+    this.scars.length = 0;
+
+    for (const sys of Array.from(this.transientSystems)) {
+      this.batchRenderer.deleteSystem(sys);
+      this.root.remove(sys.emitter);
+      sys.dispose();
+    }
+    this.transientSystems.clear();
+
+    for (const item of this.auraSystems) {
+      item.system.restart();
+    }
+    this.fleckSystem.restart();
+    this.groundMistSystem.restart();
+    (this.cometWakeSystem.emissionOverTime as ConstantValue).value = 0;
+    (this.cometCoreSystem.emissionOverTime as ConstantValue).value = 0;
+    this.cometWakeSystem.restart();
+    this.cometCoreSystem.restart();
+
+    // Reset Black Flame Breath VFX
+    this.breathChargeOrb.visible = false;
+    this.breathBeamGroup.visible = false;
+    (this.breathStreamSystem.emissionOverTime as ConstantValue).value = 0;
+    (this.breathSparkSystem.emissionOverTime as ConstantValue).value = 0;
+    (this.breathAshSystem.emissionOverTime as ConstantValue).value = 0;
+    (this.breathSmokeSystem.emissionOverTime as ConstantValue).value = 0;
+    (this.breathMistSystem.emissionOverTime as ConstantValue).value = 0;
+    (this.breathChargeSmokeSystem.emissionOverTime as ConstantValue).value = 0;
+    this.breathStreamSystem.restart();
+    this.breathSparkSystem.restart();
+    this.breathAshSystem.restart();
+    this.breathSmokeSystem.restart();
+    this.breathMistSystem.restart();
+    this.breathChargeSmokeSystem.restart();
+    this.breathScorchEmitTimer = 0;
+    this.breathCropCharCooldown = 0;
+    this.chargeWispEmitTimer = 0;
+    for (const patch of this.firePatches) {
+      this.disposeSmolderingPatch(patch);
+      this.root.remove(patch.group);
+    }
+    this.firePatches.length = 0;
+    for (let i = 0; i < MAX_CHARGE_WISPS; i++) {
+      this.chargeWisps[i].active = false;
+      _mat4.makeScale(0, 0, 0);
+      this.chargeWispInstanced.setMatrixAt(i, _mat4);
+    }
+    this.chargeWispInstanced.instanceMatrix.needsUpdate = true;
+  }
+
+  public dispose(): void {
+    for (const patch of this.firePatches) {
+      this.disposeSmolderingPatch(patch);
+      this.root.remove(patch.group);
+    }
+    this.firePatches.length = 0;
+    this.groundFlameMat.dispose();
+    this.groundFlameGeo.dispose();
+    this.batchRenderer.deleteSystem(this.breathStreamSystem);
+    this.batchRenderer.deleteSystem(this.breathSparkSystem);
+    this.batchRenderer.deleteSystem(this.breathAshSystem);
+    this.batchRenderer.deleteSystem(this.breathSmokeSystem);
+    this.batchRenderer.deleteSystem(this.breathMistSystem);
+    this.batchRenderer.deleteSystem(this.breathChargeSmokeSystem);
+    this.root.remove(this.breathStreamSystem.emitter);
+    this.root.remove(this.breathSparkSystem.emitter);
+    this.root.remove(this.breathAshSystem.emitter);
+    this.root.remove(this.breathSmokeSystem.emitter);
+    this.root.remove(this.breathMistSystem.emitter);
+    this.root.remove(this.breathChargeSmokeSystem.emitter);
+    this.breathStreamSystem.dispose();
+    this.breathSparkSystem.dispose();
+    this.breathAshSystem.dispose();
+    this.breathSmokeSystem.dispose();
+    this.breathMistSystem.dispose();
+    this.breathChargeSmokeSystem.dispose();
+    this.blackFlameSpriteMat.dispose();
+    this.sparkSpriteMat.dispose();
+    this.blackFlameSheetTex.dispose();
+    this.breathChargeOrb.geometry.dispose();
+    (this.breathChargeOrb.material as THREE.Material).dispose();
+    this.chargeWispInstanced.geometry.dispose();
+    (this.chargeWispInstanced.material as THREE.Material).dispose();
+    this.breathOuterMat.dispose();
+    this.breathInnerMat.dispose();
+    this.breathBeamGroup.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.isMesh && mesh.geometry) mesh.geometry.dispose();
+    });
+    for (const item of this.auraSystems) {
+      this.batchRenderer.deleteSystem(item.system);
+      this.root.remove(item.system.emitter);
+      item.system.dispose();
+    }
+    this.batchRenderer.deleteSystem(this.fleckSystem);
+    this.root.remove(this.fleckSystem.emitter);
+    this.fleckSystem.dispose();
+    this.batchRenderer.deleteSystem(this.groundMistSystem);
+    this.root.remove(this.groundMistSystem.emitter);
+    this.groundMistSystem.dispose();
+    this.batchRenderer.deleteSystem(this.cometWakeSystem);
+    this.batchRenderer.deleteSystem(this.cometCoreSystem);
+    this.cometWakeSystem.dispose();
+    this.cometCoreSystem.dispose();
+    for (const sys of Array.from(this.transientSystems)) {
+      this.batchRenderer.deleteSystem(sys);
+      sys.dispose();
+    }
+    this.transientSystems.clear();
+    for (const matBundle of this.slashErodeMatPool) {
+      matBundle.material.dispose();
+    }
+    this.smokeSpriteMat.dispose();
+    this.mistSpriteMat.dispose();
+    this.flashSpriteMat.dispose();
+    this.dustSpriteMat.dispose();
+    this.smokeSheetTex.dispose();
+    this.mistTex.dispose();
+    this.burstTex.dispose();
+    this.scorchTex.dispose();
+    this.footprintTex.dispose();
+    this.crackMat.dispose();
+    this.clawGeo.dispose();
+  }
+}
