@@ -149,11 +149,28 @@ export default function App() {
     engineRef.current?.setTouchBreathHold(held);
   };
 
+  const handleTouchBreathAim = (axisX: number, axisY: number) => {
+    engineRef.current?.setTouchBreathAim(axisX, axisY);
+  };
+
+  const handleTouchAimedSkill = (skill: 'slash' | 'dash', axisX: number, axisY: number) => {
+    engineRef.current?.triggerTouchAimedSkill(skill, axisX, axisY);
+  };
+
+  const handleTouchSlamHold = (held: boolean) => {
+    engineRef.current?.setTouchSlamHold(held);
+  };
+
+  const handleTouchSlamAim = (axisX: number, axisY: number) => {
+    engineRef.current?.setTouchSlamAim(axisX, axisY);
+  };
+
   const handleToggleTouchControls = () => {
     setTouchControlsEnabled((prev) => {
       if (prev) {
         engineRef.current?.setTouchMove(0, 0, false);
         engineRef.current?.setTouchBreathHold(false);
+        engineRef.current?.setTouchSlamHold(false);
       }
       return !prev;
     });
@@ -193,8 +210,11 @@ export default function App() {
             <TouchControls
               hud={hud}
               onMove={handleTouchMove}
-              onTriggerSkill={handleTriggerSkill}
+              onAimedSkill={handleTouchAimedSkill}
               onBreathHold={handleTouchBreathHold}
+              onBreathAim={handleTouchBreathAim}
+              onSlamHold={handleTouchSlamHold}
+              onSlamAim={handleTouchSlamAim}
             />
           )}
         </>

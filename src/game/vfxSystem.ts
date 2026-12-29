@@ -317,6 +317,10 @@ export class VfxSystem {
   private readonly biteSnapFxs: BiteSnapFx[] = [];
   private breathScorchEmitTimer = 0;
   private breathCropCharCooldown = 0;
+  private grassIgniteWispCooldown = 0;
+  private onGroundBurnStamp:
+    | ((x: number, z: number, radius: number, heat: number, char: number) => void)
+    | null = null;
 
   // Active one-shot systems tracked so reset() cleans them cleanly
   private readonly transientSystems = new Set<ParticleSystem>();
@@ -1711,7 +1715,56 @@ export class VfxSystem {
     }
   }
 
+  public setGroundBurnCallback(
+    cb: (x: number, z: number, radius: number, heat: number, char: number) => void,
+  ): void {
+    this.onGroundBurnStamp = cb;
+  }
+
+  /**
+   * Emits a subtle rate-limited rising smoke wisp + tiny ember spark when grassy edges freshly ignite,
+   * strictly reusing existing pooled emitters without touching MAX_FIRE_PATCHES.
+   */
+  public emitGrassIgniteWisp(x: number, z: number): void {
+    if (this.grassIgniteWispCooldown > 0) return;
+    this.grassIgniteWispCooldown = 0.085;
+    this.emitSmokeDroplet(
+      x + (Math.random() - 0.5) * 0.45,
+      0.32,
+      z + (Math.random() - 0.5) * 0.45,
+      (Math.random() - 0.5) * 0.65,
+      2.1 + Math.random() * 1.1,
+      (Math.random() - 0.5) * 0.65,
+      0.52 + Math.random() * 0.25,
+      0.58,
+    );
+    if (Math.random() < 0.62) {
+      this.emitDebris(
+        x + (Math.random() - 0.5) * 0.4,
+        0.25,
+        z + (Math.random() - 0.5) * 0.4,
+        (Math.random() - 0.5) * 1.1,
+        2.0 + Math.random() * 1.7,
+        (Math.random() - 0.5) * 1.1,
+        Math.random() < 0.55 ? 0xff6a00 : Math.random() < 0.5 ? 0xffd93b : 0xa855f7,
+        0.32,
+        0.38,
+        3.2,
+        false,
+      );
+    }
+  }
+
   private spawnSmolderingPatch(x: number, z: number, power: number): void {
+    // Synchronize local grass & terrain scorching directly with every smoldering ground patch
+    this.onGroundBurnStamp?.(
+      x,
+      z,
+      1.6 + Math.min(1, power) * 0.8,
+      Math.min(1, 0.72 + power * 0.28),
+      Math.min(1, 0.68 + power * 0.27),
+    );
+
     // Organic spacing so patches distribute cleanly along the swept ground arc
     for (const existing of this.firePatches) {
       if (Math.hypot(existing.x - x, existing.z - z) < 1.35) {
@@ -3511,6 +3564,9 @@ export class VfxSystem {
     if (this.breathCropCharCooldown > 0) {
       this.breathCropCharCooldown = Math.max(0, this.breathCropCharCooldown - dt);
     }
+    if (this.grassIgniteWispCooldown > 0) {
+      this.grassIgniteWispCooldown = Math.max(0, this.grassIgniteWispCooldown - dt);
+    }
 
     // 1. Update three.quarks BatchedRenderer simulation every frame
     this.batchRenderer.update(dt);
@@ -3912,6 +3968,7 @@ export class VfxSystem {
     this.breathChargeSmokeSystem.restart();
     this.breathScorchEmitTimer = 0;
     this.breathCropCharCooldown = 0;
+    this.grassIgniteWispCooldown = 0;
     this.chargeWispEmitTimer = 0;
     for (const patch of this.firePatches) {
       this.disposeSmolderingPatch(patch);

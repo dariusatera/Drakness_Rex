@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { WorldBurnMask } from './burnMask';
 import {
   circleIntersectsCollider,
   circleOverlap,
@@ -525,4 +526,54 @@ test('expanded world bounds, solid building collision, airborne pass-over, and w
   registerDestruction(stats, 'buildings', 25);
   assert.equal(stats.buildings, 2);
   assert.equal(stats.total, 85);
+});
+
+test('WorldBurnMask stamps radial/cone burns, spreads strictly bounded embers, stops at roads/water, and resets cleanly', () => {
+  const mask = new WorldBurnMask(WORLD_HALF_EXTENT);
+  // Bake a thick grassy meadow everywhere except a dirt road at x in [4..8] and pond water at x < -10
+  mask.bakeFuel((wx) => {
+    if (wx < -10) return { fuel: 0, isWater: true };
+    if (wx >= 4 && wx <= 8) return { fuel: 0, isWater: false };
+    return { fuel: 0.96, isWater: false };
+  });
+
+  // Water cannot be burned
+  mask.stampBurn(-14, 0, 3.0, 1.0, 1.0);
+  assert.equal(mask.sampleAt(-14, 0).char, 0);
+  assert.equal(mask.sampleAt(-14, 0).heat, 0);
+
+  // Radial burn at (0, 0) ignites & creeps organically into adjacent tall grass, stopping at road & self-extinguishing
+  mask.stampBurn(0, 0, 2.2, 1.0, 0.95);
+  assert.ok(mask.sampleAt(0, 0).char > 0.9);
+  assert.ok(mask.sampleAt(0, 0).heat > 0.9);
+  assert.ok(mask.getActiveHeatCount() > 0);
+
+  let ignitedCount = 0;
+  for (let t = 0; t < 5.0; t += 1 / 30) {
+    mask.update(1 / 30, () => {
+      ignitedCount++;
+    });
+  }
+
+  // Heat must fully cool down within 5s while char persists
+  assert.equal(mask.getActiveHeatCount(), 0, 'all active grass heat should extinguish cleanly');
+  assert.ok(mask.sampleAt(0, 0).char > 0.9, 'persistent char must remain after cooling');
+  assert.ok(ignitedCount > 0, 'fire edge should gently ignite adjacent dense grass cells');
+  // Fire must NEVER cross the zero-fuel dirt road or run away across the map
+  assert.equal(mask.sampleAt(10, 0).char, 0, 'wildfire creep must stop cleanly at zero-fuel roads');
+  assert.equal(mask.sampleAt(-7, 0).char, 0, 'wildfire creep must self-extinguish within ~2.2u and never burn whole map');
+
+  // Sweeping cone stamp torches along +Z direction
+  mask.stampBurnCone(-5, 10, 0, 1, 9.0, 0.4, 1.0, 0.95);
+  assert.ok(mask.sampleAt(-5, 15).char > 0.85);
+  assert.equal(mask.sampleAt(-5, 5).char, 0);
+
+  // Reset clears R & G cleanly while keeping baked Channel B fuel intact
+  mask.reset();
+  assert.equal(mask.getActiveHeatCount(), 0);
+  assert.equal(mask.sampleAt(0, 0).char, 0);
+  assert.equal(mask.sampleAt(0, 0).heat, 0);
+  assert.ok(mask.sampleAt(0, 0).fuel > 0.9, 'reset must preserve baked grass fuel channel');
+  assert.equal(mask.sampleAt(6, 0).fuel, 0, 'reset must preserve zero-fuel road mask');
+  mask.dispose();
 });

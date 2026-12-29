@@ -26,6 +26,7 @@ import {
   BEAST_COLLISION_RADIUS,
   BEAST_LMB_HOLD_THRESHOLD,
   BEAST_SLAM_HOLD_THRESHOLD,
+  BEAST_SLAM_MAX_AIM_RANGE,
   BEAST_SLAM_STAGE2_CANCEL_TIME,
   BeastState,
   DestructionStats,
@@ -111,6 +112,13 @@ export class SmokeBeastEngine {
   private touchPressing = false;
   private touchHoldTime = 0;
   private touchBreathHeld = false;
+  private touchBreathAimX = 0;
+  private touchBreathAimY = 0;
+  private touchSlamPressing = false;
+  private touchSlamHoldTime = 0;
+  private touchSlamHeld = false;
+  private touchSlamAimX = 0;
+  private touchSlamAimY = 0;
   private hasCursorWorld = false;
   private cursorWorldX = 0;
   private cursorWorldZ = 0;
@@ -125,6 +133,7 @@ export class SmokeBeastEngine {
   private elapsed = 0;
   private lastTime = 0;
   private hudThrottle = 0;
+  private breathBurnStampTimer = 0;
   private frameId = 0;
   private disposed = false;
 
@@ -241,6 +250,9 @@ export class SmokeBeastEngine {
     this.scene.add(this.meteorForm.smokeMeteorGroup);
 
     this.vfx = new VfxSystem();
+    this.vfx.setGroundBurnCallback((x, z, r, heat, charAmt) => {
+      this.farm.burnMask.stampBurn(x, z, r, heat, charAmt);
+    });
     this.scene.add(this.vfx.root);
 
     this.sound = new SoundEngine();
@@ -394,6 +406,13 @@ export class SmokeBeastEngine {
     this.touchPressing = false;
     this.touchHoldTime = 0;
     this.touchBreathHeld = false;
+    this.touchBreathAimX = 0;
+    this.touchBreathAimY = 0;
+    this.touchSlamPressing = false;
+    this.touchSlamHoldTime = 0;
+    this.touchSlamHeld = false;
+    this.touchSlamAimX = 0;
+    this.touchSlamAimY = 0;
     this.input.breathHeld = false;
     this.input.breathReleased = false;
     this.input.slamHeld = false;
@@ -418,6 +437,84 @@ export class SmokeBeastEngine {
     this.input.moveAxisY = axisY;
     this.input.sprint = this.kbSprint || sprint;
 
+    if (
+      Math.hypot(axisX, axisY) > 0.08 &&
+      Math.hypot(this.touchBreathAimX, this.touchBreathAimY) <= 0.08
+    ) {
+      const aimWorld = screenInputToIsoWorld(axisX, axisY);
+      if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
+        this.input.cursorAimX = aimWorld.x;
+        this.input.cursorAimZ = aimWorld.z;
+      }
+    }
+  }
+
+  /**
+   * Tap (< 0.20s) -> Ferocious Bite (supports flick-aim);
+   * Hold (>= 0.20s) + Drag -> charge & steer Black Flame Breath 360°, release to fire!
+   */
+  public setTouchBreathHold(held: boolean): void {
+    this.sound.unlock();
+    this.setInputDevice('touch');
+    if (this.phase !== 'playing') {
+      this.touchPressing = false;
+      this.touchHoldTime = 0;
+      this.touchBreathHeld = false;
+      this.touchBreathAimX = 0;
+      this.touchBreathAimY = 0;
+      this.input.breathHeld = false;
+      this.input.breathReleased = false;
+      return;
+    }
+
+    if (held) {
+      this.touchPressing = true;
+      this.touchHoldTime = 0;
+      this.touchBreathHeld = false;
+      this.touchBreathAimX = 0;
+      this.touchBreathAimY = 0;
+      if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.08) {
+        const aimWorld = screenInputToIsoWorld(this.touchMoveX, this.touchMoveY);
+        if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
+          this.input.cursorAimX = aimWorld.x;
+          this.input.cursorAimZ = aimWorld.z;
+        }
+      }
+    } else if (this.touchPressing) {
+      const wasPromoted = this.touchBreathHeld;
+      const aimX = this.touchBreathAimX;
+      const aimY = this.touchBreathAimY;
+      this.touchPressing = false;
+      this.touchHoldTime = 0;
+      this.touchBreathHeld = false;
+      this.touchBreathAimX = 0;
+      this.touchBreathAimY = 0;
+      if (!wasPromoted) {
+        // Quick tap on mobile -> Ferocious Bite (aimed toward drag direction if flicked!)
+        if (Math.hypot(aimX, aimY) > 0.08) {
+          const aimWorld = screenInputToIsoWorld(aimX, aimY);
+          if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
+            this.input.aimDirX = aimWorld.x;
+            this.input.aimDirZ = aimWorld.z;
+          }
+        }
+        this.input.biteBuffered = INPUT_BUFFER_WINDOW;
+      } else {
+        this.input.breathHeld = this.lmbHeld || this.gpBreathHeld;
+        if (!this.input.breathHeld) {
+          this.input.breathReleased = true;
+        }
+      }
+    }
+  }
+
+  /**
+   * Steers Black Flame Breath charge & Ferocious Bite aim 360° while dragging the right thumb.
+   */
+  public setTouchBreathAim(axisX: number, axisY: number): void {
+    this.touchBreathAimX = axisX;
+    this.touchBreathAimY = axisY;
+    if (this.phase !== 'playing') return;
     if (Math.hypot(axisX, axisY) > 0.08) {
       const aimWorld = screenInputToIsoWorld(axisX, axisY);
       if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
@@ -428,46 +525,100 @@ export class SmokeBeastEngine {
   }
 
   /**
-   * Tap (< 0.20s) -> Ferocious Bite; Hold (>= 0.20s) -> charge Black Flame Breath, release to fire.
+   * Releases a drag-aimed Android Smoke Slash or Comet Dash in the exact dragged 360° direction
+   * (or falls back to left-stick / facing direction on a quick tap).
    */
-  public setTouchBreathHold(held: boolean): void {
+  public triggerTouchAimedSkill(skill: 'slash' | 'dash', axisX: number, axisY: number): void {
+    this.sound.unlock();
+    this.setInputDevice('touch');
+    if (this.phase !== 'playing') return;
+
+    if (Math.hypot(axisX, axisY) > 0.08) {
+      const aimWorld = screenInputToIsoWorld(axisX, axisY);
+      if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
+        this.input.aimDirX = aimWorld.x;
+        this.input.aimDirZ = aimWorld.z;
+      }
+    } else if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.08) {
+      const aimWorld = screenInputToIsoWorld(this.touchMoveX, this.touchMoveY);
+      if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
+        this.input.aimDirX = aimWorld.x;
+        this.input.aimDirZ = aimWorld.z;
+      }
+    } else {
+      this.input.aimDirX = null;
+      this.input.aimDirZ = null;
+    }
+
+    if (skill === 'slash') {
+      this.input.slashBuffered = INPUT_BUFFER_WINDOW;
+    } else {
+      this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+    }
+  }
+
+  /**
+   * Android Meteor Slam:
+   * - Quick Tap (< 0.25s) -> Stage 1 Dark Smoke Slam immediately.
+   * - Hold (>= 0.25s) -> Meteor Charge Stage 2; drag thumb on button to aim landing reticle, release to unleash!
+   */
+  public setTouchSlamHold(held: boolean): void {
     this.sound.unlock();
     this.setInputDevice('touch');
     if (this.phase !== 'playing') {
-      this.touchPressing = false;
-      this.touchHoldTime = 0;
-      this.touchBreathHeld = false;
-      this.input.breathHeld = false;
-      this.input.breathReleased = false;
+      this.touchSlamPressing = false;
+      this.touchSlamHoldTime = 0;
+      this.touchSlamHeld = false;
+      this.touchSlamAimX = 0;
+      this.touchSlamAimY = 0;
+      this.input.slamHeld = this.spaceHeld;
+      this.input.slamReleased = false;
       return;
     }
 
     if (held) {
-      this.touchPressing = true;
-      this.touchHoldTime = 0;
-      this.touchBreathHeld = false;
-      if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.08) {
-        const aimWorld = screenInputToIsoWorld(this.touchMoveX, this.touchMoveY);
-        if (Math.hypot(aimWorld.x, aimWorld.z) > 0.01) {
-          this.input.cursorAimX = aimWorld.x;
-          this.input.cursorAimZ = aimWorld.z;
-        }
+      const recoverCancelReady =
+        this.beastState.action === 'leap_recover' &&
+        (this.beastState.slamStage === 2
+          ? this.beastState.actionTimer >= BEAST_SLAM_STAGE2_CANCEL_TIME
+          : this.beastState.actionTimer >= this.beastState.actionDuration * 0.55);
+      const canStartSlam =
+        this.beastState.cooldowns.slam <= 0 &&
+        (this.beastState.action === 'idle' ||
+          this.beastState.action === 'walk' ||
+          this.beastState.action === 'run' ||
+          recoverCancelReady);
+      if (canStartSlam) {
+        this.touchSlamPressing = true;
+        this.touchSlamHoldTime = 0;
+        this.touchSlamHeld = false;
+        this.touchSlamAimX = 0;
+        this.touchSlamAimY = 0;
       }
-    } else if (this.touchPressing) {
-      const wasPromoted = this.touchBreathHeld;
-      this.touchPressing = false;
-      this.touchHoldTime = 0;
-      this.touchBreathHeld = false;
-      if (!wasPromoted) {
-        // Quick tap on mobile -> Ferocious Bite immediately!
-        this.input.biteBuffered = INPUT_BUFFER_WINDOW;
+    } else if (this.touchSlamPressing) {
+      const wasCharging = this.touchSlamHeld;
+      this.touchSlamPressing = false;
+      this.touchSlamHoldTime = 0;
+      this.touchSlamHeld = false;
+      if (!wasCharging) {
+        // Quick tap (< 0.25s) -> Stage 1 Dark Smoke Slam immediately!
+        this.input.slamBuffered = INPUT_BUFFER_WINDOW;
       } else {
-        this.input.breathHeld = this.lmbHeld || this.gpBreathHeld;
-        if (!this.input.breathHeld) {
-          this.input.breathReleased = true;
+        this.input.slamHeld = this.spaceHeld;
+        if (!this.input.slamHeld) {
+          this.input.slamReleased = true;
         }
       }
     }
+  }
+
+  /**
+   * Steers the 3D ground landing reticle while holding & dragging the Android SLAM button.
+   * axisX / axisY are screen-space normalized [-1..1] (right = +X, up = +Y).
+   */
+  public setTouchSlamAim(axisX: number, axisY: number): void {
+    this.touchSlamAimX = axisX;
+    this.touchSlamAimY = axisY;
   }
 
   private handleKeyDown = (e: KeyboardEvent): void => {
@@ -803,6 +954,13 @@ export class SmokeBeastEngine {
           ev.dirX,
           ev.dirZ,
         );
+        this.farm.burnMask.stampBurn(
+          ev.x,
+          ev.z,
+          Math.max(ev.halfW, ev.halfD) + 2.2,
+          0.95,
+          0.95,
+        );
         this.beastState.trauma = Math.min(1, this.beastState.trauma + (ev.tier === 3 ? 0.82 : 0.55));
         this.bumpCombo(ev.tier === 3 ? 8 : 4);
       },
@@ -962,7 +1120,7 @@ export class SmokeBeastEngine {
         }
       }
 
-      // Promote Space hold >= 0.25s into Meteor Charge State seamlessly
+      // Promote Space / Touch SLAM hold >= 0.25s into Meteor Charge State seamlessly
       if (this.spacePressing && !this.spaceHeld) {
         this.spaceHoldTime += dt;
         if (this.spaceHoldTime >= BEAST_SLAM_HOLD_THRESHOLD) {
@@ -971,13 +1129,39 @@ export class SmokeBeastEngine {
           this.input.slamReleased = false;
         }
       }
+      if (this.touchSlamPressing && !this.touchSlamHeld) {
+        this.touchSlamHoldTime += dt;
+        if (this.touchSlamHoldTime >= BEAST_SLAM_HOLD_THRESHOLD) {
+          this.touchSlamHeld = true;
+          this.input.slamHeld = true;
+          this.input.slamReleased = false;
+        }
+      }
 
-      // Keep cursor aiming synced for Bite, Black Flame charge/fire sweep, & Meteor Charge ground reticle
+      // Keep cursor / Android drag-pad aiming synced for Bite, Black Flame sweep, & Meteor Charge ground reticle
       if (this.inputDevice === 'keyboard' && this.hasCursorWorld) {
         this.input.cursorAimX = this.cursorWorldX - this.beastState.x;
         this.input.cursorAimZ = this.cursorWorldZ - this.beastState.z;
         this.input.slamTargetX = this.cursorWorldX;
         this.input.slamTargetZ = this.cursorWorldZ;
+      } else if (this.inputDevice === 'touch') {
+        const dragMag = Math.min(1, Math.hypot(this.touchSlamAimX, this.touchSlamAimY));
+        if (dragMag > 0.08) {
+          const isoAim = screenInputToIsoWorld(this.touchSlamAimX, this.touchSlamAimY);
+          const aimDist = 4.0 + dragMag * (BEAST_SLAM_MAX_AIM_RANGE - 4.0);
+          this.input.slamTargetX = this.beastState.x + isoAim.x * aimDist;
+          this.input.slamTargetZ = this.beastState.z + isoAim.z * aimDist;
+        } else if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.12) {
+          // If player holds SLAM without dragging right thumb, gently aim along left stick direction
+          const stickMag = Math.min(1, Math.hypot(this.touchMoveX, this.touchMoveY));
+          const isoMove = screenInputToIsoWorld(this.touchMoveX, this.touchMoveY);
+          const aimDist = 6.5 + stickMag * 7.5;
+          this.input.slamTargetX = this.beastState.x + isoMove.x * aimDist;
+          this.input.slamTargetZ = this.beastState.z + isoMove.z * aimDist;
+        } else {
+          this.input.slamTargetX = null;
+          this.input.slamTargetZ = null;
+        }
       } else {
         this.input.slamTargetX = null;
         this.input.slamTargetZ = null;
@@ -1000,6 +1184,7 @@ export class SmokeBeastEngine {
         // Tight forward melee hitbox (~3.2u ahead of snout/beast, radius 2.2)
         const biteHitX = _mouthPos.x + dirX * 1.4;
         const biteHitZ = _mouthPos.z + dirZ * 1.4;
+        this.farm.burnMask.stampBurn(biteHitX, biteHitZ, 1.4, 0.6, 0.55);
         const biteHitCallbacks = {
           ...hitCallbacks,
           onPoleSnap: (px: number, py: number, pz: number) => {
@@ -1101,11 +1286,13 @@ export class SmokeBeastEngine {
           // Stage 2 Wave 1 — Blazing Core Starburst (radius 1.15x Stage 1, 5+ dmg instant demolition!)
           this.sound.playStage2ImpactWave1();
           this.vfx.spawnMeteorCrater(x, z, 2);
+          this.farm.burnMask.stampBurn(x, z, 7.2, 1.0, 1.0);
           this.farm.applyDestructionArea(x, z, 6.2 * 1.15, 0, 0, this.destruction, hitCallbacks, 5, 0);
         } else {
           // Stage 1 — Crisp Dark Smoke Slam (radius 6.2, 3 dmg = instant Tier 2 demolition!)
           this.sound.playMeteorSlam();
           this.vfx.spawnMeteorCrater(x, z, 1);
+          this.farm.burnMask.stampBurn(x, z, 5.5, 0.65, 0.9);
           this.farm.applyDestructionArea(x, z, 6.2, 0, 0, this.destruction, hitCallbacks, 3, 0);
         }
         // If T-Rex landed on a Tier 3 landmark that survived Stage 1, slide cleanly outside its intact footprint
@@ -1130,6 +1317,7 @@ export class SmokeBeastEngine {
         this.rumble('slam');
         this.meteorForm.onSlamAftershock(x, z);
         this.vfx.spawnMeteorAftershock(x, z);
+        this.farm.burnMask.stampBurn(x, z, 10.6, 0.85, 0.85);
         this.farm.applyDestructionArea(x, z, 6.2 * 1.7, 0, 0, this.destruction, hitCallbacks, 5, 0);
       }
 
@@ -1152,6 +1340,7 @@ export class SmokeBeastEngine {
         this.sound.playSmokeSlash();
         this.rumble('slash');
         this.vfx.spawnSmokeSlashWaves(x, z, dirX, dirZ);
+        this.farm.burnMask.stampBurn(x + dirX * 1.6, z + dirZ * 1.6, 1.8, 0.85, 0.75);
         this.farm.applyDestructionArea(
           x + dirX * 2.2,
           z + dirZ * 2.2,
@@ -1173,6 +1362,7 @@ export class SmokeBeastEngine {
       if (events.dashTrenchPoint) {
         const { x, z, dirX, dirZ } = events.dashTrenchPoint;
         this.vfx.spawnDashTrenchSegment(x, z, dirX, dirZ);
+        this.farm.burnMask.stampBurn(x, z, 2.2, 0.9, 0.85);
         this.farm.applyDestructionArea(
           this.beastState.x + dirX * 1.6,
           this.beastState.z + dirZ * 1.6,
@@ -1276,6 +1466,24 @@ export class SmokeBeastEngine {
         1,
         power >= 0.85 ? 0.24 : 0.32,
       );
+
+      // Continuously torch a sweeping fiery blackened swath across meadow grass along the flame cone
+      this.breathBurnStampTimer -= dt;
+      if (this.breathBurnStampTimer <= 0) {
+        this.breathBurnStampTimer = 0.045;
+        this.farm.burnMask.stampBurnCone(
+          _mouthPos.x,
+          _mouthPos.z,
+          dirX,
+          dirZ,
+          beamLen,
+          halfAngle,
+          1.0,
+          0.95,
+        );
+      }
+    } else {
+      this.breathBurnStampTimer = 0;
     }
 
     // Living dark smoky wind ambient bed scaled by action intensity (silent on title/pause/mute)
@@ -1319,9 +1527,16 @@ export class SmokeBeastEngine {
         this.vfx.spawnBuildingToppleSlamVfx(ev.x, ev.z, ev.material, ev.debrisColors);
         this.beastState.trauma = Math.min(1, this.beastState.trauma + 0.45);
       },
+      this.beastState.x,
+      this.beastState.y,
+      this.beastState.z,
+      (gx, gz) => {
+        this.vfx.emitGrassIgniteWisp(gx, gz);
+      },
     );
 
     this.vfx.update(dt, this.elapsed, (wx, wz, dx, dz) => {
+      this.farm.burnMask.stampBurn(wx, wz, 1.8, 0.85, 0.75);
       this.farm.applyDestructionArea(wx, wz, 1.85, dx, dz, this.destruction, hitCallbacks, 1, 0.24);
     });
 
@@ -1478,6 +1693,7 @@ export class SmokeBeastEngine {
     this.renderer.domElement.removeEventListener('dragstart', this.handleDragStart);
     this.renderer.domElement.removeEventListener('contextmenu', this.handleContextMenu);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.farm.dispose();
     this.beastRig.dispose();
     this.meteorForm.dispose();
     this.vfx.dispose();

@@ -1,5 +1,21 @@
 import * as THREE from 'three';
-import { createCorrugatedMetalTexture, createFarmGroundTexture } from './shaders';
+import { WorldBurnMask } from './burnMask';
+import {
+  FarmAssetKey,
+  FarmAssetLibrary,
+  FitAssetOptions,
+  InstancedGlbBatch,
+  TintableMaterialEntry,
+} from './farmAssets';
+import {
+  createCorrugatedMetalTexture,
+  createFarmGroundMaterial,
+  createFarmGroundTexture,
+  createLushGrassMaterial,
+  createLushWildflowerMaterial,
+  FarmGroundBurnUniforms,
+  LushGrassUniforms,
+} from './shaders';
 import {
   circleIntersectsCollider,
   circleOverlap,
@@ -12,6 +28,7 @@ import {
   StructureCollider,
   StructureCollapseStyle,
   StructureMaterial,
+  WORLD_HALF_EXTENT,
 } from './types';
 
 export interface UtilityPole {
@@ -55,7 +72,7 @@ export interface FenceSegment {
   color: number;
 }
 
-type CropKind = 'wheat' | 'corn' | 'cabbage';
+type CropKind = 'rice' | 'wheat' | 'corn' | 'cabbage';
 
 export interface CropInstance {
   kind: CropKind;
@@ -71,6 +88,7 @@ export interface CropInstance {
 export interface FarmTree {
   id: string;
   group: THREE.Group;
+  visualGroup: THREE.Group;
   x: number;
   z: number;
   radius: number;
@@ -79,16 +97,19 @@ export interface FarmTree {
   shakePhase: number;
   smokeClingTimer: number;
   hasBeenHit: boolean;
+  assetKey: FarmAssetKey;
 }
 
 export interface DestructibleProp {
   id: string;
   group: THREE.Group;
+  visualGroup: THREE.Group;
   x: number;
   z: number;
   radius: number;
   destroyed: boolean;
   color: number;
+  assetSwap?: { key: FarmAssetKey; fit: FitAssetOptions };
 }
 
 export interface BuildingDamageEvent {
@@ -117,9 +138,11 @@ export interface DestructibleBuilding extends StructureCollider {
   maxHp: number;
   group: THREE.Group;
   pivot: THREE.Group;
+  visualGroup: THREE.Group;
   rubbleGroup: THREE.Group;
-  tintableMaterials: Array<{ mat: THREE.MeshLambertMaterial; baseColor: THREE.Color }>;
+  tintableMaterials: TintableMaterialEntry[];
   debrisColors: number[];
+  assetSwap?: { key: FarmAssetKey; fit: FitAssetOptions };
   damageCooldown: number;
   hitShakeTimer: number;
   dentSignX: number;
@@ -164,13 +187,27 @@ export class FarmWorld {
   public readonly trees: FarmTree[] = [];
   public readonly props: DestructibleProp[] = [];
   public readonly buildings: DestructibleBuilding[] = [];
+  public readonly burnMask = new WorldBurnMask(WORLD_HALF_EXTENT);
 
   private readonly crops: CropInstance[] = [];
+  private riceMesh!: THREE.InstancedMesh;
   private wheatMesh!: THREE.InstancedMesh;
   private cornMesh!: THREE.InstancedMesh;
   private cabbageMesh!: THREE.InstancedMesh;
   private flowerMesh!: THREE.InstancedMesh;
   private grassTuftMesh!: THREE.InstancedMesh;
+  private grassUniforms!: LushGrassUniforms;
+  private grassMat!: THREE.Material;
+  private flowerMat!: THREE.Material;
+  private groundTex!: THREE.CanvasTexture;
+  private groundMat!: THREE.MeshLambertMaterial;
+  private groundBurnUniforms!: FarmGroundBurnUniforms;
+
+  // Upgraded instanced 3D GLB batches for real rice paddies, wheat, corn & cabbages
+  private riceGlbBatch: InstancedGlbBatch | null = null;
+  private wheatGlbBatch: InstancedGlbBatch | null = null;
+  private cornGlbBatch: InstancedGlbBatch | null = null;
+  private cabbageGlbBatch: InstancedGlbBatch | null = null;
 
   // Instanced fence/guardrail/stone-wall batches (locked 60 FPS!)
   private woodFencePostMesh!: THREE.InstancedMesh;
@@ -182,6 +219,8 @@ export class FarmWorld {
 
   private readonly poleMap = new Map<string, UtilityPole>();
   private readonly wireSegments = 10;
+  private readonly assetLibrary = new FarmAssetLibrary();
+  private disposed = false;
 
   // Shared corrugated textures reused cleanly across cloned building materials
   private readonly barnWallTex: THREE.CanvasTexture;
@@ -208,10 +247,11 @@ export class FarmWorld {
     this.buildUtilityPolesAndPowerLines();
     this.buildFencesAndWalls();
     this.buildCrops();
-    this.buildWildflowersAndGrass();
     this.buildTreesAndOrchard();
+    this.buildWildflowersAndGrass();
     this.buildBorderTreelineAndHedgerows();
     this.buildFarmProps();
+    this.loadAndSwapGlbVisuals();
   }
 
   public getTotalBuildingCount(): number {
@@ -219,14 +259,17 @@ export class FarmWorld {
   }
 
   private buildGround(): void {
-    const groundTex = createFarmGroundTexture();
+    this.groundTex = createFarmGroundTexture();
     const groundGeo = new THREE.PlaneGeometry(160, 160);
     groundGeo.rotateX(-Math.PI / 2);
-    const groundMat = new THREE.MeshLambertMaterial({
-      map: groundTex,
-      color: 0xffffff,
-    });
-    const ground = new THREE.Mesh(groundGeo, groundMat);
+    const groundBundle = createFarmGroundMaterial(
+      this.groundTex,
+      this.burnMask.texture,
+      WORLD_HALF_EXTENT,
+    );
+    this.groundMat = groundBundle.material;
+    this.groundBurnUniforms = groundBundle.uniforms;
+    const ground = new THREE.Mesh(groundGeo, this.groundMat);
     ground.receiveShadow = true;
     ground.position.y = 0;
     this.root.add(ground);
@@ -259,21 +302,24 @@ export class FarmWorld {
       const grp = new THREE.Group();
       grp.position.set(dx, 0, dz);
       grp.rotation.y = -0.35;
+      const visualGroup = new THREE.Group();
+      grp.add(visualGroup);
       const deck = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.22, 2.3), dockWood);
       deck.position.y = 0.36;
       deck.castShadow = true;
       deck.receiveShadow = true;
-      grp.add(deck);
+      visualGroup.add(deck);
       for (const pz of [-0.95, 0.95]) {
         const post = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 0.85, 6), postWood);
         post.position.set(0.65, 0.42, pz);
         post.castShadow = true;
-        grp.add(post);
+        visualGroup.add(post);
       }
       this.root.add(grp);
       this.props.push({
         id: `dock_seg_${idx}`,
         group: grp,
+        visualGroup,
         x: dx,
         z: dz,
         radius: 1.15,
@@ -327,6 +373,9 @@ export class FarmWorld {
     height: number;
     baseYaw?: number;
     debrisColors: number[];
+    shadowW?: number;
+    shadowD?: number;
+    assetSwap?: { key: FarmAssetKey; fit: FitAssetOptions };
     buildPivot: (
       pivot: THREE.Group,
       makeMat: (params: THREE.MeshLambertMaterialParameters) => THREE.MeshLambertMaterial,
@@ -341,14 +390,25 @@ export class FarmWorld {
     pivot.rotation.y = baseYaw;
     group.add(pivot);
 
-    const tintableMaterials: Array<{ mat: THREE.MeshLambertMaterial; baseColor: THREE.Color }> = [];
+    // Persistent grounded contact shadow stays intact across in-place GLB mesh swap
+    this.addBuildingShadow(
+      pivot,
+      cfg.shadowW ?? cfg.halfW * 2.15,
+      cfg.shadowD ?? cfg.halfD * 2.15,
+    );
+
+    // Isolated visual container swapped in-place once cached .glb loads (procedural acts as instant fallback!)
+    const visualGroup = new THREE.Group();
+    pivot.add(visualGroup);
+
+    const tintableMaterials: TintableMaterialEntry[] = [];
     const makeMat = (params: THREE.MeshLambertMaterialParameters) => {
       const mat = new THREE.MeshLambertMaterial(params);
       tintableMaterials.push({ mat, baseColor: mat.color.clone() });
       return mat;
     };
 
-    const extra = cfg.buildPivot(pivot, makeMat) ?? {};
+    const extra = cfg.buildPivot(visualGroup, makeMat) ?? {};
 
     // Pre-built flat walkable charred rubble pile (zero per-collapse geometry allocation!)
     const rubbleGroup = this.createCharredRubblePile(
@@ -379,9 +439,11 @@ export class FarmWorld {
       solid: true,
       group,
       pivot,
+      visualGroup,
       rubbleGroup,
       tintableMaterials,
       debrisColors: cfg.debrisColors,
+      assetSwap: cfg.assetSwap,
       damageCooldown: 0,
       hitShakeTimer: 0,
       dentSignX: (this.buildings.length % 2 === 0 ? 1 : -1),
@@ -508,10 +570,20 @@ export class FarmWorld {
       halfW: 7.2,
       halfD: 4.5,
       height: 8.6,
+      shadowW: 15.6,
+      shadowD: 10.2,
       debrisColors: [0xa83e34, 0x697b86, 0xefe7d5, 0x5c3e2a],
+      assetSwap: {
+        key: 'barn',
+        fit: {
+          targetW: 13.8,
+          targetH: 8.8,
+          targetD: 8.8,
+          fitMode: 'footprint',
+          brightnessLift: 1.16,
+        },
+      },
       buildPivot: (pivot, makeMat) => {
-        this.addBuildingShadow(pivot, 15.6, 10.2);
-
         const wallMat = makeMat({ map: this.barnWallTex, color: 0xffffff });
         const roofMat = makeMat({ map: this.roofMetalTex, color: 0xffffff });
         const trimMat = makeMat({ color: 0xf0e8d6 }); // Crisp cream barn trim
@@ -602,7 +674,15 @@ export class FarmWorld {
     });
 
     // 2 & 3. Twin Metallic Silver Grain Silos (Tier 2 — 3 HP each, topple!)
-    const buildSilo = (id: string, name: string, x: number, z: number, radius: number, h: number) => {
+    const buildSilo = (
+      id: string,
+      name: string,
+      x: number,
+      z: number,
+      radius: number,
+      h: number,
+      assetKey: 'silo' | 'silo_house',
+    ) => {
       this.registerBuilding({
         id,
         name,
@@ -614,9 +694,21 @@ export class FarmWorld {
         halfW: radius + 0.2,
         halfD: radius + 0.2,
         height: h + 1.8,
+        shadowW: radius * 2.5,
+        shadowD: radius * 2.5,
         debrisColors: [0xa6b5bd, 0x7c8c95, 0x455159, 0xc7d2d8],
+        assetSwap: {
+          key: assetKey,
+          fit: {
+            targetW: (radius + 0.25) * 2.15,
+            targetH: h + 1.9,
+            targetD: (radius + 0.2) * 2.05,
+            fitMode: 'uniform',
+            isMetal: true,
+            brightnessLift: 1.14,
+          },
+        },
         buildPivot: (pivot, makeMat) => {
-          this.addBuildingShadow(pivot, radius * 2.5, radius * 2.5);
           const siloMat = makeMat({ map: this.siloMetalTex, color: 0xffffff });
           const roofMat = makeMat({ map: this.roofMetalTex, color: 0xc2cfd6 });
           const bandMat = makeMat({ color: 0x445059 });
@@ -647,10 +739,10 @@ export class FarmWorld {
         },
       });
     };
-    buildSilo('silo_1', 'Grain Silo North', -11.8, -24.5, 2.15, 7.8);
-    buildSilo('silo_2', 'Grain Silo East', -7.4, -22.2, 1.85, 6.4);
+    buildSilo('silo_1', 'Grain Silo North', -11.8, -24.5, 2.15, 7.8, 'silo');
+    buildSilo('silo_2', 'Grain Silo East', -7.4, -22.2, 1.85, 6.4, 'silo_house');
 
-    // 4. Wooden Windmill (Tier 3 — 5 HP, topple!, animated rotating sails!)
+    // 4. Wooden Windmill (Tier 3 — 5 HP, topple!)
     this.registerBuilding({
       id: 'windmill_main',
       name: 'Farm Windmill',
@@ -663,9 +755,20 @@ export class FarmWorld {
       halfD: 2.8,
       height: 11.2,
       baseYaw: 0.45,
+      shadowW: 6.4,
+      shadowD: 6.4,
       debrisColors: [0xa67c52, 0x7c5838, 0xf2ead5, 0x5c6d75],
+      assetSwap: {
+        key: 'windmill',
+        fit: {
+          targetW: 6.2,
+          targetH: 11.2,
+          targetD: 5.8,
+          fitMode: 'uniform',
+          brightnessLift: 1.14,
+        },
+      },
       buildPivot: (pivot, makeMat) => {
-        this.addBuildingShadow(pivot, 6.4, 6.4);
         const stoneMat = makeMat({ color: 0x8f8b83 });
         const timberMat = makeMat({ color: 0x9b7049 });
         const darkTimberMat = makeMat({ color: 0x6e4b2e });
@@ -742,9 +845,21 @@ export class FarmWorld {
       halfW: 2.4,
       halfD: 2.4,
       height: 8.8,
+      shadowW: 5.2,
+      shadowD: 5.2,
       debrisColors: [0x8c6340, 0x65452a, 0x6e808a, 0x94bfd4],
+      assetSwap: {
+        key: 'water_tower',
+        fit: {
+          targetW: 4.6,
+          targetH: 9.2,
+          targetD: 4.6,
+          fitMode: 'uniform',
+          isMetal: true,
+          brightnessLift: 1.06,
+        },
+      },
       buildPivot: (pivot, makeMat) => {
-        this.addBuildingShadow(pivot, 5.2, 5.2);
         const legMat = makeMat({ color: 0x704e32 });
         const barrelMat = makeMat({ color: 0x9c724c });
         const hoopMat = makeMat({ color: 0x3b444c });
@@ -803,9 +918,10 @@ export class FarmWorld {
       halfD: 1.7,
       height: 2.8,
       baseYaw: 0.14,
+      shadowW: 5.4,
+      shadowD: 3.4,
       debrisColors: [0xdcb452, 0x9b7044, 0x3b4047, 0xe8c96e],
       buildPivot: (pivot, makeMat) => {
-        this.addBuildingShadow(pivot, 5.4, 3.4);
         const bedMat = makeMat({ color: 0x8f663e });
         const frameMat = makeMat({ color: 0x3c4148 });
         const hayMat = makeMat({ color: 0xddb655 });
@@ -863,6 +979,7 @@ export class FarmWorld {
     yaw: number,
     bodyHex: number,
     darkHex: number,
+    glbTintHex?: number,
   ): void {
     this.registerBuilding({
       id,
@@ -876,9 +993,22 @@ export class FarmWorld {
       halfD: 2.1,
       height: 3.3,
       baseYaw: yaw,
+      shadowW: 4.4,
+      shadowD: 4.4,
       debrisColors: [bodyHex, 0x3b3f45, 0x9ec4d6, 0xd9cbb3],
+      assetSwap: {
+        key: 'tractor',
+        fit: {
+          targetW: 3.6,
+          targetH: 3.4,
+          targetD: 4.3,
+          fitMode: 'uniform',
+          isMetal: true,
+          tintHex: glbTintHex,
+          brightnessLift: 1.06,
+        },
+      },
       buildPivot: (pivot, makeMat) => {
-        this.addBuildingShadow(pivot, 4.4, 4.4);
         const bodyMat = makeMat({ color: bodyHex });
         const darkBodyMat = makeMat({ color: darkHex });
         const chassisMat = makeMat({ color: 0x3b3f45 });
@@ -971,9 +1101,10 @@ export class FarmWorld {
         halfD: d * 0.52,
         height: 4.5,
         baseYaw: yaw,
+        shadowW: w + 1.0,
+        shadowD: d + 1.0,
         debrisColors: [0xc5eef2, 0x9dd8e2, 0x5c7f85, 0xe8f9fb],
         buildPivot: (pivot, makeMat) => {
-          this.addBuildingShadow(pivot, w + 1.0, d + 1.0);
           const baseWallMat = makeMat({ map: this.ghFrameTex, color: 0xffffff });
           const frameMat = makeMat({ color: 0x5a7b82 }); // Weathered pastel-teal/blue-grey metal frame
           const glassMat = makeMat({
@@ -1065,9 +1196,20 @@ export class FarmWorld {
       halfW: 2.5,
       halfD: 2.1,
       height: 4.1,
+      shadowW: 5.6,
+      shadowD: 4.8,
       debrisColors: [0xd9d2b8, 0x5c807c, 0x8a6440, 0xf28bb0],
+      assetSwap: {
+        key: 'garden_shed',
+        fit: {
+          targetW: 5.0,
+          targetH: 3.6,
+          targetD: 4.0,
+          fitMode: 'uniform',
+          brightnessLift: 1.0,
+        },
+      },
       buildPivot: (pivot, makeMat) => {
-        this.addBuildingShadow(pivot, 5.6, 4.8);
         const wallMat = makeMat({ color: 0xd9d3bc });
         const roofMat = makeMat({ color: 0x577b79 });
         const doorMat = makeMat({ color: 0x8d6744 });
@@ -1117,9 +1259,20 @@ export class FarmWorld {
       halfD: 2.2,
       height: 3.9,
       baseYaw: -0.15,
+      shadowW: 5.8,
+      shadowD: 5.0,
       debrisColors: [0x9c734b, 0x6a7a82, 0x765334, 0xd8b159],
+      assetSwap: {
+        key: 'open_barn',
+        fit: {
+          targetW: 5.2,
+          targetH: 4.3,
+          targetD: 4.4,
+          fitMode: 'footprint',
+          brightnessLift: 1.15,
+        },
+      },
       buildPivot: (pivot, makeMat) => {
-        this.addBuildingShadow(pivot, 5.8, 5.0);
         const woodMat = makeMat({ color: 0x9b734b });
         const trimMat = makeMat({ color: 0x6e4e31 });
         const roofMat = makeMat({ map: this.roofMetalTex, color: 0xd9e0e3 });
@@ -1151,7 +1304,7 @@ export class FarmWorld {
     });
 
     // Second countryside tractor parked beside south wheat field
-    this.buildTractorBuilding('tractor_south', 'Orchard Tractor', 6.5, 29.5, -0.85, 0x3b869e, 0x2b6478);
+    this.buildTractorBuilding('tractor_south', 'Orchard Tractor', 6.5, 29.5, -0.85, 0x3b869e, 0x2b6478, 0x9ad8eb);
   }
 
   // =========================================================================
@@ -1170,9 +1323,20 @@ export class FarmWorld {
       halfW: 5.1,
       halfD: 4.0,
       height: 6.8,
+      shadowW: 11.4,
+      shadowD: 9.0,
       debrisColors: [0xebe0c7, 0xc86b4c, 0x8a613f, 0xf7e396],
+      assetSwap: {
+        key: 'farmhouse',
+        fit: {
+          targetW: 10.2,
+          targetH: 7.4,
+          targetD: 8.2,
+          fitMode: 'uniform',
+          brightnessLift: 1.0,
+        },
+      },
       buildPivot: (pivot, makeMat) => {
-        this.addBuildingShadow(pivot, 11.4, 9.0);
         const wallMat = makeMat({ color: 0xeee4cc }); // Warm pastel butter-cream stucco
         const beamMat = makeMat({ color: 0x7c5839 });
         const roofMat = makeMat({ color: 0xc96949 }); // Warm terracotta-peach tile roof
@@ -1265,9 +1429,20 @@ export class FarmWorld {
       halfD: 1.8,
       height: 3.3,
       baseYaw: 0.12,
+      shadowW: 5.2,
+      shadowD: 4.0,
       debrisColors: [0xa67a4b, 0xd8574b, 0xf6edd9, 0x7cb342],
+      assetSwap: {
+        key: 'farm_stand',
+        fit: {
+          targetW: 4.6,
+          targetH: 3.6,
+          targetD: 3.4,
+          fitMode: 'footprint',
+          brightnessLift: 1.24,
+        },
+      },
       buildPivot: (pivot, makeMat) => {
-        this.addBuildingShadow(pivot, 5.2, 4.0);
         const woodMat = makeMat({ color: 0xa67a4b });
         const postMat = makeMat({ color: 0x7a5735 });
         const redStripe = makeMat({ color: 0xd95648 });
@@ -1334,9 +1509,22 @@ export class FarmWorld {
       halfD: 1.6,
       height: 2.5,
       baseYaw: 0.22,
+      shadowW: 5.2,
+      shadowD: 3.2,
       debrisColors: [0x589aa6, 0x3f7882, 0x9c7249, 0xa8d4e0],
+      assetSwap: {
+        key: 'pickup_truck',
+        fit: {
+          targetW: 5.0,
+          targetH: 2.6,
+          targetD: 3.1,
+          fitMode: 'uniform',
+          yawOffset: Math.PI / 2,
+          isMetal: true,
+          brightnessLift: 1.04,
+        },
+      },
       buildPivot: (pivot, makeMat) => {
-        this.addBuildingShadow(pivot, 5.2, 3.2);
         const paintMat = makeMat({ color: 0x5c9ea9 }); // Pastel teal truck body
         const bedWoodMat = makeMat({ color: 0x966e46 });
         const glassMat = makeMat({ color: 0xaad8e6 });
@@ -1753,7 +1941,7 @@ export class FarmWorld {
   }
 
   // =========================================================================
-  // ZONE 3 INSTANCED CROPS: GOLDEN WHEAT, TALL CORN & PASTEL CABBAGES
+  // ZONE 3 INSTANCED CROPS: RICE PADDY, GOLDEN WHEAT, TALL CORN & LEAFY CABBAGES
   // =========================================================================
   private buildCrops(): void {
     let seed = 4242;
@@ -1762,6 +1950,7 @@ export class FarmWorld {
       return seed / 4294967296;
     };
 
+    const riceList: CropInstance[] = [];
     const wheatList: CropInstance[] = [];
     const cornList: CropInstance[] = [];
     const cabbageList: CropInstance[] = [];
@@ -1775,17 +1964,24 @@ export class FarmWorld {
       cols: number,
       rows: number,
     ) => {
-      const target = kind === 'wheat' ? wheatList : kind === 'corn' ? cornList : cabbageList;
+      const target =
+        kind === 'rice'
+          ? riceList
+          : kind === 'wheat'
+            ? wheatList
+            : kind === 'corn'
+              ? cornList
+              : cabbageList;
       for (let r = 0; r < rows; r++) {
         for (let c = 0; c < cols; c++) {
-          const x = cx - w / 2 + ((c + 0.5) / cols) * w + (rand() - 0.5) * 0.25;
-          const z = cz - d / 2 + ((r + 0.5) / rows) * d + (rand() - 0.5) * 0.25;
+          const x = cx - w / 2 + ((c + 0.5) / cols) * w + (rand() - 0.5) * 0.22;
+          const z = cz - d / 2 + ((r + 0.5) / rows) * d + (rand() - 0.5) * 0.22;
           const item: CropInstance = {
             kind,
             meshIndex: target.length,
             x,
             z,
-            baseScale: 0.8 + rand() * 0.34,
+            baseScale: 0.86 + rand() * 0.28,
             rotY: rand() * Math.PI * 2,
             swayPhase: rand() * Math.PI * 2,
             trampled: false,
@@ -1796,15 +1992,39 @@ export class FarmWorld {
       }
     };
 
-    // Plot 1 & Plot 4: Golden Swaying Wheat
-    addPlotCrops('wheat', 15, 13.5, 14.8, 10.0, 10, 7);
+    // Plot 1 (SE crossroads): Lush drooping Rice Paddy (Padi Sawah)
+    addPlotCrops('rice', 15, 13.5, 14.6, 9.8, 8, 6);
+    // Plot 4 (South): Golden Swaying Wheat (Gandum Emas)
     addPlotCrops('wheat', 14.5, 36, 13.8, 9.8, 9, 7);
-    // Plot 2: Tall Leafy Corn
+    // Plot 2 (Far SE): Tall Leafy Corn (Jagung)
     addPlotCrops('corn', 34, 13.5, 11.8, 9.8, 7, 7);
-    // Plot 3: Plump Pastel Cabbages (near starting crossroads!)
-    addPlotCrops('cabbage', -10.5, 22, 11.8, 10.8, 7, 7);
+    // Plot 3 (SW near crossroads): Leafy Cabbages / Lettuce (Kubis / Selada)
+    addPlotCrops('cabbage', -10.5, 22, 11.6, 10.6, 6, 7);
 
-    // 1. Golden Wheat stalks
+    // 0. Rice Paddy fallback mesh (swapped in-place with crop_rice.glb!)
+    const riceGeo = new THREE.ConeGeometry(0.45, 1.25, 5);
+    riceGeo.translate(0, 0.62, 0);
+    this.riceMesh = new THREE.InstancedMesh(
+      riceGeo,
+      new THREE.MeshLambertMaterial({ color: 0xffffff }),
+      Math.max(1, riceList.length),
+    );
+    this.riceMesh.castShadow = true;
+    this.riceMesh.frustumCulled = false;
+    const ricePalette = [
+      new THREE.Color('#7db542'),
+      new THREE.Color('#95c44b'),
+      new THREE.Color('#c2c74c'),
+      new THREE.Color('#6ca839'),
+    ];
+    for (const c of riceList) {
+      this.writeCropMatrix(c, 0);
+      this.riceMesh.setColorAt(c.meshIndex, ricePalette[c.meshIndex % ricePalette.length]);
+    }
+    this.riceMesh.instanceMatrix.needsUpdate = true;
+    if (this.riceMesh.instanceColor) this.riceMesh.instanceColor.needsUpdate = true;
+
+    // 1. Golden Wheat fallback mesh (swapped in-place with crop_wheat.glb!)
     const wheatGeo = new THREE.ConeGeometry(0.42, 1.35, 5);
     wheatGeo.translate(0, 0.65, 0);
     this.wheatMesh = new THREE.InstancedMesh(
@@ -1875,7 +2095,7 @@ export class FarmWorld {
     this.cabbageMesh.instanceMatrix.needsUpdate = true;
     if (this.cabbageMesh.instanceColor) this.cabbageMesh.instanceColor.needsUpdate = true;
 
-    this.root.add(this.wheatMesh, this.cornMesh, this.cabbageMesh);
+    this.root.add(this.riceMesh, this.wheatMesh, this.cornMesh, this.cabbageMesh);
   }
 
   private writeCropMatrix(crop: CropInstance, swayElapsed: number): void {
@@ -1885,7 +2105,8 @@ export class FarmWorld {
       _quat.setFromEuler(_euler);
       _scale.set(crop.baseScale * 1.3, crop.baseScale * 0.14, crop.baseScale * 1.3);
     } else {
-      const swayAmt = crop.kind === 'wheat' ? 0.11 : crop.kind === 'corn' ? 0.065 : 0;
+      const swayAmt =
+        crop.kind === 'rice' ? 0.095 : crop.kind === 'wheat' ? 0.105 : crop.kind === 'corn' ? 0.06 : 0;
       const sway = swayAmt > 0 ? Math.sin(swayElapsed * 2.2 + crop.swayPhase) * swayAmt : 0;
       _euler.set(sway * 0.6, crop.rotY, sway);
       _quat.setFromEuler(_euler);
@@ -1893,18 +2114,155 @@ export class FarmWorld {
     }
     _mat4.compose(_pos, _quat, _scale);
 
-    if (crop.kind === 'wheat') {
-      this.wheatMesh.setMatrixAt(crop.meshIndex, _mat4);
+    if (crop.kind === 'rice') {
+      if (this.riceGlbBatch) this.riceGlbBatch.setMatrixAt(crop.meshIndex, _mat4);
+      else this.riceMesh.setMatrixAt(crop.meshIndex, _mat4);
+    } else if (crop.kind === 'wheat') {
+      if (this.wheatGlbBatch) this.wheatGlbBatch.setMatrixAt(crop.meshIndex, _mat4);
+      else this.wheatMesh.setMatrixAt(crop.meshIndex, _mat4);
     } else if (crop.kind === 'corn') {
-      this.cornMesh.setMatrixAt(crop.meshIndex, _mat4);
+      if (this.cornGlbBatch) this.cornGlbBatch.setMatrixAt(crop.meshIndex, _mat4);
+      else this.cornMesh.setMatrixAt(crop.meshIndex, _mat4);
     } else {
-      this.cabbageMesh.setMatrixAt(crop.meshIndex, _mat4);
+      if (this.cabbageGlbBatch) this.cabbageGlbBatch.setMatrixAt(crop.meshIndex, _mat4);
+      else this.cabbageMesh.setMatrixAt(crop.meshIndex, _mat4);
+    }
+  }
+
+  private markCropBatchDirty(rice: boolean, wheat: boolean, corn: boolean, cabbage: boolean): void {
+    if (rice) {
+      if (this.riceGlbBatch) this.riceGlbBatch.markMatrixDirty();
+      else this.riceMesh.instanceMatrix.needsUpdate = true;
+    }
+    if (wheat) {
+      if (this.wheatGlbBatch) this.wheatGlbBatch.markMatrixDirty();
+      else this.wheatMesh.instanceMatrix.needsUpdate = true;
+    }
+    if (corn) {
+      if (this.cornGlbBatch) this.cornGlbBatch.markMatrixDirty();
+      else this.cornMesh.instanceMatrix.needsUpdate = true;
+    }
+    if (cabbage) {
+      if (this.cabbageGlbBatch) this.cabbageGlbBatch.markMatrixDirty();
+      else this.cabbageMesh.instanceMatrix.needsUpdate = true;
     }
   }
 
   // =========================================================================
-  // INSTANCED WILDFLOWERS, NURSERY FLOWERBEDS & PASTEL GRASS TUFTS
+  // FIBROUS FINE-STROKE ("SERABUT") 2-DRAW-CALL GPU-ANIMATED GRASS & WILDFLOWERS
   // =========================================================================
+  private buildGrassTuftGeometry(): THREE.BufferGeometry {
+    // 6 razor-thin, hair-like slender vertical blades per cluster (~0.036-0.048 world units wide,
+    // 2 triangles per slightly curved tapered strand = 12 opaque tris/instance -> 80,000+ crisp strokes in 1 draw call!)
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const bladeInfo: number[] = []; // [normalizedHeight 0..1, perStrandShade]
+
+    const blades: Array<{
+      ang: number;
+      h: number;
+      halfW: number;
+      lean: number;
+      ox: number;
+      oz: number;
+      shade: number;
+    }> = [
+      { ang: 0.14, h: 1.00, halfW: 0.023, lean: 0.15, ox: 0.00, oz: 0.00, shade: 1.08 },
+      { ang: 1.21, h: 0.89, halfW: 0.021, lean: 0.21, ox: 0.09, oz: 0.04, shade: 0.92 },
+      { ang: 2.18, h: 0.95, halfW: 0.022, lean: 0.18, ox: -0.08, oz: 0.08, shade: 1.12 },
+      { ang: 3.27, h: 0.78, halfW: 0.019, lean: 0.23, ox: -0.10, oz: -0.05, shade: 0.86 },
+      { ang: 4.32, h: 0.86, halfW: 0.020, lean: 0.17, ox: 0.06, oz: -0.09, shade: 1.03 },
+      { ang: 5.41, h: 0.72, halfW: 0.018, lean: 0.24, ox: 0.13, oz: -0.03, shade: 0.90 },
+    ];
+
+    for (const b of blades) {
+      const ca = Math.cos(b.ang);
+      const sa = Math.sin(b.ang);
+      // Blade width tangent perpendicular to outward lean direction
+      const tx = -sa;
+      const tz = ca;
+
+      const rlx = b.ox - tx * b.halfW;
+      const rlz = b.oz - tz * b.halfW;
+      const rrx = b.ox + tx * b.halfW;
+      const rrz = b.oz + tz * b.halfW;
+
+      // Midpoint at 52% height keeps slender stroke crisp in 384p pixel-art & enables graceful parabolic wind bend
+      const midH = b.h * 0.52;
+      const midLean = b.lean * 0.32;
+      const mx = b.ox + tx * (b.halfW * 0.72) + ca * midLean;
+      const mz = b.oz + tz * (b.halfW * 0.72) + sa * midLean;
+
+      // Tapered razor tip fanning subtly outward
+      const tipX = b.ox + ca * b.lean;
+      const tipZ = b.oz + sa * b.lean;
+
+      // Triangle 1: rootLeft -> rootRight -> midRight
+      positions.push(
+        rlx, 0.0, rlz,
+        rrx, 0.0, rrz,
+        mx, midH, mz,
+      );
+      normals.push(0, 1, 0, 0, 1, 0, 0, 1, 0);
+      bladeInfo.push(0.0, b.shade, 0.0, b.shade, 0.52, b.shade);
+
+      // Triangle 2: rootLeft -> midRight -> sharp tip
+      positions.push(
+        rlx, 0.0, rlz,
+        mx, midH, mz,
+        tipX, b.h, tipZ,
+      );
+      normals.push(0, 1, 0, 0, 1, 0, 0, 1, 0);
+      bladeInfo.push(0.0, b.shade, 0.52, b.shade, 1.0, b.shade);
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setAttribute('aBladeInfo', new THREE.Float32BufferAttribute(bladeInfo, 2));
+    return geo;
+  }
+
+  private buildWildflowerClusterGeometry(): THREE.BufferGeometry {
+    // Tiny merged opaque clustered blossom tuft: 2 green stems + 3 pastel petal triangles (8 tris total!)
+    const positions: number[] = [];
+    const normals: number[] = [];
+    const petals: number[] = [];
+
+    const pushTri = (
+      ax: number, ay: number, az: number,
+      bx: number, by: number, bz: number,
+      cx: number, cy: number, cz: number,
+      isPetal: number,
+    ) => {
+      positions.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+      normals.push(0, 1, 0, 0, 1, 0, 0, 1, 0);
+      petals.push(isPetal, isPetal, isPetal);
+    };
+
+    // 2 tiny crossed green grass/stem blades at base
+    pushTri(-0.08, 0.0, 0.0, 0.08, 0.0, 0.0, 0.02, 0.56, 0.02, 0);
+    pushTri(0.0, 0.0, -0.08, 0.0, 0.0, 0.08, -0.03, 0.52, -0.02, 0);
+
+    // 3 clustered pastel blossom crowns perched at top of stems (opaque diamond/petal facets)
+    const blooms: Array<[number, number, number, number]> = [
+      [0.03, 0.56, 0.02, 0.16],
+      [-0.12, 0.48, 0.09, 0.13],
+      [0.11, 0.46, -0.1, 0.125],
+    ];
+    for (const [cx, cy, cz, r] of blooms) {
+      // Crossed vertical/angled tiny petals so blooms read crisply from isometric camera
+      pushTri(cx - r, cy - r * 0.3, cz, cx + r, cy - r * 0.3, cz, cx, cy + r * 0.95, cz + r * 0.25, 1);
+      pushTri(cx, cy - r * 0.3, cz - r, cx, cy - r * 0.3, cz + r, cx + r * 0.22, cy + r * 0.9, cz, 1);
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setAttribute('aPetal', new THREE.Float32BufferAttribute(petals, 1));
+    return geo;
+  }
+
   private buildWildflowersAndGrass(): void {
     let seed = 8080;
     const rand = () => {
@@ -1912,117 +2270,504 @@ export class FarmWorld {
       return seed / 4294967296;
     };
 
-    const flowers: Array<{ x: number; z: number; s: number; colIdx: number }> = [];
-
-    // Dense vibrant pastel flowerbeds in Zone 2 Nursery (pink, yellow, lavender, coral!)
-    const addFlowerBed = (cx: number, cz: number, w: number, d: number, count: number) => {
-      for (let i = 0; i < count; i++) {
-        flowers.push({
-          x: cx + (rand() - 0.5) * w,
-          z: cz + (rand() - 0.5) * d,
-          s: 1.05 + rand() * 0.7,
-          colIdx: Math.floor(rand() * 5),
-        });
-      }
+    // Dual layered 2D FBM noise: macro density patches + secondary independent height waves
+    const hash2 = (ix: number, iz: number): number => {
+      let n = Math.imul(ix, 374761393) + Math.imul(iz, 668265263);
+      n = (n ^ (n >>> 13)) * 1274126177;
+      return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
     };
-    addFlowerBed(12.5, -7.2, 8.0, 3.8, 95);
-    addFlowerBed(24.0, -5.8, 9.5, 3.6, 110);
-    addFlowerBed(-31, 16.2, 8.5, 2.2, 48); // Cottage garden flower strip
+    const noise2D = (x: number, z: number): number => {
+      const ix = Math.floor(x);
+      const iz = Math.floor(z);
+      const fx = x - ix;
+      const fz = z - iz;
+      const ux = fx * fx * (3 - 2 * fx);
+      const uz = fz * fz * (3 - 2 * fz);
+      const a = hash2(ix, iz);
+      const b = hash2(ix + 1, iz);
+      const c = hash2(ix, iz + 1);
+      const d = hash2(ix + 1, iz + 1);
+      return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+    };
+    const densityFbm = (x: number, z: number): number =>
+      noise2D(x * 0.078, z * 0.078) * 0.62 +
+      noise2D(x * 0.19 + 19.4, z * 0.19 - 11.2) * 0.28 +
+      noise2D(x * 0.42 - 7.7, z * 0.42 + 23.1) * 0.10;
+    const heightFbm = (x: number, z: number): number =>
+      noise2D(x * 0.095 + 73.1, z * 0.095 - 41.7) * 0.65 +
+      noise2D(x * 0.24 - 31.8, z * 0.24 + 58.3) * 0.35;
 
-    // Meadow wildflowers scattered across the expanded countryside
-    for (let i = 0; i < 560; i++) {
-      const x = -50 + rand() * 100;
-      const z = -48 + rand() * 96;
-      if (this.isPointBlockedByBuildingOrWater(x, z, 1.2)) continue;
-      if (Math.abs(z - 3.5) < 4.5 || Math.abs(x + 1.5) < 4.2) continue;
-      if (x < -41) continue; // Asphalt road
-      flowers.push({
+    // Exact road polylines matching createFarmGroundTexture() so zero grass pokes through roads or ruts!
+    const dirtRoads: ReadonlyArray<{ pts: ReadonlyArray<[number, number]>; halfW: number }> = [
+      {
+        pts: [[-58, 5], [-26, 5.5], [-3, 3.2], [20, 2.0], [46, 4.0], [62, 5.5]],
+        halfW: 4.15,
+      },
+      {
+        pts: [[-2, -52], [-2.5, -24], [-2.2, 3.2], [0.5, 25], [2.5, 52]],
+        halfW: 3.95,
+      },
+      {
+        pts: [[-2.5, -12], [-15, -13], [-28, -16], [-28, -32], [-12, -33], [-2.5, -28]],
+        halfW: 3.6,
+      },
+      {
+        pts: [[-2.5, -28], [15, -33], [38, -28], [39, -11], [22, 2.0]],
+        halfW: 3.25,
+      },
+      {
+        pts: [[0.5, 24], [17, 25], [28, 29]],
+        halfW: 2.95,
+      },
+      {
+        pts: [[-16, 5.2], [-20, 15], [-20, 28], [-38, 28]],
+        halfW: 3.15,
+      },
+    ];
+
+    // Sample western asphalt curve for exact masking
+    const asphaltPts: Array<[number, number]> = [];
+    for (let i = 0; i <= 14; i++) {
+      const t = i / 14;
+      const omt = 1 - t;
+      const ax = omt * omt * -76 + 2 * omt * t * -47 + t * t * -45;
+      const az = omt * omt * -24 + 2 * omt * t * -14 + t * t * 34;
+      asphaltPts.push([ax, az]);
+    }
+    asphaltPts.push([-43, 76]);
+
+    const distToSegSq = (
+      px: number, pz: number,
+      ax: number, az: number,
+      bx: number, bz: number,
+    ): number => {
+      const dx = bx - ax;
+      const dz = bz - az;
+      const lenSq = dx * dx + dz * dz;
+      const t = lenSq > 1e-6 ? Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / lenSq)) : 0;
+      const cx = ax + dx * t;
+      const cz = az + dz * t;
+      return (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
+    };
+
+    const distToPoly = (px: number, pz: number, pts: ReadonlyArray<[number, number]>): number => {
+      let minSq = Infinity;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const dSq = distToSegSq(px, pz, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
+        if (dSq < minSq) minSq = dSq;
+      }
+      return Math.sqrt(minSq);
+    };
+
+    const cropBeds: ReadonlyArray<{ cx: number; cz: number; hw: number; hd: number }> = [
+      { cx: 15, cz: 13.5, hw: 8.3, hd: 5.8 },
+      { cx: 34, cz: 13.5, hw: 6.8, hd: 5.8 },
+      { cx: -10.5, cz: 22, hw: 6.8, hd: 6.3 },
+      { cx: 14.5, cz: 36, hw: 7.8, hd: 5.8 },
+    ];
+
+    const checkTerrainMask = (
+      x: number,
+      z: number,
+    ): { blocked: boolean; roadTransition: number; wildEdge: number } => {
+      // 1. Pond water & sandy shore (tall lush grass hugs the outer pond bank!)
+      const pondNorm = Math.hypot((x - 36) / 8.7, (z - 36) / 6.9);
+      if (pondNorm < 1.0) return { blocked: true, roadTransition: 0, wildEdge: 0 };
+
+      // 2. Crossroads & Barnyard dirt clearings (worn short-grass edges around clearings)
+      const crossNorm = Math.hypot((x + 2.5) / 9.4, (z - 3.0) / 7.5);
+      if (crossNorm < 1.0) return { blocked: true, roadTransition: 0, wildEdge: 0 };
+      const yardNorm = Math.hypot((x + 16.5) / 14.4, (z + 16.5) / 9.5);
+      if (yardNorm < 1.0) return { blocked: true, roadTransition: 0, wildEdge: 0 };
+
+      // 3. Western slate asphalt road & gravel shoulder
+      const dAsphalt = distToPoly(x, z, asphaltPts);
+      if (dAsphalt < 5.3) return { blocked: true, roadTransition: 0, wildEdge: 0 };
+
+      // 4. All winding ochre dirt roads & wheel ruts (track trodden transition zone beside roads!)
+      let minRoadMargin = 99;
+      for (const road of dirtRoads) {
+        const d = distToPoly(x, z, road.pts) - road.halfW;
+        if (d < 0) return { blocked: true, roadTransition: 0, wildEdge: 0 };
+        if (d < minRoadMargin) minRoadMargin = d;
+      }
+
+      // 5. All 4 tilled crop beds & flower nursery soil strips (overgrown wild grass along field corners!)
+      let cropBorderWeight = 0;
+      for (const bed of cropBeds) {
+        const dx = Math.abs(x - bed.cx) - bed.hw;
+        const dz = Math.abs(z - bed.cz) - bed.hd;
+        if (dx < 0 && dz < 0) return { blocked: true, roadTransition: 0, wildEdge: 0 };
+        if (dx < 2.2 && dz < 2.2) {
+          const edgeD = Math.max(0, Math.max(dx, dz));
+          const cornerBoost = dx > -1.4 && dz > -1.4 ? 1.0 : 0.72;
+          cropBorderWeight = Math.max(cropBorderWeight, (1.0 - edgeD / 2.2) * cornerBoost);
+        }
+      }
+      if (Math.abs(x - 12.5) < 4.5 && Math.abs(z + 7.2) < 2.3) {
+        return { blocked: true, roadTransition: 0, wildEdge: 0 };
+      }
+      if (Math.abs(x - 24.0) < 5.3 && Math.abs(z + 5.8) < 2.2) {
+        return { blocked: true, roadTransition: 0, wildEdge: 0 };
+      }
+
+      // 6. Intact building footprints & foundation pads (untrimmed wild grass hugs outer walls!)
+      let buildingEdgeWeight = 0;
+      for (const b of this.buildings) {
+        const dx = Math.abs(x - b.x) - (b.halfW + 0.55);
+        const dz = Math.abs(z - b.z) - (b.halfD + 0.55);
+        if (dx < 0 && dz < 0) return { blocked: true, roadTransition: 0, wildEdge: 0 };
+        if (dx < 1.9 && dz < 1.9) {
+          const edgeD = Math.max(0, Math.max(dx, dz));
+          buildingEdgeWeight = Math.max(buildingEdgeWeight, 1.0 - edgeD / 1.9);
+        }
+      }
+
+      // Trodden short-grass transition beside dirt roads, crossroads & worn barnyard edges
+      let roadTransition = 0;
+      if (minRoadMargin < 2.35) roadTransition = Math.max(roadTransition, 1.0 - minRoadMargin / 2.35);
+      if (dAsphalt < 7.4) roadTransition = Math.max(roadTransition, (7.4 - dAsphalt) / 2.1);
+      if (crossNorm < 1.28) roadTransition = Math.max(roadTransition, (1.28 - crossNorm) / 0.28);
+      if (yardNorm < 1.24) roadTransition = Math.max(roadTransition, (1.24 - yardNorm) / 0.24);
+
+      // Overgrown wild grass bias along pond banks, building perimeters, field corners & farm borders
+      let wildEdge = Math.max(cropBorderWeight, buildingEdgeWeight * 0.95);
+      if (pondNorm < 1.42) wildEdge = Math.max(wildEdge, (1.42 - pondNorm) / 0.42);
+      const outerPerimeter = Math.max(Math.abs(x), Math.abs(z));
+      if (outerPerimeter > 43.5) {
+        wildEdge = Math.max(wildEdge, Math.min(1.0, (outerPerimeter - 43.5) / 8.5));
+      }
+
+      return { blocked: false, roadTransition, wildEdge };
+    };
+
+    // Lightweight desktop vs mobile/touch density scaling (80k+ fibers on PC, 37k+ on mobile, 60 FPS locked!)
+    const isMobileOrTouch =
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(pointer: coarse)').matches ||
+        'ontouchstart' in window ||
+        (navigator.maxTouchPoints ?? 0) > 0 ||
+        window.innerWidth < 820);
+
+    const targetGrassCount = isMobileOrTouch ? 6200 : 13500;
+    const targetFlowerCount = isMobileOrTouch ? 850 : 1300;
+
+    type GrassTier = 'short' | 'medium' | 'tall';
+    const grassSpots: Array<{
+      x: number;
+      z: number;
+      sx: number;
+      sy: number;
+      rotY: number;
+      leanX: number;
+      leanZ: number;
+      tintIdx: number;
+    }> = [];
+
+    const pushGrass = (x: number, z: number, tier: GrassTier) => {
+      if (grassSpots.length >= targetGrassCount) return;
+      let sy: number;
+      let sx: number;
+      let tintIdx: number;
+      if (tier === 'short') {
+        // Tier 1 — Sparse & Short Grass (0.35–0.60) with warmer sunlit green-ochre tints
+        sy = 0.35 + rand() * 0.25;
+        sx = 0.85 + rand() * 0.32;
+        tintIdx = rand() < 0.5 ? 0 : 1;
+      } else if (tier === 'medium') {
+        // Tier 2 — Medium Meadow Grass (0.65–1.05) across open rolling pastures
+        sy = 0.65 + rand() * 0.40;
+        sx = 0.90 + rand() * 0.34;
+        tintIdx = 2 + Math.floor(rand() * 2);
+      } else {
+        // Tier 3 — Dense & Tall Overgrown Wild Grass (1.15–1.75) in thick wild clumps
+        sy = 1.15 + rand() * 0.60;
+        sx = 0.95 + rand() * 0.40;
+        tintIdx = 4 + Math.floor(rand() * 2);
+      }
+      grassSpots.push({
         x,
         z,
-        s: 0.72 + rand() * 0.65,
-        colIdx: Math.floor(rand() * 5),
+        sx,
+        sy,
+        rotY: rand() * Math.PI * 2,
+        leanX: (rand() - 0.5) * 0.22,
+        leanZ: (rand() - 0.5) * 0.22,
+        tintIdx,
       });
+    };
+
+    // --- TIER 3 LANDMARK ANCHOR CLUMPS (Tall overgrown wild grass hugging countryside landmarks) ---
+    // 1. Thick wild rings hugging tree trunks + medium outer collar
+    const treeTallCount = isMobileOrTouch ? 18 : 34;
+    for (const tree of this.trees) {
+      for (let i = 0; i < treeTallCount; i++) {
+        const ang = rand() * Math.PI * 2;
+        const inner = i < treeTallCount * 0.72;
+        const rad = inner ? 0.7 + rand() * 1.55 : 1.9 + rand() * 1.3;
+        const gx = tree.x + Math.cos(ang) * rad;
+        const gz = tree.z + Math.sin(ang) * rad;
+        if (Math.abs(gx) > 53.5 || Math.abs(gz) > 53.5) continue;
+        if (!checkTerrainMask(gx, gz).blocked) {
+          pushGrass(gx, gz, inner ? 'tall' : 'medium');
+        }
+      }
     }
 
-    const flowerGeo = new THREE.BoxGeometry(0.18, 0.36, 0.18);
-    flowerGeo.translate(0, 0.18, 0);
-    this.flowerMesh = new THREE.InstancedMesh(
-      flowerGeo,
-      new THREE.MeshBasicMaterial({ color: 0xffffff }),
-      Math.max(1, flowers.length),
-    );
-    this.flowerMesh.frustumCulled = false;
+    // 2. Heavily packed tall wild grass along wooden fence lines & low stone borders
+    const fenceTuftCount = isMobileOrTouch ? 7 : 13;
+    for (const fence of this.fences) {
+      if (fence.kind === 'guardrail') continue;
+      for (let i = 0; i < fenceTuftCount; i++) {
+        const gx = fence.x + (rand() - 0.5) * 2.1;
+        const gz = fence.z + (rand() - 0.5) * 2.1;
+        if (Math.abs(gx) > 53.5 || Math.abs(gz) > 53.5) continue;
+        if (!checkTerrainMask(gx, gz).blocked) {
+          pushGrass(gx, gz, rand() < 0.78 ? 'tall' : 'medium');
+        }
+      }
+    }
 
-    const flowerColors = [
-      new THREE.Color('#f272a0'), // pastel pink
-      new THREE.Color('#f7d954'), // butter yellow
-      new THREE.Color('#a48be0'), // soft lavender
-      new THREE.Color('#faf3da'), // cream white
-      new THREE.Color('#f4936c'), // warm peach coral
-    ];
-    flowers.forEach((f, idx) => {
-      _pos.set(f.x, 0, f.z);
-      _euler.set(0, idx * 0.7, 0);
-      _quat.setFromEuler(_euler);
-      _scale.set(f.s, f.s, f.s);
-      _mat4.compose(_pos, _quat, _scale);
-      this.flowerMesh.setMatrixAt(idx, _mat4);
-      this.flowerMesh.setColorAt(idx, flowerColors[f.colIdx]);
+    // 3. Untrimmed wild grass clumps around every utility pole base
+    const poleTuftCount = isMobileOrTouch ? 10 : 18;
+    for (const pole of this.poles) {
+      for (let i = 0; i < poleTuftCount; i++) {
+        const ang = rand() * Math.PI * 2;
+        const rad = 0.42 + rand() * 1.05;
+        const gx = pole.x + Math.cos(ang) * rad;
+        const gz = pole.z + Math.sin(ang) * rad;
+        if (Math.abs(gx) > 53.5 || Math.abs(gz) > 53.5) continue;
+        if (!checkTerrainMask(gx, gz).blocked) {
+          pushGrass(gx, gz, 'tall');
+        }
+      }
+    }
+
+    // 4. Lush reed-like overgrown grass hugging the sunlit pond banks
+    const pondBankCount = isMobileOrTouch ? 80 : 155;
+    for (let i = 0; i < pondBankCount; i++) {
+      const ang = rand() * Math.PI * 2;
+      const radialFactor = 1.02 + rand() * 0.28;
+      const gx = 36 + Math.cos(ang) * 8.7 * radialFactor;
+      const gz = 36 + Math.sin(ang) * 6.9 * radialFactor;
+      if (Math.abs(gx) > 53.5 || Math.abs(gz) > 53.5) continue;
+      if (!checkTerrainMask(gx, gz).blocked) {
+        pushGrass(gx, gz, radialFactor < 1.2 ? 'tall' : 'medium');
+      }
+    }
+
+    // 5. Untrimmed wild grass along intact building edges & corners
+    const buildingEdgeCount = isMobileOrTouch ? 16 : 30;
+    for (const b of this.buildings) {
+      for (let i = 0; i < buildingEdgeCount; i++) {
+        const side = Math.floor(rand() * 4);
+        const pad = 0.65 + rand() * 0.95;
+        let gx = b.x;
+        let gz = b.z;
+        if (side === 0) {
+          gx += (rand() * 2 - 1) * (b.halfW + pad);
+          gz -= b.halfD + pad;
+        } else if (side === 1) {
+          gx += (rand() * 2 - 1) * (b.halfW + pad);
+          gz += b.halfD + pad;
+        } else if (side === 2) {
+          gx -= b.halfW + pad;
+          gz += (rand() * 2 - 1) * (b.halfD + pad);
+        } else {
+          gx += b.halfW + pad;
+          gz += (rand() * 2 - 1) * (b.halfD + pad);
+        }
+        if (Math.abs(gx) > 53.5 || Math.abs(gz) > 53.5) continue;
+        if (!checkTerrainMask(gx, gz).blocked) {
+          pushGrass(gx, gz, rand() < 0.72 ? 'tall' : 'medium');
+        }
+      }
+    }
+
+    // --- 3-TIER ORGANIC NOISE-DRIVEN MEADOW DISTRIBUTION (NO UNIFORM CARPET!) ---
+    const maxAttempts = targetGrassCount * 7;
+    for (let attempt = 0; attempt < maxAttempts && grassSpots.length < targetGrassCount; attempt++) {
+      const x = -53.5 + rand() * 107.0;
+      const z = -53.5 + rand() * 107.0;
+      const mask = checkTerrainMask(x, z);
+      if (mask.blocked) continue;
+
+      const dField = densityFbm(x, z);
+      const hField = heightFbm(x, z);
+
+      // Combine macro density, height patch noise, landmark wild edges, and trodden road transitions
+      const wildScore = Math.max(
+        0,
+        Math.min(1, dField * 0.52 + hField * 0.34 + mask.wildEdge * 0.50 - mask.roadTransition * 0.44),
+      );
+
+      if (wildScore < 0.36) {
+        // Tier 1 — Sparse & Short Grass: lower density lets warm sunlit meadow clearings & road verges breathe
+        const acceptProb = 0.14 + wildScore * 0.48;
+        if (rand() > acceptProb) continue;
+        pushGrass(x, z, 'short');
+      } else if (wildScore < 0.67) {
+        // Tier 2 — Medium Meadow Grass: rolling waves across open pastures & between crop plots
+        const acceptProb = 0.46 + (wildScore - 0.36) * 1.05;
+        if (rand() > acceptProb) continue;
+        pushGrass(x, z, 'medium');
+      } else {
+        // Tier 3 — Dense & Tall Overgrown Wild Grass: heavily packed 2-tuft micro-clumps!
+        if (rand() > 0.94) continue;
+        pushGrass(x, z, 'tall');
+        // Pack a tight companion clump right next to it so wild pockets read genuinely thick & lush
+        const cx = x + (rand() - 0.5) * 0.62;
+        const cz = z + (rand() - 0.5) * 0.62;
+        if (Math.abs(cx) <= 53.5 && Math.abs(cz) <= 53.5 && !checkTerrainMask(cx, cz).blocked) {
+          pushGrass(cx, cz, rand() < 0.8 ? 'tall' : 'medium');
+        }
+      }
+    }
+
+    // Bake WorldBurnMask Channel B (fuel density) & Channel A (non-water land mask) ONCE at init
+    this.burnMask.bakeFuel((wx, wz) => {
+      const pondNorm = Math.hypot((wx - 36) / 8.2, (wz - 36) / 6.4);
+      if (pondNorm < 0.98) {
+        return { fuel: 0, isWater: true };
+      }
+      const mask = checkTerrainMask(wx, wz);
+      if (mask.blocked) {
+        return { fuel: 0, isWater: false };
+      }
+      const dField = densityFbm(wx, wz);
+      const hField = heightFbm(wx, wz);
+      const wildScore = Math.max(
+        0,
+        Math.min(1, dField * 0.52 + hField * 0.34 + mask.wildEdge * 0.50 - mask.roadTransition * 0.44),
+      );
+      // Sparse clearings stay below spread threshold (< 0.58), while thick wild clumps hit 0.80-1.0 fuel!
+      const fuel = Math.max(0.18, Math.min(1.0, 0.20 + wildScore * 0.84));
+      return { fuel, isWater: false };
     });
-    this.flowerMesh.instanceMatrix.needsUpdate = true;
-    if (this.flowerMesh.instanceColor) this.flowerMesh.instanceColor.needsUpdate = true;
-
-    // Instanced sunlit pastel grass tufts adding meadow depth
-    const tufts: Array<{ x: number; z: number; s: number; colIdx: number }> = [];
-    for (let i = 0; i < 460; i++) {
-      const x = -52 + rand() * 104;
-      const z = -50 + rand() * 100;
-      if (this.isPointBlockedByBuildingOrWater(x, z, 1.4)) continue;
-      if (Math.abs(z - 3.5) < 4.8 || Math.abs(x + 1.5) < 4.6) continue;
-      if (x < -41) continue;
-      tufts.push({
-        x,
-        z,
-        s: 0.7 + rand() * 0.7,
-        colIdx: Math.floor(rand() * 3),
-      });
+    for (const tree of this.trees) {
+      this.burnMask.boostFuelSpot(tree.x, tree.z, 2.3, 0.94);
     }
-    const tuftGeo = new THREE.ConeGeometry(0.28, 0.52, 4);
-    tuftGeo.translate(0, 0.24, 0);
-    this.grassTuftMesh = new THREE.InstancedMesh(
-      tuftGeo,
-      new THREE.MeshLambertMaterial({ color: 0xffffff }),
-      Math.max(1, tufts.length),
+    for (const pole of this.poles) {
+      this.burnMask.boostFuelSpot(pole.x, pole.z, 1.6, 0.92);
+    }
+    for (const fence of this.fences) {
+      if (fence.kind !== 'guardrail') {
+        this.burnMask.boostFuelSpot(fence.x, fence.z, 1.45, 0.90);
+      }
+    }
+
+    // Create shared zero-CPU GPU wind, T-Rex parting & GPU burn mask materials
+    const { material: grassMat, uniforms: grassUniforms } = createLushGrassMaterial(
+      this.burnMask.texture,
+      WORLD_HALF_EXTENT,
     );
+    this.grassUniforms = grassUniforms;
+    this.grassMat = grassMat;
+    this.flowerMat = createLushWildflowerMaterial(grassUniforms);
+
+    // 1 single InstancedMesh draw call for ALL 6,200–13,500 fibrous 6-strand grass clusters!
+    const grassGeo = this.buildGrassTuftGeometry();
+    this.grassTuftMesh = new THREE.InstancedMesh(grassGeo, grassMat, Math.max(1, grassSpots.length));
+    this.grassTuftMesh.castShadow = false;
+    this.grassTuftMesh.receiveShadow = true;
     this.grassTuftMesh.frustumCulled = false;
-    const tuftColors = [
-      new THREE.Color('#6ea33c'),
-      new THREE.Color('#86bc4d'),
-      new THREE.Color('#5a8b30'),
+
+    const grassTints = [
+      // Tier 1 (Short/Sparse): warmer sunlit green-ochre variations
+      new THREE.Color('#fff4c4'),
+      new THREE.Color('#f4ebb8'),
+      // Tier 2 (Medium Meadow): balanced fresh sunlit pasture greens
+      new THREE.Color('#f5ffdb'),
+      new THREE.Color('#e4f7c5'),
+      // Tier 3 (Tall/Overgrown): lush vibrant depth-rich chartreuse-greens
+      new THREE.Color('#eefad2'),
+      new THREE.Color('#d7f0b6'),
     ];
-    tufts.forEach((t, idx) => {
-      _pos.set(t.x, 0, t.z);
-      _euler.set(0, idx * 1.1, 0);
+
+    grassSpots.forEach((g, idx) => {
+      _pos.set(g.x, 0, g.z);
+      _euler.set(g.leanX, g.rotY, g.leanZ);
       _quat.setFromEuler(_euler);
-      _scale.set(t.s * 1.2, t.s, t.s * 1.2);
+      _scale.set(g.sx, g.sy, g.sx);
       _mat4.compose(_pos, _quat, _scale);
       this.grassTuftMesh.setMatrixAt(idx, _mat4);
-      this.grassTuftMesh.setColorAt(idx, tuftColors[t.colIdx]);
+      this.grassTuftMesh.setColorAt(idx, grassTints[g.tintIdx]);
     });
     this.grassTuftMesh.instanceMatrix.needsUpdate = true;
     if (this.grassTuftMesh.instanceColor) this.grassTuftMesh.instanceColor.needsUpdate = true;
 
-    this.root.add(this.flowerMesh, this.grassTuftMesh);
-  }
+    // Collect wildflower accent instances: Zone 2 Nursery flowerbeds + Cottage garden + dense meadow clusters
+    const flowerSpots: Array<{ x: number; z: number; s: number; rotY: number; colIdx: number }> = [];
+    const addFlowerBed = (cx: number, cz: number, w: number, d: number, count: number) => {
+      for (let i = 0; i < count; i++) {
+        flowerSpots.push({
+          x: cx + (rand() - 0.5) * w,
+          z: cz + (rand() - 0.5) * d,
+          s: 0.92 + rand() * 0.55,
+          rotY: rand() * Math.PI * 2,
+          colIdx: Math.floor(rand() * 5),
+        });
+      }
+    };
+    addFlowerBed(12.5, -7.2, 8.2, 3.8, isMobileOrTouch ? 65 : 95);
+    addFlowerBed(24.0, -5.8, 9.6, 3.6, isMobileOrTouch ? 75 : 115);
+    addFlowerBed(-31, 16.2, 8.5, 2.2, isMobileOrTouch ? 35 : 52);
 
-  private isPointBlockedByBuildingOrWater(x: number, z: number, margin: number): boolean {
-    if (Math.hypot((x - 36) / 8.8, (z - 36) / 7.0) < 1.0) return true;
-    for (const b of this.buildings) {
-      if (Math.abs(x - b.x) < b.halfW + margin && Math.abs(z - b.z) < b.halfD + margin) {
-        return true;
+    const maxFlowerAttempts = targetFlowerCount * 6;
+    for (let attempt = 0; attempt < maxFlowerAttempts && flowerSpots.length < targetFlowerCount; attempt++) {
+      const x = -52.5 + rand() * 105.0;
+      const z = -52.5 + rand() * 105.0;
+      const mask = checkTerrainMask(x, z);
+      if (mask.blocked) continue;
+      // Flowers cluster naturally in sunny medium-to-wild meadow pockets
+      const patch = densityFbm(x + 31.4, z - 22.8);
+      if (rand() > 0.20 + patch * 0.65 + mask.wildEdge * 0.35 - mask.roadTransition * 0.20) continue;
+
+      const baseCol = Math.floor(rand() * 5);
+      // Spawn small natural bouquet of 1-3 blossoms tucked inside the grass
+      const bouquet = rand() < 0.45 ? 2 : 1;
+      for (let b = 0; b < bouquet && flowerSpots.length < targetFlowerCount; b++) {
+        const fx = x + (b === 0 ? 0 : (rand() - 0.5) * 1.15);
+        const fz = z + (b === 0 ? 0 : (rand() - 0.5) * 1.15);
+        if (b > 0 && checkTerrainMask(fx, fz).blocked) continue;
+        flowerSpots.push({
+          x: fx,
+          z: fz,
+          s: 0.78 + rand() * 0.62,
+          rotY: rand() * Math.PI * 2,
+          colIdx: rand() < 0.75 ? baseCol : Math.floor(rand() * 5),
+        });
       }
     }
-    return false;
+
+    // 1 single InstancedMesh draw call for ALL 850–1,300 wildflower accents!
+    const flowerGeo = this.buildWildflowerClusterGeometry();
+    this.flowerMesh = new THREE.InstancedMesh(flowerGeo, this.flowerMat, Math.max(1, flowerSpots.length));
+    this.flowerMesh.castShadow = false;
+    this.flowerMesh.receiveShadow = true;
+    this.flowerMesh.frustumCulled = false;
+
+    const flowerPalette = [
+      new THREE.Color('#ef6f6c'), // soft pastel coral-red
+      new THREE.Color('#f7da56'), // warm butter yellow
+      new THREE.Color('#f27ba8'), // pastel pink
+      new THREE.Color('#a78ce2'), // soft lavender
+      new THREE.Color('#faf3d8'), // sunlit cream
+    ];
+
+    flowerSpots.forEach((f, idx) => {
+      _pos.set(f.x, 0, f.z);
+      _euler.set((rand() - 0.5) * 0.14, f.rotY, (rand() - 0.5) * 0.14);
+      _quat.setFromEuler(_euler);
+      _scale.setScalar(f.s);
+      _mat4.compose(_pos, _quat, _scale);
+      this.flowerMesh.setMatrixAt(idx, _mat4);
+      this.flowerMesh.setColorAt(idx, flowerPalette[f.colIdx]);
+    });
+    this.flowerMesh.instanceMatrix.needsUpdate = true;
+    if (this.flowerMesh.instanceColor) this.flowerMesh.instanceColor.needsUpdate = true;
+
+    this.root.add(this.grassTuftMesh, this.flowerMesh);
   }
 
   // =========================================================================
@@ -2091,10 +2836,13 @@ export class FarmWorld {
       shadow.position.set(0.35, 0.025, 0.25);
       group.add(shadow);
 
+      const visualGroup = new THREE.Group();
+      group.add(visualGroup);
+
       const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.44, 2.4, 6), trunkMat);
       trunk.position.y = 1.2;
       trunk.castShadow = true;
-      group.add(trunk);
+      visualGroup.add(trunk);
 
       const crownConfigs: Array<[number, number, number, number, number]> = [
         [0, 3.3, 0, 1.18, 0],
@@ -2109,7 +2857,7 @@ export class FarmWorld {
         puff.scale.set(cs * 1.05, cs * 0.88, cs);
         puff.castShadow = true;
         puff.receiveShadow = true;
-        group.add(puff);
+        visualGroup.add(puff);
       }
 
       if (def.fruit) {
@@ -2131,6 +2879,7 @@ export class FarmWorld {
       this.trees.push({
         id: `tree_${idx}`,
         group,
+        visualGroup,
         x: def.x,
         z: def.z,
         radius: 1.55 * def.scale,
@@ -2139,6 +2888,7 @@ export class FarmWorld {
         shakePhase: 0,
         smokeClingTimer: 0,
         hasBeenHit: false,
+        assetKey: idx % 2 === 0 ? 'tree_1' : 'tree_2',
       });
     });
   }
@@ -2294,7 +3044,7 @@ export class FarmWorld {
     const propConfigs: Array<{
       x: number;
       z: number;
-      kind: 'hay' | 'crate' | 'drum' | 'potting_table' | 'bush' | 'mailbox' | 'cart';
+      kind: 'hay' | 'crate' | 'drum' | 'potting_table' | 'bush' | 'mailbox' | 'cart' | 'pumpkin';
     }> = [
       // Zone 1 Barnyard props
       { x: -15.5, z: -17.0, kind: 'hay' },
@@ -2311,22 +3061,28 @@ export class FarmWorld {
       { x: 15.2, z: -11.5, kind: 'crate' },
       { x: 9.2, z: -10.5, kind: 'bush' },
       { x: 35.0, z: -8.5, kind: 'bush' },
-      // Zone 3 Crop Fields & Orchard props (wooden carts, hay bales, drums, bushes)
+      // Zone 3 Crop Fields & Orchard props (wooden carts, hay bales, drums, bushes, pumpkins)
       { x: 22.5, z: 22.0, kind: 'cart' },
       { x: 10.5, z: 22.5, kind: 'hay' },
       { x: 12.2, z: 23.2, kind: 'hay' },
       { x: 25.0, z: 18.0, kind: 'crate' },
       { x: 26.2, z: 18.5, kind: 'drum' },
-      { x: 8.5, z: 8.6, kind: 'drum' },
-      { x: 9.8, z: 9.0, kind: 'crate' },
+      { x: 8.2, z: 6.1, kind: 'drum' },
+      { x: 9.6, z: 6.2, kind: 'crate' },
       { x: 21.0, z: 32.5, kind: 'bush' },
-      // Zone 4 Roadside Village props (mailboxes, crates, bushes, cart)
+      { x: 19.5, z: 22.0, kind: 'pumpkin' },
+      { x: 18.2, z: 23.0, kind: 'pumpkin' },
+      // Zone 4 Roadside Village props (mailboxes, crates, bushes, cart, pumpkins)
       { x: -22.2, z: 19.2, kind: 'mailbox' },
       { x: -13.8, z: 9.5, kind: 'mailbox' },
       { x: -14.8, z: 12.6, kind: 'crate' },
       { x: -15.6, z: 13.8, kind: 'crate' },
+      { x: -16.8, z: 14.2, kind: 'pumpkin' },
+      { x: -18.4, z: 14.1, kind: 'pumpkin' },
       { x: -24.5, z: 24.5, kind: 'bush' },
       { x: -35.5, z: 26.0, kind: 'bush' },
+      { x: -26.5, z: 25.6, kind: 'pumpkin' },
+      { x: -28.0, z: 25.8, kind: 'pumpkin' },
       { x: -17.5, z: 25.5, kind: 'cart' },
       { x: -7.5, z: 6.8, kind: 'crate' },
     ];
@@ -2334,8 +3090,11 @@ export class FarmWorld {
     propConfigs.forEach((cfg, idx) => {
       const grp = new THREE.Group();
       grp.position.set(cfg.x, 0, cfg.z);
+      const visualGroup = new THREE.Group();
+      grp.add(visualGroup);
       let color = 0xddb655;
       let radius = 0.95;
+      let assetSwap: { key: FarmAssetKey; fit: FitAssetOptions } | undefined;
 
       if (cfg.kind === 'hay') {
         const bale = new THREE.Mesh(new THREE.CylinderGeometry(0.78, 0.78, 1.35, 9), hayMat);
@@ -2343,26 +3102,56 @@ export class FarmWorld {
         bale.rotation.y = idx * 0.5;
         bale.position.y = 0.78;
         bale.castShadow = true;
-        grp.add(bale);
+        visualGroup.add(bale);
         color = 0xddb655;
+        assetSwap = {
+          key: 'hay',
+          fit: {
+            targetW: 1.55,
+            targetH: 1.4,
+            targetD: 1.55,
+            yawOffset: idx * 0.5,
+            brightnessLift: 1.24,
+          },
+        };
       } else if (cfg.kind === 'crate') {
         const box = new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.0, 1.1), crateMat);
         box.position.y = 0.5;
         box.rotation.y = idx * 0.4;
         box.castShadow = true;
-        grp.add(box);
+        visualGroup.add(box);
         color = 0xa87c4b;
+        assetSwap = {
+          key: 'crate',
+          fit: {
+            targetW: 1.15,
+            targetH: 1.1,
+            targetD: 1.15,
+            yawOffset: idx * 0.4,
+            brightnessLift: 1.28,
+          },
+        };
       } else if (cfg.kind === 'drum') {
         const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 1.15, 8), drumMat);
         drum.position.y = 0.58;
         drum.castShadow = true;
-        grp.add(drum);
+        visualGroup.add(drum);
         color = 0x4b748c;
+        assetSwap = {
+          key: 'barrel',
+          fit: {
+            targetW: 0.95,
+            targetH: 1.22,
+            targetD: 0.95,
+            yawOffset: idx * 0.6,
+            brightnessLift: 1.28,
+          },
+        };
       } else if (cfg.kind === 'potting_table') {
         const top = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.16, 1.05), tableMat);
         top.position.y = 0.95;
         top.castShadow = true;
-        grp.add(top);
+        visualGroup.add(top);
         for (const [lx, lz] of [
           [-0.9, -0.4],
           [0.9, -0.4],
@@ -2371,12 +3160,12 @@ export class FarmWorld {
         ]) {
           const leg = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.95, 0.12), mailPostMat);
           leg.position.set(lx, 0.47, lz);
-          grp.add(leg);
+          visualGroup.add(leg);
         }
         for (const px of [-0.55, 0.0, 0.55]) {
           const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.13, 0.3, 7), potMat);
           pot.position.set(px, 1.18, 0);
-          grp.add(pot);
+          visualGroup.add(pot);
         }
         color = 0xc96f4b;
         radius = 1.2;
@@ -2385,48 +3174,276 @@ export class FarmWorld {
         b1.scale.set(1.25, 0.85, 1.15);
         b1.position.y = 0.58;
         b1.castShadow = true;
-        grp.add(b1);
+        visualGroup.add(b1);
         color = 0x528d37;
         radius = 1.05;
+        assetSwap = {
+          key: 'bush',
+          fit: {
+            targetW: 1.75,
+            targetH: 1.45,
+            targetD: 1.75,
+            yawOffset: idx * 0.9,
+            brightnessLift: 1.0,
+            materialColorOverrides: {
+              Leaves: idx % 2 === 0 ? 0x43852e : 0x529639,
+              Tree: 0x5e3f27,
+            },
+          },
+        };
       } else if (cfg.kind === 'mailbox') {
         const post = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.2, 0.16), mailPostMat);
         post.position.y = 0.6;
         post.castShadow = true;
-        grp.add(post);
+        visualGroup.add(post);
         const box = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.32, 0.62), mailboxMat);
         box.position.y = 1.28;
         box.castShadow = true;
-        grp.add(box);
+        visualGroup.add(box);
         color = 0x4c78a6;
         radius = 0.65;
+      } else if (cfg.kind === 'pumpkin') {
+        const pump = new THREE.Mesh(
+          new THREE.DodecahedronGeometry(0.52, 0),
+          new THREE.MeshLambertMaterial({ color: 0xe67e29 }),
+        );
+        pump.scale.set(1.15, 0.85, 1.15);
+        pump.position.y = 0.42;
+        pump.castShadow = true;
+        visualGroup.add(pump);
+        color = 0xe67e29;
+        radius = 0.85;
+        assetSwap = {
+          key: 'crop_pumpkin',
+          fit: {
+            targetW: 1.55,
+            targetH: 0.85,
+            targetD: 1.55,
+            yawOffset: idx * 1.2,
+            brightnessLift: 1.0,
+            materialColorOverrides: {
+              Orange: 0xea8128,
+              Green: 0x569634,
+              DarkGreen: 0x3e7826,
+            },
+          },
+        };
       } else {
         // Wooden farm cart
         const bed = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.55, 1.35), cartMat);
         bed.position.y = 0.78;
         bed.castShadow = true;
-        grp.add(bed);
+        visualGroup.add(bed);
         for (const wz of [-0.75, 0.75]) {
           const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.48, 0.48, 0.16, 8), mailPostMat);
           wheel.rotation.x = Math.PI / 2;
           wheel.position.set(0, 0.48, wz);
           wheel.castShadow = true;
-          grp.add(wheel);
+          visualGroup.add(wheel);
         }
         color = 0x916740;
         radius = 1.3;
+        assetSwap = {
+          key: 'cart',
+          fit: {
+            targetW: 1.85,
+            targetH: 1.65,
+            targetD: 2.45,
+            yawOffset: idx * 0.55,
+            brightnessLift: 1.24,
+          },
+        };
       }
 
       this.root.add(grp);
       this.props.push({
         id: `prop_${idx}`,
         group: grp,
+        visualGroup,
         x: cfg.x,
         z: cfg.z,
         radius,
         destroyed: false,
         color,
+        assetSwap,
       });
     });
+  }
+
+  /**
+   * Asynchronously preloads each unique CC0 `.glb` asset once from `/models/farm/` and swaps
+   * the procedural visual meshes IN-PLACE inside each existing building, tree, and prop container.
+   * Footprint, collision bounds, HP tiers, charring, collapse/topple physics, and rubble stay 100% intact.
+   */
+  private loadAndSwapGlbVisuals(): void {
+    // 1. Swap Tier 2 & Tier 3 destructible buildings
+    for (const b of this.buildings) {
+      if (!b.assetSwap) continue;
+      const { key, fit } = b.assetSwap;
+      void this.assetLibrary.loadAsset(key).then((template) => {
+        if (!template || this.disposed) return;
+        const { group, tintableMaterials } = this.assetLibrary.instantiateFitted(template, fit);
+
+        // Dispose replaced procedural fallback materials cleanly
+        for (const oldEntry of b.tintableMaterials) {
+          oldEntry.mat.dispose();
+        }
+        b.visualGroup.clear();
+        b.visualGroup.add(group);
+        b.tintableMaterials = tintableMaterials;
+
+        // Baked low-poly windmill mesh does not use the procedural detached blade pivot
+        if (key === 'windmill') {
+          b.windmillBlades = undefined;
+        }
+
+        // Preserve any progressive charring already applied if building took hits while loading
+        if (b.hp > 0 && b.hp < b.maxHp) {
+          const dmgRatio = 1 - b.hp / b.maxHp;
+          for (const entry of b.tintableMaterials) {
+            entry.mat.color.copy(entry.baseColor).lerp(_charColor, dmgRatio * 0.44);
+          }
+        }
+      });
+    }
+
+    // 2. Swap interactive farm & orchard trees (keeping grounded shadow + orchard fruit markers!)
+    const treeYawOffsets = [0.2, 1.4, 2.7, 4.1, 5.3];
+    const treeLeafGreens = [0x3d7e2a, 0x4b8f33, 0x336e23, 0x589b3b];
+    this.trees.forEach((tree, idx) => {
+      void this.assetLibrary.loadAsset(tree.assetKey).then((template) => {
+        if (!template || this.disposed) return;
+        const isBroadTree = tree.assetKey === 'tree_2';
+        const { group } = this.assetLibrary.instantiateFitted(template, {
+          targetW: isBroadTree ? 6.2 : 4.8,
+          targetH: isBroadTree ? 6.4 : 6.0,
+          targetD: isBroadTree ? 6.6 : 4.8,
+          fitMode: 'uniform',
+          yawOffset: treeYawOffsets[idx % treeYawOffsets.length],
+          brightnessLift: 1.0,
+          materialColorOverrides: {
+            Leaves: treeLeafGreens[idx % treeLeafGreens.length],
+            Tree: 0x624229,
+          },
+        });
+        tree.visualGroup.clear();
+        tree.visualGroup.add(group);
+      });
+    });
+
+    // 3. Swap Tier 1 hay bales, crates, barrels, wooden carts, pumpkins & bushes
+    for (const prop of this.props) {
+      if (!prop.assetSwap) continue;
+      const { key, fit } = prop.assetSwap;
+      void this.assetLibrary.loadAsset(key).then((template) => {
+        if (!template || this.disposed) return;
+        const { group } = this.assetLibrary.instantiateFitted(template, fit);
+        prop.visualGroup.clear();
+        prop.visualGroup.add(group);
+      });
+    }
+
+    // 4. Swap instanced 3D Crops (Real Rice Paddy, Golden Wheat, Corn with Cobs, Leafy Cabbages)
+    const swapCropKind = (
+      kind: CropKind,
+      assetKey: FarmAssetKey,
+      fit: FitAssetOptions,
+      fallbackMesh: THREE.InstancedMesh,
+      assignBatch: (batch: InstancedGlbBatch) => void,
+    ) => {
+      const list = this.crops.filter((c) => c.kind === kind);
+      if (list.length === 0) return;
+      void this.assetLibrary.loadAsset(assetKey).then((template) => {
+        if (!template || this.disposed) return;
+        const { group } = this.assetLibrary.instantiateFitted(template, fit);
+        const batch = new InstancedGlbBatch(group, list.length, { castShadow: true, receiveShadow: true });
+        assignBatch(batch);
+        for (const crop of list) {
+          this.writeCropMatrix(crop, 0);
+        }
+        batch.markMatrixDirty();
+        this.root.add(batch.group);
+        fallbackMesh.visible = false;
+      });
+    };
+
+    swapCropKind(
+      'rice',
+      'crop_rice',
+      {
+        targetW: 1.65,
+        targetH: 1.55,
+        targetD: 1.65,
+        fitMode: 'uniform',
+        brightnessLift: 1.0,
+        materialColorOverrides: {
+          Green: 0x559633,
+          LightGreen: 0xe2c14a,
+        },
+      },
+      this.riceMesh,
+      (b) => {
+        this.riceGlbBatch = b;
+      },
+    );
+
+    swapCropKind(
+      'wheat',
+      'crop_wheat',
+      {
+        targetW: 1.15,
+        targetH: 1.6,
+        targetD: 1.15,
+        fitMode: 'uniform',
+        brightnessLift: 1.0,
+        materialColorOverrides: {
+          Yellow: 0xe4bb46,
+        },
+      },
+      this.wheatMesh,
+      (b) => {
+        this.wheatGlbBatch = b;
+      },
+    );
+
+    swapCropKind(
+      'corn',
+      'crop_corn',
+      {
+        targetW: 1.35,
+        targetH: 2.35,
+        targetD: 1.35,
+        fitMode: 'uniform',
+        brightnessLift: 1.0,
+        materialColorOverrides: {
+          Green: 0x4b8d2d,
+          Yellow: 0xf4cd42,
+        },
+      },
+      this.cornMesh,
+      (b) => {
+        this.cornGlbBatch = b;
+      },
+    );
+
+    swapCropKind(
+      'cabbage',
+      'crop_cabbage',
+      {
+        targetW: 1.35,
+        targetH: 0.75,
+        targetD: 1.35,
+        fitMode: 'uniform',
+        brightnessLift: 1.0,
+        materialColorOverrides: {
+          DarkGreen: 0x5ca33a,
+        },
+      },
+      this.cabbageMesh,
+      (b) => {
+        this.cabbageGlbBatch = b;
+      },
+    );
   }
 
   /**
@@ -2439,6 +3456,7 @@ export class FarmWorld {
     stats: DestructionStats,
     onCropFlatten?: (cx: number, cz: number) => void,
   ): void {
+    let riceDirty = false;
     let wheatDirty = false;
     let cornDirty = false;
     let cabbageDirty = false;
@@ -2447,16 +3465,15 @@ export class FarmWorld {
       if (circleOverlap(x, z, radius, crop.x, crop.z, 0.55)) {
         crop.trampled = true;
         this.writeCropMatrix(crop, 0);
-        if (crop.kind === 'wheat') wheatDirty = true;
+        if (crop.kind === 'rice') riceDirty = true;
+        else if (crop.kind === 'wheat') wheatDirty = true;
         else if (crop.kind === 'corn') cornDirty = true;
         else cabbageDirty = true;
         registerDestruction(stats, 'crops', 1);
         onCropFlatten?.(crop.x, crop.z);
       }
     }
-    if (wheatDirty) this.wheatMesh.instanceMatrix.needsUpdate = true;
-    if (cornDirty) this.cornMesh.instanceMatrix.needsUpdate = true;
-    if (cabbageDirty) this.cabbageMesh.instanceMatrix.needsUpdate = true;
+    this.markCropBatchDirty(riceDirty, wheatDirty, cornDirty, cabbageDirty);
   }
 
   private damageBuilding(
@@ -2714,6 +3731,7 @@ export class FarmWorld {
     }
 
     // 5. Crops
+    let riceDirty = false;
     let wheatDirty = false;
     let cornDirty = false;
     let cabbageDirty = false;
@@ -2722,7 +3740,8 @@ export class FarmWorld {
       if (pointInBreathCone(originX, originZ, dirX, dirZ, crop.x, crop.z, 0.55, length, cosHalf)) {
         crop.trampled = true;
         this.writeCropMatrix(crop, 0);
-        if (crop.kind === 'wheat') wheatDirty = true;
+        if (crop.kind === 'rice') riceDirty = true;
+        else if (crop.kind === 'wheat') wheatDirty = true;
         else if (crop.kind === 'corn') cornDirty = true;
         else cabbageDirty = true;
         hits++;
@@ -2730,9 +3749,7 @@ export class FarmWorld {
         callbacks.onCropFlatten?.(crop.x, crop.z);
       }
     }
-    if (wheatDirty) this.wheatMesh.instanceMatrix.needsUpdate = true;
-    if (cornDirty) this.cornMesh.instanceMatrix.needsUpdate = true;
-    if (cabbageDirty) this.cabbageMesh.instanceMatrix.needsUpdate = true;
+    this.markCropBatchDirty(riceDirty, wheatDirty, cornDirty, cabbageDirty);
 
     // 6. Trees
     for (const tree of this.trees) {
@@ -2759,7 +3776,23 @@ export class FarmWorld {
     elapsed: number,
     onTreeClingSmoke?: (x: number, y: number, z: number) => void,
     onBuildingToppleSlam?: (ev: BuildingDamageEvent) => void,
+    beastX?: number,
+    beastY?: number,
+    beastZ?: number,
+    onGrassIgnite?: (x: number, z: number) => void,
   ): void {
+    // 0. Zero-CPU GPU grass/wildflower/ground burn mask + wind wave + interactive T-Rex parting uniforms
+    if (this.grassUniforms) {
+      this.grassUniforms.uTime.value = elapsed;
+      if (beastX !== undefined && beastY !== undefined && beastZ !== undefined) {
+        this.grassUniforms.uBeastPos.value.set(beastX, beastY, beastZ);
+      }
+    }
+    if (this.groundBurnUniforms) {
+      this.groundBurnUniforms.uTime.value = elapsed;
+    }
+    this.burnMask.update(dt, onGrassIgnite);
+
     // 1. Update Destructible Buildings (damage jolt, windmill rotation, cave-in / topple collapse & rubble reveal)
     for (const b of this.buildings) {
       if (b.damageCooldown > 0) {
@@ -2861,17 +3894,18 @@ export class FarmWorld {
       }
     }
 
-    // 2. Gentle wind sway for standing golden wheat & corn plots
+    // 2. Gentle wind sway for standing rice paddies, golden wheat & corn plots
+    let riceUpdated = false;
     let wheatUpdated = false;
     let cornUpdated = false;
     for (const crop of this.crops) {
       if (crop.trampled || crop.kind === 'cabbage') continue;
       this.writeCropMatrix(crop, elapsed);
-      if (crop.kind === 'wheat') wheatUpdated = true;
+      if (crop.kind === 'rice') riceUpdated = true;
+      else if (crop.kind === 'wheat') wheatUpdated = true;
       else cornUpdated = true;
     }
-    if (wheatUpdated) this.wheatMesh.instanceMatrix.needsUpdate = true;
-    if (cornUpdated) this.cornMesh.instanceMatrix.needsUpdate = true;
+    this.markCropBatchDirty(riceUpdated, wheatUpdated, cornUpdated, false);
 
     // 3. Subtle pond water shimmer pulse
     if (this.pondWaterMesh) {
@@ -3066,9 +4100,7 @@ export class FarmWorld {
       crop.trampled = false;
       this.writeCropMatrix(crop, 0);
     }
-    this.wheatMesh.instanceMatrix.needsUpdate = true;
-    this.cornMesh.instanceMatrix.needsUpdate = true;
-    this.cabbageMesh.instanceMatrix.needsUpdate = true;
+    this.markCropBatchDirty(true, true, true, true);
 
     // 7. Clear tree smoke & shake
     for (const tree of this.trees) {
@@ -3077,5 +4109,28 @@ export class FarmWorld {
       tree.hasBeenHit = false;
       tree.group.rotation.set(0, 0, 0);
     }
+
+    // 8. Clear persistent grass/ground char & active heat cleanly (preserves baked fuel & zero leaks!)
+    this.burnMask.reset();
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.burnMask.dispose();
+    this.riceGlbBatch?.dispose();
+    this.wheatGlbBatch?.dispose();
+    this.cornGlbBatch?.dispose();
+    this.cabbageGlbBatch?.dispose();
+    this.grassTuftMesh?.geometry.dispose();
+    this.flowerMesh?.geometry.dispose();
+    this.grassMat?.dispose();
+    this.flowerMat?.dispose();
+    this.groundMat?.dispose();
+    this.groundTex?.dispose();
+    this.assetLibrary.dispose();
+    this.barnWallTex.dispose();
+    this.roofMetalTex.dispose();
+    this.siloMetalTex.dispose();
+    this.ghFrameTex.dispose();
   }
 }
