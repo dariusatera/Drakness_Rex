@@ -25,6 +25,22 @@ export interface SkillCooldowns {
   breath: number;
 }
 
+export type StructureTier = 1 | 2 | 3;
+
+export type StructureMaterial = 'wood' | 'glass' | 'metal' | 'stone';
+
+export type StructureCollapseStyle = 'cave_in' | 'topple';
+
+export interface StructureCollider {
+  id: string;
+  x: number;
+  z: number;
+  halfW: number;
+  halfD: number;
+  radius: number;
+  solid: boolean;
+}
+
 export interface DestructionStats {
   total: number;
   poles: number;
@@ -32,6 +48,8 @@ export interface DestructionStats {
   crops: number;
   trees: number;
   props: number;
+  buildings: number;
+  totalBuildings: number;
 }
 
 export interface HudSnapshot {
@@ -158,7 +176,8 @@ export interface DestructibleRect {
   destroyed: boolean;
 }
 
-export const WORLD_HALF_EXTENT = 44;
+export const WORLD_HALF_EXTENT = 54;
+export const BEAST_COLLISION_RADIUS = 1.45;
 
 export const SKILL_COOLDOWNS: SkillCooldowns = {
   slam: 2.6,

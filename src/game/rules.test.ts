@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  circleIntersectsCollider,
   circleOverlap,
+  clampWorldPos,
   createEmptyInput,
   createInitialBeastState,
   createInitialDestructionStats,
   findSpansToSnap,
   pointInBreathCone,
   registerDestruction,
+  resolveBeastBuildingCollisions,
   screenInputToIsoWorld,
   stepBeastSimulation,
 } from './rules';
@@ -20,6 +23,7 @@ import {
   BEAST_BREATH_MIN_DURATION,
   BEAST_BREATH_MIN_LENGTH,
   BEAST_BREATH_QUICK_PUFF_DURATION,
+  BEAST_COLLISION_RADIUS,
   BEAST_DASH_DURATION,
   BEAST_LEAP_SLAM_DURATION,
   BEAST_LEAP_STAGE2_HEIGHT,
@@ -33,6 +37,8 @@ import {
   BEAST_WALK_SPEED,
   INPUT_BUFFER_WINDOW,
   SKILL_COOLDOWNS,
+  StructureCollider,
+  WORLD_HALF_EXTENT,
 } from './types';
 
 test('isometric input projection maps screen right and screen up orthogonally', () => {
@@ -461,4 +467,62 @@ test('Meteor Slam Stage 2 charges over 0.85s at ~20% walk speed, fires apex flar
   assert.equal(partialState.slamStage, 1);
   assert.ok(partialState.cooldowns.slam <= SKILL_COOLDOWNS.slam + 0.01);
   assert.equal(BEAST_SLAM_CHARGE_TIME, 0.85);
+});
+
+test('expanded world bounds, solid building collision, airborne pass-over, and walkable destroyed rubble work cleanly', () => {
+  assert.ok(WORLD_HALF_EXTENT >= 52, `expected expanded WORLD_HALF_EXTENT >= 52, got ${WORLD_HALF_EXTENT}`);
+  const clamped = clampWorldPos(999, -999);
+  assert.equal(clamped.x, WORLD_HALF_EXTENT);
+  assert.equal(clamped.z, -WORLD_HALF_EXTENT);
+
+  const barn: StructureCollider = {
+    id: 'barn_main',
+    x: 4,
+    z: 0,
+    halfW: 3,
+    halfD: 3,
+    radius: Math.hypot(3, 3),
+    solid: true,
+  };
+
+  // Grounded walking into intact barn is pushed outside AABB by BEAST_COLLISION_RADIUS
+  const push = resolveBeastBuildingCollisions(1.2, 0, BEAST_COLLISION_RADIUS, [barn]);
+  assert.equal(push.hitId, 'barn_main');
+  assert.ok(push.x <= barn.x - barn.halfW - BEAST_COLLISION_RADIUS + 1e-4);
+
+  // Circle-vs-AABB destruction overlap accurately detects near edge
+  assert.equal(circleIntersectsCollider(-0.5, 0, 2.0, barn), true);
+  assert.equal(circleIntersectsCollider(-4.0, 0, 2.0, barn), false);
+
+  // Airborne Meteor Slam passes freely over intact roofs without being pushed out
+  const airState = createInitialBeastState();
+  airState.x = 4;
+  airState.z = 0;
+  airState.y = 8.0;
+  airState.action = 'leap_up';
+  airState.actionTimer = 0.28;
+  airState.actionDuration = BEAST_LEAP_UP_DURATION;
+  airState.leapStartX = 0;
+  airState.leapStartZ = 0;
+  airState.leapTargetX = 8;
+  airState.leapTargetZ = 0;
+  const airInput = createEmptyInput();
+  stepBeastSimulation(airState, airInput, 0.02, [barn]);
+  assert.ok(airState.y > 4.0, 'airborne meteor must stay high over roof');
+  assert.ok(airState.x > 1.5 && airState.x < 6.5, 'airborne meteor must not be pushed away from roof');
+
+  // Once destroyed (`solid = false`), T-Rex stomps freely through the charred rubble footprint
+  barn.solid = false;
+  const walkThrough = resolveBeastBuildingCollisions(4, 0, BEAST_COLLISION_RADIUS, [barn]);
+  assert.equal(walkThrough.hitId, null);
+  assert.equal(walkThrough.x, 4);
+  assert.equal(walkThrough.z, 0);
+
+  // Building destruction stats track both smashed count and total points cleanly
+  const stats = createInitialDestructionStats(16);
+  assert.equal(stats.totalBuildings, 16);
+  registerDestruction(stats, 'buildings', 60);
+  registerDestruction(stats, 'buildings', 25);
+  assert.equal(stats.buildings, 2);
+  assert.equal(stats.total, 85);
 });

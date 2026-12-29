@@ -8,6 +8,8 @@
  * nothing ever clashes or muddies the real recorded sound effects.
  */
 
+import { StructureMaterial } from './types';
+
 const SOUNDBANK_URL = '/sfx/soundbank.sbank?v=5';
 
 type SfxKey =
@@ -1418,6 +1420,297 @@ export class SoundEngine {
       gain: 0.68,
       playbackRate: 0.88 + Math.random() * 0.26,
     });
+  }
+
+  /**
+   * Non-lethal Tier 2 / Tier 3 structural hit feedback (rate-limited for clean mixing).
+   */
+  public playStructureDamage(material: StructureMaterial): void {
+    const ctx = this.ready();
+    if (!ctx || !this.sfxBus || !this.passCooldown(`struct_dmg_${material}`, 65)) return;
+    const now = ctx.currentTime;
+
+    if (material === 'glass') {
+      // Short crisp glass pane crackle + light metal frame ting
+      if (this.whiteNoiseBuffer) {
+        const src = ctx.createBufferSource();
+        src.buffer = this.whiteNoiseBuffer;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(jitter(4600, 0.08), now);
+        bp.Q.value = 1.8;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.36, now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+        src.connect(bp).connect(g).connect(this.sfxBus);
+        src.start(now, Math.random() * 0.8);
+        src.stop(now + 0.16);
+      }
+      const ting = ctx.createOscillator();
+      ting.type = 'triangle';
+      ting.frequency.setValueAtTime(jitter(640, 0.05), now);
+      ting.frequency.exponentialRampToValueAtTime(420, now + 0.14);
+      const tG = ctx.createGain();
+      tG.gain.setValueAtTime(0.22, now);
+      tG.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+      ting.connect(tG).connect(this.sfxBus);
+      ting.start(now);
+      ting.stop(now + 0.16);
+      return;
+    }
+
+    if (material === 'metal') {
+      // Resonant metallic dent clang
+      for (const [freq, peak] of [
+        [340, 0.28],
+        [565, 0.2],
+      ] as const) {
+        const osc = ctx.createOscillator();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(jitter(freq, 0.04), now);
+        osc.frequency.exponentialRampToValueAtTime(freq * 0.84, now + 0.2);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(peak, now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+        osc.connect(g).connect(this.sfxBus);
+        osc.start(now);
+        osc.stop(now + 0.24);
+      }
+      return;
+    }
+
+    // Wood / stone structure heavy creak + low thud
+    const key = WOOD_BREAK_KEYS[Math.floor(Math.random() * WOOD_BREAK_KEYS.length)];
+    this.playSample(key, {
+      gain: 0.62,
+      playbackRate: jitter(0.84, 0.08),
+      lowpassHz: 2200,
+    });
+    const thud = ctx.createOscillator();
+    thud.type = 'triangle';
+    thud.frequency.setValueAtTime(jitter(145, 0.05), now);
+    thud.frequency.exponentialRampToValueAtTime(52, now + 0.14);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.32, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    thud.connect(g).connect(this.sfxBus);
+    thud.start(now);
+    thud.stop(now + 0.18);
+  }
+
+  /**
+   * Heavy Building Collapse (Barn, Farmhouse, Windmill, Sheds):
+   * Deep wood/masonry crunch + cascading debris rumble + dual-band low punch (180 -> 48 Hz mobile + PC sub).
+   */
+  public playBuildingCollapse(tier: 2 | 3): void {
+    const ctx = this.ready();
+    if (!ctx || !this.sfxBus || !this.passCooldown('building_collapse', 110)) return;
+    const now = ctx.currentTime;
+    const scale = tier === 3 ? 1.0 : 0.82;
+
+    // 1. PC sub seismic collapse drop (78 -> 26 Hz)
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(jitter(78, 0.04), now);
+    sub.frequency.exponentialRampToValueAtTime(26, now + 0.56);
+    const subG = ctx.createGain();
+    subG.gain.setValueAtTime(0.68 * scale, now);
+    subG.gain.exponentialRampToValueAtTime(0.001, now + 0.62);
+    sub.connect(subG).connect(this.sfxBus);
+    sub.start(now);
+    sub.stop(now + 0.64);
+
+    // 2. Mobile harmonic punch (180 -> 48 Hz saw + triangle through 540 Hz LP)
+    const mob = ctx.createOscillator();
+    mob.type = 'triangle';
+    mob.frequency.setValueAtTime(jitter(180, 0.05), now);
+    mob.frequency.exponentialRampToValueAtTime(48, now + 0.36);
+    const mobSaw = ctx.createOscillator();
+    mobSaw.type = 'sawtooth';
+    mobSaw.frequency.setValueAtTime(jitter(155, 0.05), now);
+    mobSaw.frequency.exponentialRampToValueAtTime(44, now + 0.34);
+    const mobLp = ctx.createBiquadFilter();
+    mobLp.type = 'lowpass';
+    mobLp.frequency.setValueAtTime(540, now);
+    mobLp.frequency.linearRampToValueAtTime(190, now + 0.38);
+    const mobG = ctx.createGain();
+    mobG.gain.setValueAtTime(0.56 * scale, now);
+    mobG.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+    mob.connect(mobLp);
+    mobSaw.connect(mobLp);
+    mobLp.connect(mobG).connect(this.sfxBus);
+    mob.start(now);
+    mobSaw.start(now);
+    mob.stop(now + 0.44);
+    mobSaw.stop(now + 0.44);
+
+    // 3. Cascading timber & masonry debris rumble (swept pink noise + staggered wood snaps)
+    if (this.pinkNoiseBuffer) {
+      const rumble = ctx.createBufferSource();
+      rumble.buffer = this.pinkNoiseBuffer;
+      rumble.loop = true;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(jitter(1950, 0.08), now);
+      lp.frequency.exponentialRampToValueAtTime(175, now + 0.85);
+      lp.Q.value = 1.8;
+      const rG = ctx.createGain();
+      rG.gain.setValueAtTime(0.001, now);
+      rG.gain.linearRampToValueAtTime(0.64 * scale, now + 0.025);
+      rG.gain.exponentialRampToValueAtTime(0.001, now + 0.92);
+      rumble.connect(lp).connect(rG).connect(this.sfxBus);
+      rumble.start(now, Math.random() * 0.7);
+      rumble.stop(now + 0.95);
+    }
+
+    const woodA = WOOD_BREAK_KEYS[Math.floor(Math.random() * WOOD_BREAK_KEYS.length)];
+    const woodB = WOOD_BREAK_KEYS[(Math.floor(Math.random() * WOOD_BREAK_KEYS.length) + 1) % WOOD_BREAK_KEYS.length];
+    this.playSample(woodA, {
+      gain: 0.72 * scale,
+      playbackRate: jitter(0.76, 0.06),
+      lowpassHz: 2300,
+    });
+    this.playSample(woodB, {
+      gain: 0.56 * scale,
+      playbackRate: jitter(0.92, 0.08),
+      delaySec: 0.11,
+      lowpassHz: 2500,
+    });
+    if (tier === 3) {
+      this.playSample('smoke_bomb', {
+        gain: 0.42,
+        playbackRate: jitter(0.86),
+        durationSec: 0.95,
+        fadeOutSec: 0.3,
+        lowpassHz: 1850,
+      });
+    }
+  }
+
+  /**
+   * Glass Greenhouse Shatter: crisp high-frequency shimmering noise burst (2.8kHz-7kHz)
+   * layered with metallic frame clang (rate-limited for Stage 2 mass demolition).
+   */
+  public playGlassShatter(): void {
+    const ctx = this.ready();
+    if (!ctx || !this.sfxBus || !this.passCooldown('glass_shatter', 90)) return;
+    const now = ctx.currentTime;
+
+    // 1. Primary crisp high-frequency glass explosion (2.8kHz - 7kHz)
+    if (this.whiteNoiseBuffer) {
+      const burst = ctx.createBufferSource();
+      burst.buffer = this.whiteNoiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(jitter(4900, 0.08), now);
+      bp.Q.value = 0.85;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.62, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+      burst.connect(bp).connect(g).connect(this.sfxBus);
+      burst.start(now, Math.random() * 0.7);
+      burst.stop(now + 0.38);
+    }
+
+    // 2. Cascading glass shard tinkle tail (7 staggered high shimmer flecks 3.2-6.8kHz)
+    if (this.crackleBuffer) {
+      for (let i = 0; i < 7; i++) {
+        const t = now + 0.03 + i * 0.055 + Math.random() * 0.03;
+        const shard = ctx.createBufferSource();
+        shard.buffer = this.crackleBuffer;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = 3200 + Math.random() * 3600;
+        bp.Q.value = 2.6;
+        const sG = ctx.createGain();
+        sG.gain.setValueAtTime(0.46 * (1 - i / 8), t);
+        sG.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+        shard.connect(bp).connect(sG).connect(this.sfxBus);
+        shard.start(t, Math.random() * 1.4);
+        shard.stop(t + 0.16);
+      }
+    }
+
+    // 3. Metallic greenhouse frame clang + brief impact thud
+    for (const [freq, peak, dur] of [
+      [420, 0.34, 0.32],
+      [695, 0.24, 0.26],
+      [148, 0.38, 0.2],
+    ] as const) {
+      const osc = ctx.createOscillator();
+      osc.type = freq < 200 ? 'triangle' : 'sawtooth';
+      osc.frequency.setValueAtTime(jitter(freq, 0.04), now);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.68, now + dur);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 1800;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(peak, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(lp).connect(g).connect(this.sfxBus);
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    }
+  }
+
+  /**
+   * Metal Silo / Tractor / Truck Crash: resonant metallic clang/groan
+   * (320Hz / 540Hz / 815Hz detuned inharmonic partials) + fiery spark pop + heavy thud.
+   */
+  public playMetalCrash(): void {
+    const ctx = this.ready();
+    if (!ctx || !this.sfxBus || !this.passCooldown('metal_crash', 90)) return;
+    const now = ctx.currentTime;
+
+    // 1. Resonant detuned inharmonic metal groan/clang partials
+    for (const [freq, endFreq, peak, dur] of [
+      [320, 238, 0.42, 0.52],
+      [540, 445, 0.34, 0.44],
+      [815, 710, 0.22, 0.34],
+    ] as const) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(jitter(freq, 0.03), now);
+      osc.frequency.exponentialRampToValueAtTime(endFreq, now + dur);
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(freq * 1.15, now);
+      bp.Q.value = 4.2;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(peak, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(bp).connect(g).connect(this.sfxBus);
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    }
+
+    // 2. Heavy chassis crunch thud (170 -> 46 Hz)
+    const thud = ctx.createOscillator();
+    thud.type = 'triangle';
+    thud.frequency.setValueAtTime(jitter(170, 0.04), now);
+    thud.frequency.exponentialRampToValueAtTime(46, now + 0.32);
+    const tG = ctx.createGain();
+    tG.gain.setValueAtTime(0.56, now);
+    tG.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    thud.connect(tG).connect(this.sfxBus);
+    thud.start(now);
+    thud.stop(now + 0.38);
+
+    // 3. Fiery metallic spark pop burst
+    if (this.crackleBuffer) {
+      const sp = ctx.createBufferSource();
+      sp.buffer = this.crackleBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = jitter(2900, 0.1);
+      bp.Q.value = 1.4;
+      const sG = ctx.createGain();
+      sG.gain.setValueAtTime(0.45, now + 0.02);
+      sG.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+      sp.connect(bp).connect(sG).connect(this.sfxBus);
+      sp.start(now + 0.02, Math.random() * 1.2);
+      sp.stop(now + 0.3);
+    }
   }
 
   public playCropRustle(): void {

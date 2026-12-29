@@ -6,6 +6,7 @@ import {
   BEAST_BREATH_MIN_CHARGE,
   BEAST_BREATH_MIN_DURATION,
   BEAST_BREATH_QUICK_PUFF_DURATION,
+  BEAST_COLLISION_RADIUS,
   BEAST_DASH_DURATION,
   BEAST_DASH_SPEED,
   BEAST_LEAP_HEIGHT,
@@ -30,6 +31,7 @@ import {
   METEOR_MELT_END,
   SKILL_COOLDOWNS,
   StepEvents,
+  StructureCollider,
   WORLD_HALF_EXTENT,
 } from './types';
 
@@ -87,7 +89,7 @@ export function createInitialBeastState(): BeastState {
   };
 }
 
-export function createInitialDestructionStats(): DestructionStats {
+export function createInitialDestructionStats(totalBuildings = 0): DestructionStats {
   return {
     total: 0,
     poles: 0,
@@ -95,6 +97,8 @@ export function createInitialDestructionStats(): DestructionStats {
     crops: 0,
     trees: 0,
     props: 0,
+    buildings: 0,
+    totalBuildings,
   };
 }
 
@@ -181,10 +185,79 @@ export function clampWorldPos(x: number, z: number): { x: number; z: number } {
   };
 }
 
+/**
+ * Resolves solid circle-vs-AABB collisions for intact Tier 2 & Tier 3 buildings.
+ * Destroyed structures (`solid === false`) are skipped so the T-Rex walks freely across charred rubble.
+ */
+export function resolveBeastBuildingCollisions(
+  x: number,
+  z: number,
+  beastRadius: number,
+  colliders: ReadonlyArray<StructureCollider>,
+): { x: number; z: number; hitId: string | null } {
+  let rx = x;
+  let rz = z;
+  let hitId: string | null = null;
+
+  // Two passes stabilize corner contacts between adjacent buildings (e.g., barn + silos)
+  for (let pass = 0; pass < 2; pass++) {
+    for (const col of colliders) {
+      if (!col.solid) continue;
+      const minX = col.x - col.halfW;
+      const maxX = col.x + col.halfW;
+      const minZ = col.z - col.halfD;
+      const maxZ = col.z + col.halfD;
+
+      const closestX = Math.max(minX, Math.min(rx, maxX));
+      const closestZ = Math.max(minZ, Math.min(rz, maxZ));
+      const dx = rx - closestX;
+      const dz = rz - closestZ;
+      const distSq = dx * dx + dz * dz;
+
+      if (distSq < beastRadius * beastRadius) {
+        hitId = col.id;
+        if (distSq > 1e-6) {
+          const dist = Math.sqrt(distSq);
+          const push = beastRadius - dist;
+          rx += (dx / dist) * push;
+          rz += (dz / dist) * push;
+        } else {
+          // Beast center is inside AABB (e.g. reformed on non-lethal landing): eject via shortest axis
+          const penLeft = Math.abs(rx - minX);
+          const penRight = Math.abs(maxX - rx);
+          const penTop = Math.abs(rz - minZ);
+          const penBottom = Math.abs(maxZ - rz);
+          const minPen = Math.min(penLeft, penRight, penTop, penBottom);
+          if (minPen === penLeft) rx = minX - beastRadius;
+          else if (minPen === penRight) rx = maxX + beastRadius;
+          else if (minPen === penTop) rz = minZ - beastRadius;
+          else rz = maxZ + beastRadius;
+        }
+      }
+    }
+  }
+
+  return { x: rx, z: rz, hitId };
+}
+
+export function circleIntersectsCollider(
+  cx: number,
+  cz: number,
+  radius: number,
+  col: Pick<StructureCollider, 'x' | 'z' | 'halfW' | 'halfD'>,
+): boolean {
+  const closestX = Math.max(col.x - col.halfW, Math.min(cx, col.x + col.halfW));
+  const closestZ = Math.max(col.z - col.halfD, Math.min(cz, col.z + col.halfD));
+  const dx = cx - closestX;
+  const dz = cz - closestZ;
+  return dx * dx + dz * dz <= radius * radius;
+}
+
 export function stepBeastSimulation(
   state: BeastState,
   input: InputState,
   rawDt: number,
+  colliders?: ReadonlyArray<StructureCollider>,
 ): StepEvents {
   const dt = Math.min(Math.max(rawDt, 0), 0.05);
 
@@ -829,6 +902,29 @@ export function stepBeastSimulation(
     }
   }
 
+  // Enforce solid building collision ONLY when grounded (airborne Meteor Slam sails cleanly over roofs,
+  // and on the exact slamImpact frame we let destruction resolve first so demolished buildings open immediately!)
+  if (
+    colliders &&
+    colliders.length > 0 &&
+    !events.slamImpact &&
+    state.y < 1.2 &&
+    state.action !== 'leap_up' &&
+    state.action !== 'leap_slam'
+  ) {
+    const resolved = resolveBeastBuildingCollisions(
+      state.x,
+      state.z,
+      BEAST_COLLISION_RADIUS,
+      colliders,
+    );
+    if (resolved.hitId !== null) {
+      const clamped = clampWorldPos(resolved.x, resolved.z);
+      state.x = clamped.x;
+      state.z = clamped.z;
+    }
+  }
+
   if (state.action !== 'breath_charge') {
     input.breathReleased = false;
   }
@@ -902,7 +998,7 @@ export function circleOverlap(
 
 export function registerDestruction(
   stats: DestructionStats,
-  category: 'poles' | 'fences' | 'crops' | 'trees' | 'props',
+  category: 'poles' | 'fences' | 'crops' | 'trees' | 'props' | 'buildings',
   points = 1,
 ): void {
   stats[category] += 1;

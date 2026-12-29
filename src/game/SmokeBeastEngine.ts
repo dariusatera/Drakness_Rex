@@ -1,16 +1,18 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SoundEngine } from './audio';
-import { FarmWorld } from './farmWorld';
+import { BuildingDamageEvent, FarmWorld } from './farmWorld';
 import {
   pickActiveGamepad,
   RumblePreset,
   XboxGamepadController,
 } from './gamepad';
 import {
+  clampWorldPos,
   createEmptyInput,
   createInitialBeastState,
   createInitialDestructionStats,
+  resolveBeastBuildingCollisions,
   screenInputToIsoWorld,
   stepBeastSimulation,
 } from './rules';
@@ -21,6 +23,7 @@ import {
   BEAST_BREATH_MAX_LENGTH,
   BEAST_BREATH_MIN_CHARGE,
   BEAST_BREATH_MIN_LENGTH,
+  BEAST_COLLISION_RADIUS,
   BEAST_LMB_HOLD_THRESHOLD,
   BEAST_SLAM_HOLD_THRESHOLD,
   BEAST_SLAM_STAGE2_CANCEL_TIME,
@@ -162,7 +165,7 @@ export class SmokeBeastEngine {
     // 2. Bright sunlit pastel countryside scene & environment map
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#77a645');
-    this.scene.fog = new THREE.Fog('#9ec173', 78, 128);
+    this.scene.fog = new THREE.Fog('#9ec173', 84, 142);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -179,8 +182,8 @@ export class SmokeBeastEngine {
     this.dirLight.shadow.mapSize.width = 1024;
     this.dirLight.shadow.mapSize.height = 1024;
     this.dirLight.shadow.camera.near = 5;
-    this.dirLight.shadow.camera.far = 115;
-    const sd = 28;
+    this.dirLight.shadow.camera.far = 125;
+    const sd = 34;
     this.dirLight.shadow.camera.left = -sd;
     this.dirLight.shadow.camera.right = sd;
     this.dirLight.shadow.camera.top = sd;
@@ -244,7 +247,7 @@ export class SmokeBeastEngine {
 
     this.beastState = createInitialBeastState();
     this.input = createEmptyInput();
-    this.destruction = createInitialDestructionStats();
+    this.destruction = createInitialDestructionStats(this.farm.getTotalBuildingCount());
 
     this.camTargetX = this.beastState.x - 1.5;
     this.camTargetZ = this.beastState.z - 2.5;
@@ -707,7 +710,7 @@ export class SmokeBeastEngine {
     this.meteorForm.reset();
     this.beastState = createInitialBeastState();
     this.beastRig.resetGait(this.beastState);
-    this.destruction = createInitialDestructionStats();
+    this.destruction = createInitialDestructionStats(this.farm.getTotalBuildingCount());
     this.combo = 0;
     this.comboTimer = 0;
     this.clearHeldInputs();
@@ -761,6 +764,47 @@ export class SmokeBeastEngine {
           );
         }
         this.bumpCombo(1);
+      },
+      onBuildingDamage: (ev: BuildingDamageEvent) => {
+        this.sound.playStructureDamage(ev.material);
+        this.rumble('wood');
+        this.vfx.spawnBuildingDamageVfx(
+          ev.x,
+          ev.z,
+          ev.halfW,
+          ev.halfD,
+          ev.height,
+          ev.material,
+          ev.debrisColors,
+          ev.dirX,
+          ev.dirZ,
+        );
+        this.beastState.trauma = Math.min(1, this.beastState.trauma + 0.24);
+        this.bumpCombo(2);
+      },
+      onBuildingCollapse: (ev: BuildingDamageEvent) => {
+        if (ev.material === 'glass') {
+          this.sound.playGlassShatter();
+        } else if (ev.material === 'metal') {
+          this.sound.playMetalCrash();
+        } else {
+          this.sound.playBuildingCollapse(ev.tier);
+        }
+        this.rumble('slam');
+        this.vfx.spawnBuildingCollapseVfx(
+          ev.x,
+          ev.z,
+          ev.halfW,
+          ev.halfD,
+          ev.height,
+          ev.tier,
+          ev.material,
+          ev.debrisColors,
+          ev.dirX,
+          ev.dirZ,
+        );
+        this.beastState.trauma = Math.min(1, this.beastState.trauma + (ev.tier === 3 ? 0.82 : 0.55));
+        this.bumpCombo(ev.tier === 3 ? 8 : 4);
       },
     };
   }
@@ -939,7 +983,7 @@ export class SmokeBeastEngine {
         this.input.slamTargetZ = null;
       }
 
-      const events = stepBeastSimulation(this.beastState, this.input, dt);
+      const events = stepBeastSimulation(this.beastState, this.input, dt, this.farm.buildings);
 
       if (events.biteSnap) {
         const { dirX, dirZ } = events.biteSnap;
@@ -975,6 +1019,8 @@ export class SmokeBeastEngine {
           dirZ,
           this.destruction,
           biteHitCallbacks,
+          1,
+          0.12,
         );
         if (hits > 0) {
           this.sound.playBiteCrunch();
@@ -1052,27 +1098,39 @@ export class SmokeBeastEngine {
         this.rumble('slam');
         this.meteorForm.onSlamImpact(x, z, this.beastState);
         if (stage === 2) {
-          // Stage 2 Wave 1 — Blazing Core Starburst (radius 1.15x Stage 1)
+          // Stage 2 Wave 1 — Blazing Core Starburst (radius 1.15x Stage 1, 5+ dmg instant demolition!)
           this.sound.playStage2ImpactWave1();
           this.vfx.spawnMeteorCrater(x, z, 2);
-          this.farm.applyDestructionArea(x, z, 6.2 * 1.15, 0, 0, this.destruction, hitCallbacks);
+          this.farm.applyDestructionArea(x, z, 6.2 * 1.15, 0, 0, this.destruction, hitCallbacks, 5, 0);
         } else {
-          // Stage 1 — Crisp Dark Smoke Slam (standard radius 6.2)
+          // Stage 1 — Crisp Dark Smoke Slam (radius 6.2, 3 dmg = instant Tier 2 demolition!)
           this.sound.playMeteorSlam();
           this.vfx.spawnMeteorCrater(x, z, 1);
-          this.farm.applyDestructionArea(x, z, 6.2, 0, 0, this.destruction, hitCallbacks);
+          this.farm.applyDestructionArea(x, z, 6.2, 0, 0, this.destruction, hitCallbacks, 3, 0);
+        }
+        // If T-Rex landed on a Tier 3 landmark that survived Stage 1, slide cleanly outside its intact footprint
+        const postImpactCol = resolveBeastBuildingCollisions(
+          this.beastState.x,
+          this.beastState.z,
+          BEAST_COLLISION_RADIUS,
+          this.farm.buildings,
+        );
+        if (postImpactCol.hitId !== null) {
+          const clamped = clampWorldPos(postImpactCol.x, postImpactCol.z);
+          this.beastState.x = clamped.x;
+          this.beastState.z = clamped.z;
         }
         this.emitHud();
       }
 
       if (events.slamAftershock) {
-        // Stage 2 Wave 2 (t = 0.14s) — Rolling Aftershock Ring (~1.7x Stage 1 radius)
+        // Stage 2 Wave 2 (t = 0.14s) — Rolling Aftershock Ring (~1.7x Stage 1 radius, 5+ dmg catastrophic demolition!)
         const { x, z } = events.slamAftershock;
         this.sound.playStage2AftershockWave2();
         this.rumble('slam');
         this.meteorForm.onSlamAftershock(x, z);
         this.vfx.spawnMeteorAftershock(x, z);
-        this.farm.applyDestructionArea(x, z, 6.2 * 1.7, 0, 0, this.destruction, hitCallbacks);
+        this.farm.applyDestructionArea(x, z, 6.2 * 1.7, 0, 0, this.destruction, hitCallbacks, 5, 0);
       }
 
       if (events.slamRoarFinisher) {
@@ -1102,6 +1160,8 @@ export class SmokeBeastEngine {
           dirZ,
           this.destruction,
           hitCallbacks,
+          1,
+          0.2,
         );
       }
 
@@ -1114,13 +1174,15 @@ export class SmokeBeastEngine {
         const { x, z, dirX, dirZ } = events.dashTrenchPoint;
         this.vfx.spawnDashTrenchSegment(x, z, dirX, dirZ);
         this.farm.applyDestructionArea(
-          this.beastState.x + dirX * 1.4,
-          this.beastState.z + dirZ * 1.4,
+          this.beastState.x + dirX * 1.6,
+          this.beastState.z + dirZ * 1.6,
           3.2,
           dirX,
           dirZ,
           this.destruction,
           hitCallbacks,
+          2,
+          0.36,
         );
       }
 
@@ -1211,6 +1273,8 @@ export class SmokeBeastEngine {
         halfAngle,
         this.destruction,
         breathHitCallbacks,
+        1,
+        power >= 0.85 ? 0.24 : 0.32,
       );
     }
 
@@ -1230,21 +1294,35 @@ export class SmokeBeastEngine {
             : 0.09;
     this.sound.updateSmokeAura(this.phase === 'playing', auraIntensity);
 
-    this.farm.update(dt, this.elapsed, (cx, cy, cz) => {
-      this.vfx.emitSmokeDroplet(
-        cx,
-        cy,
-        cz,
-        (Math.random() - 0.5) * 0.6,
-        1.1 + Math.random() * 0.9,
-        (Math.random() - 0.5) * 0.6,
-        0.75,
-        1.15,
-      );
-    });
+    this.farm.update(
+      dt,
+      this.elapsed,
+      (cx, cy, cz) => {
+        this.vfx.emitSmokeDroplet(
+          cx,
+          cy,
+          cz,
+          (Math.random() - 0.5) * 0.6,
+          1.1 + Math.random() * 0.9,
+          (Math.random() - 0.5) * 0.6,
+          0.75,
+          1.15,
+        );
+      },
+      (ev) => {
+        // Tall toppling structure (Silo, Windmill, Water Tower) slams into the dirt!
+        if (ev.material === 'metal') {
+          this.sound.playMetalCrash();
+        } else {
+          this.sound.playBuildingCollapse(ev.tier);
+        }
+        this.vfx.spawnBuildingToppleSlamVfx(ev.x, ev.z, ev.material, ev.debrisColors);
+        this.beastState.trauma = Math.min(1, this.beastState.trauma + 0.45);
+      },
+    );
 
     this.vfx.update(dt, this.elapsed, (wx, wz, dx, dz) => {
-      this.farm.applyDestructionArea(wx, wz, 1.85, dx, dz, this.destruction, hitCallbacks);
+      this.farm.applyDestructionArea(wx, wz, 1.85, dx, dz, this.destruction, hitCallbacks, 1, 0.24);
     });
 
     // Smooth damped orthographic camera follow with slight velocity lead + Meteor Charge aim preview

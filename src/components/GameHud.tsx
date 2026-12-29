@@ -241,6 +241,11 @@ export function GameHud({
             )}
           </div>
           <div className="mt-0.5 flex items-center gap-1 sm:gap-1.5 text-[9px] sm:text-[10px] font-semibold text-[#c5badf] tabular-nums">
+            <span className="text-[#ffd93b]">
+              Structures {hud.destruction.buildings}
+              {hud.destruction.totalBuildings > 0 ? `/${hud.destruction.totalBuildings}` : ''}
+            </span>
+            <span aria-hidden="true">·</span>
             <span>Poles {hud.destruction.poles}</span>
             <span aria-hidden="true">·</span>
             <span>Fences {hud.destruction.fences}</span>

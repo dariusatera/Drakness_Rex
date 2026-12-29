@@ -746,147 +746,267 @@ export function createPixelBlitMaterial(texture: THREE.Texture): THREE.ShaderMat
  * green grass with dappled tufts, curved asphalt road corner, and furrowed crop beds.
  */
 export function createFarmGroundTexture(): THREE.CanvasTexture {
-  const size = 1024;
+  const size = 1280;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
 
-  // Deterministic PRNG for repeatable lush farm grass pixels
+  // Deterministic PRNG for repeatable lush cozy-pastel countryside pixels
   let seed = 1337;
   const rand = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
     return seed / 4294967296;
   };
 
-  // World coordinate [-70, +70] maps to [0, 1024]
-  const worldToPx = (w: number) => ((w + 70) / 140) * size;
-  const scalePx = (len: number) => (len / 140) * size;
+  // World coordinate [-80, +80] maps to [0, 1280] (160x160 expanded map plane)
+  const worldToPx = (w: number) => ((w + 80) / 160) * size;
+  const scalePx = (len: number) => (len / 160) * size;
 
-  // 1. Base lush sunlit meadow grass (rich painterly countryside olive/meadow green)
-  ctx.fillStyle = '#6f9c3b';
+  // 1. Base lush sunlit pastel meadow grass
+  ctx.fillStyle = '#74a341';
   ctx.fillRect(0, 0, size, size);
 
-  // Broad painterly sunlit/shaded meadow patches
-  const grassTones = ['#7aa743', '#628e33', '#84b049', '#58822d', '#6d9839'];
-  for (let i = 0; i < 480; i++) {
+  // Broad painterly sunlit/shaded pastel meadow patches
+  const grassTones = ['#82b24a', '#699738', '#8ebe54', '#5f8b32', '#78a844', '#94c45a'];
+  for (let i = 0; i < 640; i++) {
     ctx.fillStyle = grassTones[Math.floor(rand() * grassTones.length)];
     const x = Math.floor(rand() * size);
     const y = Math.floor(rand() * size);
-    const w = 12 + Math.floor(rand() * 46);
-    const h = 10 + Math.floor(rand() * 36);
+    const w = 14 + Math.floor(rand() * 54);
+    const h = 12 + Math.floor(rand() * 44);
     ctx.fillRect(x, y, w, h);
   }
 
+  // Soft sunlit meadow clearings & darker forest perimeter shading outside playable extent
+  ctx.save();
+  const edgeGrad = ctx.createRadialGradient(
+    size * 0.5,
+    size * 0.5,
+    scalePx(46),
+    size * 0.5,
+    size * 0.5,
+    scalePx(76),
+  );
+  edgeGrad.addColorStop(0, 'rgba(0,0,0,0)');
+  edgeGrad.addColorStop(1, 'rgba(34, 62, 22, 0.36)');
+  ctx.fillStyle = edgeGrad;
+  ctx.fillRect(0, 0, size, size);
+  ctx.restore();
+
   // Crisp pixel grass blade dither specks across the entire meadow
-  const speckColors = ['#91be52', '#4c7324', '#9ec95b', '#446820'];
-  for (let i = 0; i < 8200; i++) {
+  const speckColors = ['#9cc95e', '#527c28', '#a8d367', '#4a7223', '#8cb950'];
+  for (let i = 0; i < 12500; i++) {
     ctx.fillStyle = speckColors[Math.floor(rand() * speckColors.length)];
     const x = Math.floor(rand() * (size / 2)) * 2;
     const y = Math.floor(rand() * (size / 2)) * 2;
     ctx.fillRect(x, y, 2, 2 + Math.floor(rand() * 3));
   }
 
-  // 2. Warm earthy ochre/tan dirt crossroads & farmyard clearing
-  const drawDirtPath = (
-    x1: number,
-    z1: number,
-    x2: number,
-    z2: number,
-    widthWorld: number,
-  ) => {
+  // 2. Winding warm ochre/tan dirt road loop with worn wheel ruts
+  const drawWindingDirtRoad = (pts: ReadonlyArray<[number, number]>, widthWorld: number) => {
+    if (pts.length < 2) return;
+    const tracePath = (offsetX = 0, offsetZ = 0) => {
+      ctx.beginPath();
+      ctx.moveTo(worldToPx(pts[0][0] + offsetX), worldToPx(pts[0][1] + offsetZ));
+      for (let i = 1; i < pts.length - 1; i++) {
+        const xc = (pts[i][0] + pts[i + 1][0]) * 0.5 + offsetX;
+        const zc = (pts[i][1] + pts[i + 1][1]) * 0.5 + offsetZ;
+        ctx.quadraticCurveTo(
+          worldToPx(pts[i][0] + offsetX),
+          worldToPx(pts[i][1] + offsetZ),
+          worldToPx(xc),
+          worldToPx(zc),
+        );
+      }
+      const last = pts[pts.length - 1];
+      ctx.lineTo(worldToPx(last[0] + offsetX), worldToPx(last[1] + offsetZ));
+    };
+
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    // Grassy-dirt transition border
-    ctx.strokeStyle = '#7e7d3c';
-    ctx.lineWidth = scalePx(widthWorld + 2.4);
-    ctx.beginPath();
-    ctx.moveTo(worldToPx(x1), worldToPx(z1));
-    ctx.lineTo(worldToPx(x2), worldToPx(z2));
+
+    // Grassy-ochre soft transition verge
+    ctx.strokeStyle = '#84863f';
+    ctx.lineWidth = scalePx(widthWorld + 2.5);
+    tracePath();
     ctx.stroke();
 
     // Rich warm ochre main dirt
-    ctx.strokeStyle = '#a47746';
+    ctx.strokeStyle = '#ad7f4b';
     ctx.lineWidth = scalePx(widthWorld);
-    ctx.beginPath();
-    ctx.moveTo(worldToPx(x1), worldToPx(z1));
-    ctx.lineTo(worldToPx(x2), worldToPx(z2));
+    tracePath();
     ctx.stroke();
 
-    // Sunlit dusty ochre center highlight
-    ctx.strokeStyle = '#b68955';
-    ctx.lineWidth = scalePx(widthWorld * 0.56);
-    ctx.beginPath();
-    ctx.moveTo(worldToPx(x1), worldToPx(z1));
-    ctx.lineTo(worldToPx(x2), worldToPx(z2));
+    // Sunlit dusty tan center highlight
+    ctx.strokeStyle = '#c1955e';
+    ctx.lineWidth = scalePx(widthWorld * 0.54);
+    tracePath();
     ctx.stroke();
+
+    // Worn twin wagon/tractor wheel ruts
+    if (widthWorld >= 4.4) {
+      const rutOff = widthWorld * 0.2;
+      ctx.strokeStyle = 'rgba(126, 86, 44, 0.58)';
+      ctx.lineWidth = scalePx(0.68);
+      tracePath(-rutOff * 0.65, -rutOff * 0.65);
+      ctx.stroke();
+      tracePath(rutOff * 0.65, rutOff * 0.65);
+      ctx.stroke();
+    }
+
     ctx.restore();
   };
 
-  // Main diagonal / cross farm dirt roads matching the video crossroads
-  drawDirtPath(-55, 6, 55, 2, 7.6);
-  drawDirtPath(-4, -48, 2, 55, 7.4);
-  // Spur into the barn/tractor yard (north-west / top area)
-  drawDirtPath(-4, -8, -19, -15, 11.0);
-  drawDirtPath(-18, -14, 10, -18, 9.5);
+  // Main East-West countryside lane linking Village -> Crossroads -> Greenhouses/Orchard
+  drawWindingDirtRoad(
+    [
+      [-58, 5],
+      [-26, 5.5],
+      [-3, 3.2],
+      [20, 2.0],
+      [46, 4.0],
+      [62, 5.5],
+    ],
+    7.2,
+  );
+  // Central North-South Farm Spine
+  drawWindingDirtRoad(
+    [
+      [-2, -52],
+      [-2.5, -24],
+      [-2.2, 3.2],
+      [0.5, 25],
+      [2.5, 52],
+    ],
+    6.8,
+  );
+  // Zone 1 Barnyard Loop (Barn, Silos, Tractor, Windmill, Water Tower)
+  drawWindingDirtRoad(
+    [
+      [-2.5, -12],
+      [-15, -13],
+      [-28, -16],
+      [-28, -32],
+      [-12, -33],
+      [-2.5, -28],
+    ],
+    6.2,
+  );
+  // Zone 2 Greenhouse Nursery Loop (NE)
+  drawWindingDirtRoad(
+    [
+      [-2.5, -28],
+      [15, -33],
+      [38, -28],
+      [39, -11],
+      [22, 2.0],
+    ],
+    5.4,
+  );
+  // Zone 3 Orchard & Pond Lane (SE)
+  drawWindingDirtRoad(
+    [
+      [0.5, 24],
+      [17, 25],
+      [28, 29],
+    ],
+    4.8,
+  );
+  // Zone 4 Roadside Village Lane (SW)
+  drawWindingDirtRoad(
+    [
+      [-16, 5.2],
+      [-20, 15],
+      [-20, 28],
+      [-38, 28],
+    ],
+    5.2,
+  );
 
-  // Broad dirt clearing around the central crossroads & barn yard
-  ctx.fillStyle = '#a47746';
+  // Broad warm ochre clearings at crossroads and barnyard plaza
+  ctx.fillStyle = '#ad7f4b';
   ctx.beginPath();
-  ctx.ellipse(worldToPx(-2), worldToPx(3), scalePx(9.5), scalePx(7.5), 0.15, 0, Math.PI * 2);
+  ctx.ellipse(worldToPx(-2.5), worldToPx(3.0), scalePx(9.2), scalePx(7.4), 0.12, 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.fillStyle = '#b48753';
+  ctx.fillStyle = '#bc905a';
   ctx.beginPath();
-  ctx.ellipse(worldToPx(-14), worldToPx(-14), scalePx(13.5), scalePx(9.0), -0.1, 0, Math.PI * 2);
+  ctx.ellipse(worldToPx(-16.5), worldToPx(-16.5), scalePx(14.5), scalePx(9.6), -0.08, 0, Math.PI * 2);
   ctx.fill();
 
-  // Add dusty dirt speckles & pebbles along the crossroads
-  const dirtSpecks = ['#8c6236', '#c49966', '#7d562f', '#af824f'];
-  for (let i = 0; i < 2800; i++) {
-    const wx = -42 + rand() * 84;
-    const wz = -42 + rand() * 84;
-    const onRoadX = Math.abs(wz - 4) < 5.5;
-    const onRoadZ = Math.abs(wx + 1) < 5.2;
-    const inYard = Math.hypot(wx + 13, wz + 14) < 15;
-    if (onRoadX || onRoadZ || inYard) {
+  // Dusty ochre speckles & tiny pebbles across roads and yards
+  const dirtSpecks = ['#906639', '#cea36e', '#7f5830', '#b78a56'];
+  for (let i = 0; i < 4200; i++) {
+    const wx = -54 + rand() * 108;
+    const wz = -50 + rand() * 100;
+    const onMainX = Math.abs(wz - 3.6) < 4.5;
+    const onMainZ = Math.abs(wx + 1.0) < 4.2;
+    const inYard = Math.hypot(wx + 16, wz + 17) < 16;
+    if (onMainX || onMainZ || inYard) {
       ctx.fillStyle = dirtSpecks[Math.floor(rand() * dirtSpecks.length)];
       ctx.fillRect(Math.floor(worldToPx(wx)), Math.floor(worldToPx(wz)), 3, 2);
     }
   }
 
-  // 3. Curved asphalt road corner on the far west/north-west side (like video 00:00 & 00:08)
+  // 3. Curved slate asphalt countryside road on the far western Village Corridor
   ctx.save();
   ctx.lineCap = 'round';
-  ctx.strokeStyle = '#858d88'; // gravel shoulder
-  ctx.lineWidth = scalePx(9.6);
+  ctx.strokeStyle = '#929992'; // gravel shoulder
+  ctx.lineWidth = scalePx(9.4);
   ctx.beginPath();
-  ctx.moveTo(worldToPx(-68), worldToPx(-16));
-  ctx.quadraticCurveTo(worldToPx(-33), worldToPx(-14), worldToPx(-26), worldToPx(38));
-  ctx.lineTo(worldToPx(-24), worldToPx(68));
+  ctx.moveTo(worldToPx(-76), worldToPx(-24));
+  ctx.quadraticCurveTo(worldToPx(-47), worldToPx(-14), worldToPx(-45), worldToPx(34));
+  ctx.lineTo(worldToPx(-43), worldToPx(76));
   ctx.stroke();
 
-  ctx.strokeStyle = '#575d68'; // cool slate asphalt
-  ctx.lineWidth = scalePx(7.4);
+  ctx.strokeStyle = '#5c6470'; // pastel slate asphalt
+  ctx.lineWidth = scalePx(7.2);
   ctx.beginPath();
-  ctx.moveTo(worldToPx(-68), worldToPx(-16));
-  ctx.quadraticCurveTo(worldToPx(-33), worldToPx(-14), worldToPx(-26), worldToPx(38));
-  ctx.lineTo(worldToPx(-24), worldToPx(68));
+  ctx.moveTo(worldToPx(-76), worldToPx(-24));
+  ctx.quadraticCurveTo(worldToPx(-47), worldToPx(-14), worldToPx(-45), worldToPx(34));
+  ctx.lineTo(worldToPx(-43), worldToPx(76));
   ctx.stroke();
 
-  // Subtle asphalt edge line
-  ctx.strokeStyle = '#bcc2bc';
+  ctx.strokeStyle = '#cfd5ce';
   ctx.lineWidth = scalePx(0.45);
   ctx.setLineDash([12, 10]);
   ctx.beginPath();
-  ctx.moveTo(worldToPx(-68), worldToPx(-16));
-  ctx.quadraticCurveTo(worldToPx(-33), worldToPx(-14), worldToPx(-26), worldToPx(38));
-  ctx.lineTo(worldToPx(-24), worldToPx(68));
+  ctx.moveTo(worldToPx(-76), worldToPx(-24));
+  ctx.quadraticCurveTo(worldToPx(-47), worldToPx(-14), worldToPx(-45), worldToPx(34));
+  ctx.lineTo(worldToPx(-43), worldToPx(76));
   ctx.stroke();
   ctx.restore();
 
-  // 4. Neat tilled dark-brown crop soil beds (south-west, south-east, and north-east plots)
+  // 4. Cozy stepping stone paths (Farmhouse Cottage porch -> lane, Greenhouse walkway)
+  const drawSteppingStones = (stones: ReadonlyArray<[number, number, number]>) => {
+    for (const [sx, sz, r] of stones) {
+      ctx.fillStyle = '#7e7d75';
+      ctx.beginPath();
+      ctx.ellipse(worldToPx(sx) + 1.5, worldToPx(sz) + 1.5, scalePx(r), scalePx(r * 0.78), 0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#d3cdc0';
+      ctx.beginPath();
+      ctx.ellipse(worldToPx(sx), worldToPx(sz), scalePx(r), scalePx(r * 0.78), 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+  drawSteppingStones([
+    [-25.5, 21.5, 0.75],
+    [-23.6, 21.2, 0.68],
+    [-21.8, 20.8, 0.72],
+    [15.5, -18.5, 0.7],
+    [18.0, -18.5, 0.72],
+    [20.6, -18.2, 0.68],
+    [23.2, -18.0, 0.74],
+    [26.0, -18.2, 0.7],
+    [28.8, -18.6, 0.72],
+    [25.5, 31.2, 0.72],
+    [27.4, 32.8, 0.68],
+  ]);
+
+  // 5. Neat tilled crop soil plots (Zone 3 Golden Crop Fields) & flower nursery beds (Zone 2)
   const drawCropPlot = (
     cx: number,
     cz: number,
@@ -894,48 +1014,91 @@ export function createFarmGroundTexture(): THREE.CanvasTexture {
     depthW: number,
     rows: number,
     horizontal = true,
+    soilDark = '#4a331f',
+    soilLight = '#6c5035',
   ) => {
     const left = worldToPx(cx - widthW / 2);
     const top = worldToPx(cz - depthW / 2);
     const pw = scalePx(widthW);
     const ph = scalePx(depthW);
 
-    // Outer border soil
-    ctx.fillStyle = '#533b25';
+    ctx.fillStyle = '#573d26';
     ctx.fillRect(left - 2, top - 2, pw + 4, ph + 4);
 
-    // Furrowed soil stripes
     for (let r = 0; r < rows; r++) {
       if (horizontal) {
         const y = top + (r / rows) * ph;
         const rowH = ph / rows;
-        ctx.fillStyle = '#48311d';
-        ctx.fillRect(left, y, pw, rowH * 0.65);
-        ctx.fillStyle = '#694d32';
-        ctx.fillRect(left, y + rowH * 0.65, pw, rowH * 0.35);
+        ctx.fillStyle = soilDark;
+        ctx.fillRect(left, y, pw, rowH * 0.64);
+        ctx.fillStyle = soilLight;
+        ctx.fillRect(left, y + rowH * 0.64, pw, rowH * 0.36);
       } else {
         const x = left + (r / rows) * pw;
         const rowW = pw / rows;
-        ctx.fillStyle = '#48311d';
-        ctx.fillRect(x, top, rowW * 0.65, ph);
-        ctx.fillStyle = '#694d32';
-        ctx.fillRect(x + rowW * 0.65, top, rowW * 0.35, ph);
+        ctx.fillStyle = soilDark;
+        ctx.fillRect(x, top, rowW * 0.64, ph);
+        ctx.fillStyle = soilLight;
+        ctx.fillRect(x + rowW * 0.64, top, rowW * 0.36, ph);
       }
     }
   };
 
-  // Crop Plot A (South-West — prominent in starting camera view, like video 00:00!)
-  drawCropPlot(-14, 17, 15, 13, 8, false);
-  // Crop Plot B (South-East — right across the crossroads, like video 00:02 & 00:05!)
-  drawCropPlot(15, 17, 15, 12, 7, true);
-  // Crop Plot C (East meadow)
-  drawCropPlot(22, -8, 13, 12, 7, false);
+  // Zone 3 Crop Beds: Golden Wheat (SE), Corn (Far SE), Cabbages (South-West of spine), South Wheat
+  drawCropPlot(15, 13.5, 16, 11, 8, true, '#5c4223', '#7f5e34');
+  drawCropPlot(34, 13.5, 13, 11, 7, false, '#4d3520', '#6d4e31');
+  drawCropPlot(-10.5, 22, 13, 12, 7, false, '#47311d', '#674b30');
+  drawCropPlot(14.5, 36, 15, 11, 7, true, '#5c4223', '#7f5e34');
 
-  // Subtle barn concrete foundation pad
-  ctx.fillStyle = '#8f948e';
-  ctx.fillRect(worldToPx(-26), worldToPx(-27), scalePx(17), scalePx(10.5));
-  ctx.fillStyle = '#7b807b';
-  ctx.fillRect(worldToPx(-25.5), worldToPx(-26.5), scalePx(16), scalePx(9.5));
+  // Zone 2 Flower Nursery Soil Strips
+  drawCropPlot(12.5, -7.2, 8.5, 4.2, 4, true, '#4e3723', '#6b4d33');
+  drawCropPlot(24.0, -5.8, 10.0, 4.0, 4, true, '#4e3723', '#6b4d33');
+
+  // 6. Sunlit Countryside Pond (Zone 3 South-East corner)
+  ctx.save();
+  const pondX = worldToPx(36);
+  const pondZ = worldToPx(36);
+  // Sandy pebble bank
+  ctx.fillStyle = '#c8aa74';
+  ctx.beginPath();
+  ctx.ellipse(pondX, pondZ, scalePx(8.6), scalePx(6.8), -0.18, 0, Math.PI * 2);
+  ctx.fill();
+  // Shallow aqua rim
+  ctx.fillStyle = '#8ad1cf';
+  ctx.beginPath();
+  ctx.ellipse(pondX, pondZ, scalePx(7.4), scalePx(5.7), -0.18, 0, Math.PI * 2);
+  ctx.fill();
+  // Deep sunlit teal-blue pond center
+  ctx.fillStyle = '#5da8b3';
+  ctx.beginPath();
+  ctx.ellipse(pondX + 4, pondZ + 3, scalePx(5.8), scalePx(4.3), -0.18, 0, Math.PI * 2);
+  ctx.fill();
+  // Crisp pixel water shimmer highlights
+  ctx.fillStyle = '#b9ede8';
+  ctx.fillRect(pondX - scalePx(2.8), pondZ - scalePx(1.5), scalePx(2.4), scalePx(0.45));
+  ctx.fillRect(pondX + scalePx(0.8), pondZ + scalePx(0.9), scalePx(3.0), scalePx(0.45));
+  ctx.fillRect(pondX - scalePx(1.2), pondZ + scalePx(2.0), scalePx(1.8), scalePx(0.38));
+  ctx.restore();
+
+  // 7. Subtle foundation pads underneath major landmarks (Barn, Silos, Greenhouses, Farmhouse)
+  const drawPad = (cx: number, cz: number, w: number, d: number, fill = '#94988f', inner = '#80857c') => {
+    ctx.fillStyle = fill;
+    ctx.fillRect(worldToPx(cx - w / 2), worldToPx(cz - d / 2), scalePx(w), scalePx(d));
+    ctx.fillStyle = inner;
+    ctx.fillRect(
+      worldToPx(cx - w / 2 + 0.4),
+      worldToPx(cz - d / 2 + 0.4),
+      scalePx(w - 0.8),
+      scalePx(d - 0.8),
+    );
+  };
+  drawPad(-22, -24, 15.6, 10.2); // Main Barn
+  drawPad(-11.8, -24.5, 5.0, 5.0); // Silo 1
+  drawPad(-7.4, -22.2, 4.6, 4.6); // Silo 2
+  drawPad(18, -24, 9.6, 6.6, '#8f9b96', '#7d8a85'); // Greenhouse 1
+  drawPad(31, -24, 9.6, 6.6, '#8f9b96', '#7d8a85'); // Greenhouse 2
+  drawPad(26, -12.5, 10.4, 6.6, '#8f9b96', '#7d8a85'); // Greenhouse 3
+  drawPad(-31, 21, 11.4, 8.8, '#9f9686', '#8d8475'); // Farmhouse Cottage
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;

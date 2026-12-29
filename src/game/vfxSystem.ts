@@ -50,6 +50,7 @@ import {
   BEAST_BREATH_MIN_LENGTH,
   BeastState,
   METEOR_MELT_END,
+  StructureMaterial,
 } from './types';
 
 export interface BeastAuraAnchors {
@@ -144,11 +145,37 @@ interface SmolderingCrater {
 }
 
 const MAX_DEBRIS_PARTICLES = 180;
+const MAX_BUILDING_DEBRIS = 120;
 const MAX_SCARS = 36;
 const MAX_CHARGE_WISPS = 28;
 const MAX_SLAM_VORTEX_PARTICLES = 32;
 const MAX_FIRE_PATCHES = 30;
 const MAX_METEOR_CRATERS = 3;
+
+interface BuildingDebrisChunk {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  rotX: number;
+  rotY: number;
+  rotZ: number;
+  vRotX: number;
+  vRotY: number;
+  vRotZ: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  age: number;
+  maxAge: number;
+  gravity: number;
+  color: THREE.Color;
+  smokeTrail: boolean;
+  trailTimer: number;
+}
 
 interface SlamVortexParticle {
   active: boolean;
@@ -298,6 +325,11 @@ export class VfxSystem {
   private readonly debrisPool: DebrisParticle[] = [];
   private readonly debrisInstanced: THREE.InstancedMesh;
   private debrisCursor = 0;
+
+  // Strictly pooled tumbling building demolition chunks (planks, roof panels, glass shards, metal sheets — max 120)
+  private readonly buildingDebrisPool: BuildingDebrisChunk[] = [];
+  private readonly buildingDebrisInstanced: THREE.InstancedMesh;
+  private buildingDebrisCursor = 0;
 
   // Active Smoke Slash waves & ground crack decals
   private readonly slashWaves: SlashWave[] = [];
@@ -1176,6 +1208,48 @@ export class VfxSystem {
       _mat4.makeScale(0, 0, 0);
       this.debrisInstanced.setMatrixAt(i, _mat4);
       this.debrisInstanced.setColorAt(i, this.debrisPool[i].color);
+    }
+
+    // Strictly pooled structural demolition debris chunks (max 120, ring-recycled oldest!)
+    const bDebrisGeo = new THREE.BoxGeometry(1, 1, 1);
+    const bDebrisMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    this.buildingDebrisInstanced = new THREE.InstancedMesh(
+      bDebrisGeo,
+      bDebrisMat,
+      MAX_BUILDING_DEBRIS,
+    );
+    this.buildingDebrisInstanced.castShadow = true;
+    this.buildingDebrisInstanced.frustumCulled = false;
+    this.root.add(this.buildingDebrisInstanced);
+
+    for (let i = 0; i < MAX_BUILDING_DEBRIS; i++) {
+      this.buildingDebrisPool.push({
+        active: false,
+        x: 0,
+        y: -50,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        rotX: 0,
+        rotY: 0,
+        rotZ: 0,
+        vRotX: 0,
+        vRotY: 0,
+        vRotZ: 0,
+        sx: 0,
+        sy: 0,
+        sz: 0,
+        age: 0,
+        maxAge: 1,
+        gravity: 24,
+        color: new THREE.Color('#a87c4b'),
+        smokeTrail: false,
+        trailTimer: 0,
+      });
+      _mat4.makeScale(0, 0, 0);
+      this.buildingDebrisInstanced.setMatrixAt(i, _mat4);
+      this.buildingDebrisInstanced.setColorAt(i, this.buildingDebrisPool[i].color);
     }
   }
 
@@ -2289,6 +2363,295 @@ export class VfxSystem {
     this.spawnFootPlantVfx(x, z, 0, 0.85);
   }
 
+  private emitBuildingChunk(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    sx: number,
+    sy: number,
+    sz: number,
+    colorHex: number,
+    maxAge: number,
+    gravity = 24,
+    smokeTrail = false,
+  ): void {
+    const idx = this.buildingDebrisCursor;
+    this.buildingDebrisCursor = (this.buildingDebrisCursor + 1) % MAX_BUILDING_DEBRIS;
+    const p = this.buildingDebrisPool[idx];
+    p.active = true;
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    p.vx = vx;
+    p.vy = vy;
+    p.vz = vz;
+    p.rotX = Math.random() * Math.PI * 2;
+    p.rotY = Math.random() * Math.PI * 2;
+    p.rotZ = Math.random() * Math.PI * 2;
+    p.vRotX = (Math.random() - 0.5) * 14;
+    p.vRotY = (Math.random() - 0.5) * 14;
+    p.vRotZ = (Math.random() - 0.5) * 12;
+    p.sx = sx;
+    p.sy = sy;
+    p.sz = sz;
+    p.age = 0;
+    p.maxAge = maxAge;
+    p.gravity = gravity;
+    p.smokeTrail = smokeTrail;
+    p.trailTimer = 0.04 + Math.random() * 0.06;
+    p.color.setHex(colorHex);
+    this.buildingDebrisInstanced.setColorAt(idx, p.color);
+    if (this.buildingDebrisInstanced.instanceColor) {
+      this.buildingDebrisInstanced.instanceColor.needsUpdate = true;
+    }
+  }
+
+  private pickChunkDims(material: StructureMaterial, idx: number): [number, number, number] {
+    if (material === 'glass') {
+      // Shimmering flat glass shards + occasional slender teal greenhouse frame bars
+      return idx % 4 === 0
+        ? [1.15 + Math.random() * 0.45, 0.14, 0.14]
+        : [0.42 + Math.random() * 0.48, 0.07, 0.34 + Math.random() * 0.36];
+    }
+    if (material === 'metal') {
+      // Bent corrugated roof/silo panels & steel trim bars
+      return idx % 3 === 0
+        ? [1.05 + Math.random() * 0.55, 0.1, 0.72 + Math.random() * 0.38]
+        : [0.85 + Math.random() * 0.45, 0.16, 0.28 + Math.random() * 0.2];
+    }
+    // Wood / stone structures: long wooden planks, flat roof shingles, and chunky masonry blocks
+    if (idx % 3 === 0) return [1.25 + Math.random() * 0.65, 0.18, 0.32 + Math.random() * 0.16];
+    if (idx % 3 === 1) return [0.9 + Math.random() * 0.45, 0.12, 0.65 + Math.random() * 0.35];
+    return [0.45 + Math.random() * 0.32, 0.34 + Math.random() * 0.24, 0.42 + Math.random() * 0.28];
+  }
+
+  /**
+   * Non-lethal structural hit feedback: material-matched splinters/glass/metal sparks,
+   * dark smoke, dust, and 1-2 consistent black-flame ground burn patches around the base.
+   */
+  public spawnBuildingDamageVfx(
+    x: number,
+    z: number,
+    halfW: number,
+    halfD: number,
+    height: number,
+    material: StructureMaterial,
+    debrisColors: readonly number[],
+    dirX: number,
+    dirZ: number,
+  ): void {
+    const chunkCount = material === 'glass' ? 12 : 9;
+    const spreadR = Math.max(halfW, halfD) * 0.75;
+    for (let i = 0; i < chunkCount; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 4.0 + Math.random() * 7.5;
+      const [sx, sy, sz] = this.pickChunkDims(material, i);
+      const col = debrisColors[i % debrisColors.length] ?? 0x9b744b;
+      this.emitBuildingChunk(
+        x + (Math.random() - 0.5) * halfW * 1.1,
+        0.9 + Math.random() * Math.min(height * 0.65, 4.2),
+        z + (Math.random() - 0.5) * halfD * 1.1,
+        Math.cos(a) * spd + dirX * 2.5,
+        5.5 + Math.random() * 6.0,
+        Math.sin(a) * spd + dirZ * 2.5,
+        sx * 0.78,
+        sy * 0.78,
+        sz * 0.78,
+        col,
+        0.72 + Math.random() * 0.42,
+        24,
+        i % 3 === 0,
+      );
+    }
+
+    // Crisp material spark accent for glass & metal
+    if (material === 'glass' || material === 'metal') {
+      const sparkHex = material === 'glass' ? 0xe6fbff : 0xffd93b;
+      for (let i = 0; i < 8; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const spd = 4.5 + Math.random() * 7.5;
+        this.emitDebris(
+          x + (Math.random() - 0.5) * spreadR,
+          1.2 + Math.random() * 2.2,
+          z + (Math.random() - 0.5) * spreadR,
+          Math.cos(a) * spd,
+          4.2 + Math.random() * 5.2,
+          Math.sin(a) * spd,
+          i % 2 === 0 ? sparkHex : 0xff8c24,
+          0.45,
+          0.48,
+          18,
+        );
+      }
+    }
+
+    for (let i = 0; i < 5; i++) {
+      this.emitSmokeDroplet(
+        x + (Math.random() - 0.5) * halfW * 1.2,
+        1.1 + Math.random() * 2.2,
+        z + (Math.random() - 0.5) * halfD * 1.2,
+        (Math.random() - 0.5) * 2.4,
+        2.0 + Math.random() * 1.8,
+        (Math.random() - 0.5) * 2.4,
+        1.1 + Math.random() * 0.55,
+        0.82,
+      );
+    }
+    this.spawnHitDustPuff(x, 0.85, z, 6, 1.35);
+
+    // 1-2 consistent black-flame smoldering ground patches around the damaged base
+    const basePatches = 2;
+    for (let i = 0; i < basePatches; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const px = x + Math.cos(ang) * (halfW * 0.65 + 0.5);
+      const pz = z + Math.sin(ang) * (halfD * 0.65 + 0.5);
+      this.spawnSmolderingPatch(px, pz, 0.72);
+    }
+  }
+
+  /**
+   * Catastrophic building demolition VFX: pooled material-matched structural chunks,
+   * heavy rolling dust & dark cel-shaded smoke, and 2-4 consistent black-flame burn patches.
+   */
+  public spawnBuildingCollapseVfx(
+    x: number,
+    z: number,
+    halfW: number,
+    halfD: number,
+    height: number,
+    tier: 2 | 3,
+    material: StructureMaterial,
+    debrisColors: readonly number[],
+    dirX: number,
+    dirZ: number,
+  ): void {
+    const chunkCount = tier === 3 ? 34 : 24;
+    for (let i = 0; i < chunkCount; i++) {
+      const a = (i / chunkCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
+      const spd = (tier === 3 ? 6.5 : 5.2) + Math.random() * 9.5;
+      const [sx, sy, sz] = this.pickChunkDims(material, i);
+      const col = debrisColors[i % debrisColors.length] ?? 0x8f663e;
+      this.emitBuildingChunk(
+        x + (Math.random() - 0.5) * halfW * 1.4,
+        0.8 + Math.random() * Math.min(height * 0.75, 5.5),
+        z + (Math.random() - 0.5) * halfD * 1.4,
+        Math.cos(a) * spd + dirX * 3.2,
+        6.5 + Math.random() * 8.5,
+        Math.sin(a) * spd + dirZ * 3.2,
+        sx,
+        sy,
+        sz,
+        col,
+        0.95 + Math.random() * 0.65,
+        24,
+        i % 3 === 0,
+      );
+    }
+
+    // Extra shimmering glass sparkles or fiery metal sparks
+    const sparkCount = material === 'glass' ? 18 : material === 'metal' ? 16 : 10;
+    for (let i = 0; i < sparkCount; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 5.0 + Math.random() * 10.5;
+      const col =
+        material === 'glass'
+          ? i % 2 === 0
+            ? 0xe8fdff
+            : 0x9ce3ec
+          : i % 2 === 0
+            ? 0xffd93b
+            : 0xff6a00;
+      this.emitDebris(
+        x + (Math.random() - 0.5) * halfW * 1.1,
+        1.0 + Math.random() * 2.8,
+        z + (Math.random() - 0.5) * halfD * 1.1,
+        Math.cos(a) * spd,
+        5.0 + Math.random() * 6.5,
+        Math.sin(a) * spd,
+        col,
+        0.52,
+        0.65,
+        18,
+      );
+    }
+
+    // Heavy rolling dark cel-shaded smoke + dusty demolition billow
+    const smokeCount = tier === 3 ? 16 : 11;
+    for (let i = 0; i < smokeCount; i++) {
+      const a = (i / smokeCount) * Math.PI * 2 + Math.random() * 0.3;
+      const spd = 2.6 + Math.random() * 4.5;
+      this.emitSmokeDroplet(
+        x + Math.cos(a) * halfW * 0.6,
+        0.8 + Math.random() * 2.4,
+        z + Math.sin(a) * halfD * 0.6,
+        Math.cos(a) * spd,
+        2.4 + Math.random() * 2.4,
+        Math.sin(a) * spd,
+        1.45 + Math.random() * 0.75,
+        1.05 + Math.random() * 0.35,
+      );
+    }
+    this.spawnHitDustPuff(x, 1.0, z, tier === 3 ? 14 : 10, tier === 3 ? 2.2 : 1.75);
+
+    // 2-4 consistent black-flame smoldering ground patches across the charred rubble footprint
+    const burnCount = tier === 3 ? 4 : 3;
+    for (let i = 0; i < burnCount; i++) {
+      const ang = (i / burnCount) * Math.PI * 2 + Math.random() * 0.5;
+      const radX = halfW * (0.35 + Math.random() * 0.55);
+      const radZ = halfD * (0.35 + Math.random() * 0.55);
+      this.spawnSmolderingPatch(x + Math.cos(ang) * radX, z + Math.sin(ang) * radZ, 0.9);
+    }
+  }
+
+  /**
+   * Secondary crash burst when a toppling tall structure (Silo, Windmill, Water Tower) slams into the dirt.
+   */
+  public spawnBuildingToppleSlamVfx(
+    x: number,
+    z: number,
+    material: StructureMaterial,
+    debrisColors: readonly number[],
+  ): void {
+    for (let i = 0; i < 16; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 4.5 + Math.random() * 8.0;
+      const [sx, sy, sz] = this.pickChunkDims(material, i);
+      this.emitBuildingChunk(
+        x + (Math.random() - 0.5) * 2.2,
+        0.5 + Math.random() * 1.1,
+        z + (Math.random() - 0.5) * 2.2,
+        Math.cos(a) * spd,
+        4.8 + Math.random() * 6.5,
+        Math.sin(a) * spd,
+        sx * 0.92,
+        sy * 0.92,
+        sz * 0.92,
+        debrisColors[i % debrisColors.length] ?? 0x8f9da6,
+        0.85 + Math.random() * 0.45,
+        24,
+        i % 4 === 0,
+      );
+    }
+    this.spawnHitDustPuff(x, 0.8, z, 10, 1.85);
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      this.emitSmokeDroplet(
+        x + Math.cos(a) * 1.2,
+        0.7,
+        z + Math.sin(a) * 1.2,
+        Math.cos(a) * 3.4,
+        2.2 + Math.random() * 1.8,
+        Math.sin(a) * 3.4,
+        1.35,
+        0.95,
+      );
+    }
+    this.spawnSmolderingPatch(x, z, 0.85);
+  }
+
   public spawnWoodBurst(x: number, z: number, colorHex: number): void {
     for (let i = 0; i < 12; i++) {
       const a = Math.random() * Math.PI * 2;
@@ -3212,6 +3575,58 @@ export class VfxSystem {
     }
     this.debrisInstanced.instanceMatrix.needsUpdate = true;
 
+    // 2b. Update pooled structural demolition debris chunks (planks, panels, glass shards, metal sheets)
+    let bDebrisDirty = false;
+    for (let i = 0; i < MAX_BUILDING_DEBRIS; i++) {
+      const p = this.buildingDebrisPool[i];
+      if (!p.active) continue;
+      bDebrisDirty = true;
+      p.age += dt;
+      if (p.age >= p.maxAge) {
+        p.active = false;
+        p.smokeTrail = false;
+        _mat4.makeScale(0, 0, 0);
+        this.buildingDebrisInstanced.setMatrixAt(i, _mat4);
+        continue;
+      }
+      const t = p.age / p.maxAge;
+      p.vy -= p.gravity * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+      if (p.y < 0.12) {
+        p.y = 0.12;
+        p.vy = Math.abs(p.vy) * 0.28;
+        p.vx *= 0.62;
+        p.vz *= 0.62;
+        p.vRotX *= 0.65;
+        p.vRotY *= 0.65;
+        p.vRotZ *= 0.65;
+      }
+      p.rotX += p.vRotX * dt;
+      p.rotY += p.vRotY * dt;
+      p.rotZ += p.vRotZ * dt;
+
+      if (p.smokeTrail && t < 0.72) {
+        p.trailTimer -= dt;
+        if (p.trailTimer <= 0) {
+          p.trailTimer = 0.11;
+          this.emitSmokeDroplet(p.x, p.y, p.z, 0, 1.3, 0, 0.45, 0.38);
+        }
+      }
+
+      const fadeScale = t > 0.65 ? Math.max(0.05, 1 - (t - 0.65) / 0.35) : 1.0;
+      _pos.set(p.x, p.y, p.z);
+      _euler.set(p.rotX, p.rotY, p.rotZ);
+      _quat.setFromEuler(_euler);
+      _scale.set(p.sx * fadeScale, p.sy * fadeScale, p.sz * fadeScale);
+      _mat4.compose(_pos, _quat, _scale);
+      this.buildingDebrisInstanced.setMatrixAt(i, _mat4);
+    }
+    if (bDebrisDirty) {
+      this.buildingDebrisInstanced.instanceMatrix.needsUpdate = true;
+    }
+
     // 3. Update active Shadow Smoke Slash waves (CSM erosion + quarks plume tracking)
     for (const matBundle of this.slashErodeMatPool) {
       matBundle.uniforms.uTime.value = this.elapsed;
@@ -3421,6 +3836,14 @@ export class VfxSystem {
     }
     this.debrisInstanced.instanceMatrix.needsUpdate = true;
 
+    for (let i = 0; i < MAX_BUILDING_DEBRIS; i++) {
+      this.buildingDebrisPool[i].active = false;
+      _mat4.makeScale(0, 0, 0);
+      this.buildingDebrisInstanced.setMatrixAt(i, _mat4);
+    }
+    this.buildingDebrisInstanced.instanceMatrix.needsUpdate = true;
+    this.buildingDebrisCursor = 0;
+
     for (const w of this.slashWaves) {
       this.root.remove(w.group);
     }
@@ -3608,5 +4031,9 @@ export class VfxSystem {
     this.footprintTex.dispose();
     this.crackMat.dispose();
     this.clawGeo.dispose();
+    this.debrisInstanced.geometry.dispose();
+    (this.debrisInstanced.material as THREE.Material).dispose();
+    this.buildingDebrisInstanced.geometry.dispose();
+    (this.buildingDebrisInstanced.material as THREE.Material).dispose();
   }
 }

@@ -57,20 +57,27 @@ export function PauseModal({
           )}
         </div>
 
-        <div className="grid grid-cols-3 gap-2 mb-6 bg-[#0d0a15] border border-[#2a2042] p-3 text-center">
+        <div className="grid grid-cols-4 gap-2 mb-6 bg-[#0d0a15] border border-[#2a2042] p-3 text-center">
           <div>
             <div className="text-[10px] uppercase tracking-wider text-[#9d92ba]">Total</div>
-            <div className="font-pixel tabular-nums text-lg text-[#ffd93b]">
+            <div className="font-pixel tabular-nums text-base text-[#ffd93b]">
               {Math.round(destruction.total)}
             </div>
           </div>
           <div>
+            <div className="text-[10px] uppercase tracking-wider text-[#9d92ba]">Builds</div>
+            <div className="font-pixel tabular-nums text-base text-[#ffd93b]">
+              {destruction.buildings}
+              {destruction.totalBuildings > 0 ? `/${destruction.totalBuildings}` : ''}
+            </div>
+          </div>
+          <div>
             <div className="text-[10px] uppercase tracking-wider text-[#9d92ba]">Poles</div>
-            <div className="font-pixel tabular-nums text-lg">{destruction.poles}</div>
+            <div className="font-pixel tabular-nums text-base">{destruction.poles}</div>
           </div>
           <div>
             <div className="text-[10px] uppercase tracking-wider text-[#9d92ba]">Fences</div>
-            <div className="font-pixel tabular-nums text-lg">{destruction.fences}</div>
+            <div className="font-pixel tabular-nums text-base">{destruction.fences}</div>
           </div>
         </div>
 
