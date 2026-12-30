@@ -228,6 +228,8 @@ export const BEAST_SLAM_MAX_AIM_RANGE = 18.0;
 export const BEAST_SLASH_DURATION = 0.38;
 export const BEAST_DASH_DURATION = 0.52;
 export const BEAST_WING_COMBO_HOLD_MIN = 0.12;
+/** Setelah Meteor Slam dilepas, Dash dalam jendela ini (detik) membatalkan slam jadi Wing Skim. */
+export const BEAST_WING_SLAM_CANCEL_WINDOW = 0.36;
 export const BEAST_WING_MELT_END = 0.1;
 export const BEAST_WING_DASH_SPEED = 46.0;
 export const BEAST_WING_DASH_DURATION = 0.6; // 0.10s Snap Melt/Unfurl + 0.50s Low-Altitude Skim (~23u)

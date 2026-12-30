@@ -16,6 +16,7 @@ import {
   BEAST_LEAP_STAGE2_RECOVER_DURATION,
   BEAST_LEAP_STAGE2_UP_DURATION,
   BEAST_LEAP_UP_DURATION,
+ BEAST_WING_SLAM_CANCEL_WINDOW,
   BEAST_RUN_SPEED,
   BEAST_SLAM_AFTERSHOCK_DELAY,
   BEAST_SLAM_CHARGE_TIME,
@@ -358,8 +359,18 @@ export function stepBeastSimulation(
   if (
     input.wingDashBuffered > 0 &&
     state.cooldowns.dash <= 0 &&
-    (canStartSkill || state.action === 'leap_charge')
+    (canStartSkill ||
+      state.action === 'leap_charge' ||
+      (state.action === 'leap_up' && state.actionTimer < BEAST_WING_SLAM_CANCEL_WINDOW))
   ) {
+    if (state.action === 'leap_up') {
+      // Batalkan slam yang baru meluncur: balik ke titik awal & kembalikan cooldown slam
+      state.x = state.leapStartX;
+      state.z = state.leapStartZ;
+      state.y = 0;
+      state.cooldowns.slam = 0;
+      state.slamStage = 1;
+    }
     input.wingDashBuffered = 0;
     input.dashBuffered = 0;
     input.slamBuffered = 0;
