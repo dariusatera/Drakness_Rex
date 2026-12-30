@@ -1854,6 +1854,7 @@ export class SmokeBeastEngine {
         this.sound.stopSlamCharge();
         this.sound.playWingUnfurlLaunch();
         this.rumble('dash');
+        this.meteorForm.cancelActiveFlight();
         this.wingForm.onWingDashStart(this.beastState);
         this.vfx.spawnWingUnfurlBurst(x, z, dirX, dirZ);
         this.farm.burnMask.stampBurn(x, z, 2.8, 0.9, 0.85);

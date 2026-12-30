@@ -2205,7 +2205,17 @@ export class SmokeMeteorForm {
       } else {
         this.activeCast = false;
         this.coreGroup.visible = false;
+        this.stage2InnerFireMesh.visible = false;
         this.meteorShadow.visible = false;
+        this.secondaryRibbon.mesh.visible = false;
+        this.dorsalRibbon.mesh.visible = false;
+        if (!this.columnErodeActive) {
+          this.primaryRibbon.mesh.visible = false;
+        }
+        if (!this.eyeTrailFadeActive) {
+          this.eyeTrailL.clear();
+          this.eyeTrailR.clear();
+        }
       }
     }
 
@@ -2430,6 +2440,36 @@ export class SmokeMeteorForm {
       this.aftershockActive ||
       this.eyeTrailFadeActive;
     this.smokeMeteorGroup.visible = anyVisible;
+  }
+
+  /**
+   * Immediately clears any in-progress Meteor Slam launch/flight visuals (puddle, core, ribbons,
+   * shadow, eye trails) when cancelled mid-launch into Wing Skim Stage 2, preventing frozen VFX
+   * from reappearing on the next Meteor Charge.
+   */
+  public cancelActiveFlight(): void {
+    this.activeCast = false;
+    this.currentPhase = 0;
+    this.launchCloudActive = false;
+    this.launchCloudAge = 0;
+    this.plungeInitialized = false;
+    this.historyCount = 0;
+    this.columnErodeActive = false;
+    this.columnErodeAge = 0;
+    this.columnErodeProgress = 0;
+    this.eyeTrailFadeActive = false;
+    this.eyeTrailFadeAge = 0;
+
+    this.reticleMesh.visible = false;
+    this.coreGroup.visible = false;
+    this.stage2InnerFireMesh.visible = false;
+    this.launchCloudGroup.visible = false;
+    this.meteorShadow.visible = false;
+    this.primaryRibbon.mesh.visible = false;
+    this.secondaryRibbon.mesh.visible = false;
+    this.dorsalRibbon.mesh.visible = false;
+    this.eyeTrailL.clear();
+    this.eyeTrailR.clear();
   }
 
   public reset(): void {
