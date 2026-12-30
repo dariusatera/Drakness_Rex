@@ -15,7 +15,7 @@
 
 import { StructureMaterial } from './types';
 
-const SOUNDBANK_URL = '/sfx/soundbank.sbank?v=8';
+const SOUNDBANK_URL = '/sfx/soundbank.sbank?v=9';
 
 type SfxKey =
   | 'stomp_walk_1'
@@ -53,6 +53,9 @@ type SfxKey =
   | 'aaa_dash_blink'
   | 'aaa_charge_confirm'
   | 'aaa_apex_flare'
+  | 'kaiju_reactor_hum'
+  | 'kaiju_charge_start'
+  | 'kaiju_plasma_surge'
   | 'dash_whoosh'
   | 'dash_burst'
   | 'dash_roar'
@@ -149,33 +152,43 @@ export class SoundEngine {
   private ambientDuckGain: GainNode | null = null;
   private ambientTargetGain = 0;
 
-  // Pure sample-based looping charge state for Black Flame Breath
+  // Pure sample-based looping charge state for Black Flame Breath (Dark-Kaiju Reactor Charge)
   private chargeNodes: {
+    reactorSrc: AudioBufferSourceNode | null;
+    reactorFilter: BiquadFilterNode;
+    reactorGain: GainNode;
+    plasmaSrc: AudioBufferSourceNode | null;
+    plasmaFilter: BiquadFilterNode;
+    plasmaGain: GainNode;
     rumbleSrc: AudioBufferSourceNode | null;
     rumbleFilter: BiquadFilterNode;
     rumbleGain: GainNode;
     crackleSrc: AudioBufferSourceNode | null;
     crackleFilter: BiquadFilterNode;
     crackleGain: GainNode;
-    smokeSrc: AudioBufferSourceNode | null;
-    smokeFilter: BiquadFilterNode;
-    smokeGain: GainNode;
   } | null = null;
+  private chargePulseVoices: ActiveVoice[] = [];
   private fireVoices: ActiveVoice[] = [];
+  private chargePulseStage = 0;
   private fullChargeChimePlayed = false;
 
-  // Pure sample-based looping charge state for Stage 2 Meteor Slam
+  // Pure sample-based looping charge state for Stage 2 Meteor Slam (Tectonic Vortex Coil)
   private slamChargeNodes: {
     rumbleSrc: AudioBufferSourceNode | null;
     rumbleFilter: BiquadFilterNode;
     rumbleGain: GainNode;
+    reactorSrc: AudioBufferSourceNode | null;
+    reactorFilter: BiquadFilterNode;
+    reactorGain: GainNode;
+    vortexSrc: AudioBufferSourceNode | null;
+    vortexFilter: BiquadFilterNode;
+    vortexGain: GainNode;
     crackleSrc: AudioBufferSourceNode | null;
     crackleFilter: BiquadFilterNode;
     crackleGain: GainNode;
-    smokeSrc: AudioBufferSourceNode | null;
-    smokeFilter: BiquadFilterNode;
-    smokeGain: GainNode;
   } | null = null;
+  private slamChargePulseVoices: ActiveVoice[] = [];
+  private slamPulseStage = 0;
   private slamFullChimePlayed = false;
 
   constructor() {
@@ -606,9 +619,13 @@ export class SoundEngine {
   }
 
   /**
-   * Stage 2 Meteor Slam Hold Charge:
-   * Rising seismic rumble + blazing crackle + dark storm bed, crowned by glossy ZZZ
-   * lock-on ignition chime (`aaa_charge_confirm` + `charge_ready` + `breath_ignite`).
+   * Stage 2 Meteor Slam Hold Charge — Tectonic Gravity Vortex & Molten Coil (`0.85s`):
+   * Distinct from Black Flame's throat-beam charge: feels like the earth fracturing under
+   * the crouching T-Rex as a molten vortex spirals inward around its claws:
+   *   1. Instant heavy crouch-lock sub-thump + inward gravity suction whoosh
+   *   2. Deep earthquake rumble (`charge_rumble`) + low volcanic core throb (`kaiju_reactor_hum`)
+   *   3. Swirling molten fire vortex (`breath_flamethrower`) + rising ember sparks (`breath_crackle`)
+   *   4. 3 escalating earth-cracking seismic coil pulses at 25%, 55%, 80% + massive 95% Cataclysm Lock!
    */
   public startSlamCharge(): void {
     const ctx = this.ready();
@@ -617,33 +634,102 @@ export class SoundEngine {
 
     const now = ctx.currentTime;
     this.slamFullChimePlayed = false;
+    this.slamPulseStage = 0;
+    this.duckAmbient(0.95, 0.28);
+
+    // Instant ground-coil lock thump + inward gravity vortex suction
+    const crouchThump = this.playSample('aaa_sub_boom', {
+      gain: 0.52,
+      playbackRate: jitter(0.8, 0.03),
+      durationSec: 0.28,
+      fadeOutSec: 0.12,
+      lowpassHz: 750,
+    });
+    if (crouchThump) this.slamChargePulseVoices.push(crouchThump);
+
+    const suction = this.playSample('dash_whoosh', {
+      gain: 0.48,
+      playbackRate: jitter(0.76, 0.04),
+      durationSec: 0.58,
+      fadeOutSec: 0.22,
+      lowpassHz: 2400,
+    });
+    if (suction) this.slamChargePulseVoices.push(suction);
+
+    const intake = this.playSample('kaiju_charge_start', {
+      gain: 0.36,
+      playbackRate: jitter(0.72, 0.03),
+      durationSec: 0.72,
+      fadeOutSec: 0.24,
+      lowpassHz: 2200,
+    });
+    if (intake) this.slamChargePulseVoices.push(intake);
 
     const rumbleBuf = this.decodedBuffers.get('charge_rumble');
+    const reactorBuf = this.decodedBuffers.get('kaiju_reactor_hum');
+    const vortexBuf = this.decodedBuffers.get('breath_flamethrower');
     const crackleBuf = this.decodedBuffers.get('breath_crackle');
-    const smokeBuf = this.decodedBuffers.get('smoke_ambient');
 
+    // 1. Heavy seismic earthquake tremor rising in pressure
     const rumbleFilter = ctx.createBiquadFilter();
     rumbleFilter.type = 'lowpass';
-    rumbleFilter.frequency.setValueAtTime(400, now);
+    rumbleFilter.frequency.setValueAtTime(420, now);
     const rumbleGain = ctx.createGain();
     rumbleGain.gain.setValueAtTime(0.001, now);
-    rumbleGain.gain.linearRampToValueAtTime(0.28, now + 0.08);
+    rumbleGain.gain.linearRampToValueAtTime(0.36, now + 0.06);
     let rumbleSrc: AudioBufferSourceNode | null = null;
     if (rumbleBuf) {
       rumbleSrc = ctx.createBufferSource();
       rumbleSrc.buffer = rumbleBuf;
       rumbleSrc.loop = true;
-      rumbleSrc.playbackRate.setValueAtTime(0.82, now);
+      rumbleSrc.playbackRate.setValueAtTime(0.78, now);
       rumbleSrc.connect(rumbleFilter).connect(rumbleGain).connect(this.sfxBus);
       rumbleSrc.start(now);
     }
 
+    // 2. Deeper volcanic core throb (lower & heavier than Black Flame's beam charge)
+    const reactorFilter = ctx.createBiquadFilter();
+    reactorFilter.type = 'lowpass';
+    reactorFilter.frequency.setValueAtTime(360, now);
+    reactorFilter.Q.value = 1.4;
+    const reactorGain = ctx.createGain();
+    reactorGain.gain.setValueAtTime(0.001, now);
+    reactorGain.gain.linearRampToValueAtTime(0.3, now + 0.07);
+    let reactorSrc: AudioBufferSourceNode | null = null;
+    if (reactorBuf) {
+      reactorSrc = ctx.createBufferSource();
+      reactorSrc.buffer = reactorBuf;
+      reactorSrc.loop = true;
+      reactorSrc.playbackRate.setValueAtTime(0.62, now);
+      reactorSrc.connect(reactorFilter).connect(reactorGain).connect(this.sfxBus);
+      reactorSrc.start(now);
+    }
+
+    // 3. Swirling molten fire-vortex rushing around the crouching T-Rex
+    const vortexFilter = ctx.createBiquadFilter();
+    vortexFilter.type = 'bandpass';
+    vortexFilter.frequency.setValueAtTime(460, now);
+    vortexFilter.Q.value = 0.9;
+    const vortexGain = ctx.createGain();
+    vortexGain.gain.setValueAtTime(0.001, now);
+    vortexGain.gain.linearRampToValueAtTime(0.18, now + 0.07);
+    let vortexSrc: AudioBufferSourceNode | null = null;
+    if (vortexBuf) {
+      vortexSrc = ctx.createBufferSource();
+      vortexSrc.buffer = vortexBuf;
+      vortexSrc.loop = true;
+      vortexSrc.playbackRate.setValueAtTime(0.78, now);
+      vortexSrc.connect(vortexFilter).connect(vortexGain).connect(this.sfxBus);
+      vortexSrc.start(now);
+    }
+
+    // 4. Rising molten ground spark crackle
     const crackleFilter = ctx.createBiquadFilter();
     crackleFilter.type = 'lowpass';
     crackleFilter.frequency.setValueAtTime(950, now);
     const crackleGain = ctx.createGain();
     crackleGain.gain.setValueAtTime(0.001, now);
-    crackleGain.gain.linearRampToValueAtTime(0.12, now + 0.08);
+    crackleGain.gain.linearRampToValueAtTime(0.14, now + 0.06);
     let crackleSrc: AudioBufferSourceNode | null = null;
     if (crackleBuf) {
       crackleSrc = ctx.createBufferSource();
@@ -653,33 +739,57 @@ export class SoundEngine {
       crackleSrc.start(now);
     }
 
-    const smokeFilter = ctx.createBiquadFilter();
-    smokeFilter.type = 'lowpass';
-    smokeFilter.frequency.setValueAtTime(540, now);
-    const smokeGain = ctx.createGain();
-    smokeGain.gain.setValueAtTime(0.001, now);
-    smokeGain.gain.linearRampToValueAtTime(0.14, now + 0.08);
-    let smokeSrc: AudioBufferSourceNode | null = null;
-    if (smokeBuf) {
-      smokeSrc = ctx.createBufferSource();
-      smokeSrc.buffer = smokeBuf;
-      smokeSrc.loop = true;
-      smokeSrc.playbackRate.setValueAtTime(0.95, now);
-      smokeSrc.connect(smokeFilter).connect(smokeGain).connect(this.sfxBus);
-      smokeSrc.start(now);
-    }
-
     this.slamChargeNodes = {
       rumbleSrc,
       rumbleFilter,
       rumbleGain,
+      reactorSrc,
+      reactorFilter,
+      reactorGain,
+      vortexSrc,
+      vortexFilter,
+      vortexGain,
       crackleSrc,
       crackleFilter,
       crackleGain,
-      smokeSrc,
-      smokeFilter,
-      smokeGain,
     };
+  }
+
+  /**
+   * Escalating tectonic ground-fracture & molten-coil beats while charging Stage 2 Meteor Slam.
+   */
+  private triggerSlamCoilPulse(step: 1 | 2 | 3): void {
+    const rate = step === 1 ? 0.86 : step === 2 ? 1.04 : 1.22;
+
+    // Ground stone cracking under T-Rex's tense claws
+    const crack = this.playSample(step === 3 ? 'aaa_impact_snap' : 'building_collapse', {
+      gain: 0.36 + step * 0.08,
+      playbackRate: jitter(rate, 0.04),
+      durationSec: 0.24,
+      fadeOutSec: 0.1,
+      lowpassHz: 1800 + step * 750,
+    });
+    if (crack) this.slamChargePulseVoices.push(crack);
+
+    // Pressurized seismic chest thump
+    const boom = this.playSample('aaa_sub_boom', {
+      gain: 0.38 + step * 0.09,
+      playbackRate: jitter(0.84 + step * 0.14, 0.03),
+      durationSec: 0.24,
+      fadeOutSec: 0.11,
+      lowpassHz: 850 + step * 250,
+    });
+    if (boom) this.slamChargePulseVoices.push(boom);
+
+    // Kinetic molten flare tightening inward
+    const energy = this.playSample(step === 2 ? 'meteor_launch' : 'aaa_shockwave', {
+      gain: 0.3 + step * 0.08,
+      playbackRate: jitter(rate * 0.94, 0.04),
+      durationSec: 0.25,
+      fadeOutSec: 0.11,
+      lowpassHz: 2200 + step * 800,
+    });
+    if (energy) this.slamChargePulseVoices.push(energy);
   }
 
   public updateSlamCharge(charge: number): void {
@@ -688,42 +798,82 @@ export class SoundEngine {
     const c = Math.max(0, Math.min(1, charge));
     const now = ctx.currentTime;
     const n = this.slamChargeNodes;
+    const curve = c * c * 0.55 + c * 0.45;
 
     if (n.rumbleSrc) {
-      n.rumbleSrc.playbackRate.setTargetAtTime(0.82 + c * 0.46, now, 0.04);
-      n.rumbleFilter.frequency.setTargetAtTime(400 + c * 1250, now, 0.04);
-      n.rumbleGain.gain.setTargetAtTime(0.28 + c * 0.36, now, 0.04);
+      n.rumbleSrc.playbackRate.setTargetAtTime(0.78 + curve * 0.72, now, 0.035);
+      n.rumbleFilter.frequency.setTargetAtTime(420 + curve * 1350, now, 0.035);
+      n.rumbleGain.gain.setTargetAtTime(0.36 + c * 0.38, now, 0.035);
+    }
+    if (n.reactorSrc) {
+      n.reactorSrc.playbackRate.setTargetAtTime(0.62 + curve * 0.78, now, 0.035);
+      n.reactorFilter.frequency.setTargetAtTime(360 + curve * 1300, now, 0.035);
+      n.reactorGain.gain.setTargetAtTime(0.3 + c * 0.34, now, 0.035);
+    }
+    if (n.vortexSrc) {
+      n.vortexSrc.playbackRate.setTargetAtTime(0.78 + curve * 0.52, now, 0.035);
+      n.vortexFilter.frequency.setTargetAtTime(460 + curve * 1650, now, 0.035);
+      n.vortexGain.gain.setTargetAtTime(0.18 + c * 0.28, now, 0.035);
     }
     if (n.crackleSrc) {
-      n.crackleFilter.frequency.setTargetAtTime(950 + c * 2800, now, 0.04);
-      n.crackleGain.gain.setTargetAtTime(0.12 + c * 0.24, now, 0.04);
-    }
-    if (n.smokeSrc) {
-      n.smokeSrc.playbackRate.setTargetAtTime(0.95 + c * 0.44, now, 0.04);
-      n.smokeFilter.frequency.setTargetAtTime(540 + c * 1280, now, 0.04);
-      n.smokeGain.gain.setTargetAtTime(0.14 + c * 0.18, now, 0.04);
+      n.crackleFilter.frequency.setTargetAtTime(950 + c * 3100, now, 0.04);
+      n.crackleGain.gain.setTargetAtTime(0.14 + c * 0.28, now, 0.04);
     }
 
+    // 3 rapid escalating earth-crack & coil pulses across the 0.85s hold
+    if (c >= 0.25 && this.slamPulseStage < 1) {
+      this.slamPulseStage = 1;
+      this.triggerSlamCoilPulse(1);
+    } else if (c >= 0.55 && this.slamPulseStage < 2) {
+      this.slamPulseStage = 2;
+      this.triggerSlamCoilPulse(2);
+    } else if (c >= 0.8 && this.slamPulseStage < 3) {
+      this.slamPulseStage = 3;
+      this.triggerSlamCoilPulse(3);
+    }
+
+    // 100% STAGE 2 BLAZING CATACLYSM PRIMED CLIMAX!
     if (c >= 0.95 && !this.slamFullChimePlayed) {
       this.slamFullChimePlayed = true;
-      // ZZZ Ultimate-Ready Wipeout Lock-On Chime!
-      this.playSample('aaa_charge_confirm', {
-        gain: 0.72,
-        playbackRate: 1.04,
+      const lock = this.playSample('aaa_charge_confirm', {
+        gain: 0.76,
+        playbackRate: 1.06,
       });
-      this.playSample('charge_ready', {
-        gain: 0.42,
+      if (lock) this.slamChargePulseVoices.push(lock);
+
+      const drop = this.playSample('aaa_death_boom', {
+        gain: 0.68,
+        playbackRate: 1.12,
+        durationSec: 0.46,
+        fadeOutSec: 0.2,
+      });
+      if (drop) this.slamChargePulseVoices.push(drop);
+
+      const chime = this.playSample('charge_ready', {
+        gain: 0.44,
         playbackRate: 1.08,
         durationSec: 0.42,
         fadeOutSec: 0.14,
       });
-      this.playSample('breath_ignite', {
-        gain: 0.46,
-        playbackRate: 1.32,
-        durationSec: 0.26,
-        fadeOutSec: 0.1,
-        highpassHz: 360,
+      if (chime) this.slamChargePulseVoices.push(chime);
+
+      const flare = this.playSample('breath_ignite', {
+        gain: 0.52,
+        playbackRate: 1.28,
+        durationSec: 0.32,
+        fadeOutSec: 0.12,
+        highpassHz: 340,
       });
+      if (flare) this.slamChargePulseVoices.push(flare);
+
+      const snarl = this.playSample('slam_roar', {
+        gain: 0.38,
+        playbackRate: 0.92,
+        durationSec: 0.42,
+        fadeOutSec: 0.16,
+        lowpassHz: 2200,
+      });
+      if (snarl) this.slamChargePulseVoices.push(snarl);
     }
   }
 
@@ -731,23 +881,42 @@ export class SoundEngine {
     const ctx = this.ctx;
     const now = ctx ? ctx.currentTime : 0;
     this.slamFullChimePlayed = false;
-    if (!this.slamChargeNodes) return;
-    const n = this.slamChargeNodes;
-    this.slamChargeNodes = null;
-    const fadeStop = (src: AudioBufferSourceNode | null, gain: GainNode) => {
-      if (!src) return;
-      try {
-        gain.gain.cancelScheduledValues(now);
-        gain.gain.setValueAtTime(Math.max(0.001, gain.gain.value), now);
-        gain.gain.linearRampToValueAtTime(0.001, now + 0.035);
-        src.stop(now + 0.045);
-      } catch {
-        // Already stopped
+    this.slamPulseStage = 0;
+
+    if (this.slamChargeNodes) {
+      const n = this.slamChargeNodes;
+      this.slamChargeNodes = null;
+      const fadeStop = (src: AudioBufferSourceNode | null, gain: GainNode) => {
+        if (!src) return;
+        try {
+          gain.gain.cancelScheduledValues(now);
+          gain.gain.setValueAtTime(Math.max(0.001, gain.gain.value), now);
+          gain.gain.linearRampToValueAtTime(0.001, now + 0.035);
+          src.stop(now + 0.045);
+        } catch {
+          // Already stopped
+        }
+      };
+      fadeStop(n.rumbleSrc, n.rumbleGain);
+      fadeStop(n.reactorSrc, n.reactorGain);
+      fadeStop(n.vortexSrc, n.vortexGain);
+      fadeStop(n.crackleSrc, n.crackleGain);
+    }
+
+    if (this.slamChargePulseVoices.length > 0) {
+      const pulses = this.slamChargePulseVoices;
+      this.slamChargePulseVoices = [];
+      for (const v of pulses) {
+        try {
+          v.gain.gain.cancelScheduledValues(now);
+          v.gain.gain.setValueAtTime(Math.max(0.001, v.gain.gain.value), now);
+          v.gain.gain.linearRampToValueAtTime(0.001, now + 0.035);
+          v.src.stop(now + 0.045);
+        } catch {
+          // Already stopped
+        }
       }
-    };
-    fadeStop(n.rumbleSrc, n.rumbleGain);
-    fadeStop(n.crackleSrc, n.crackleGain);
-    fadeStop(n.smokeSrc, n.smokeGain);
+    }
   }
 
   /**
@@ -1234,39 +1403,96 @@ export class SoundEngine {
   }
 
   /**
-   * Black Flame Breath Hold Charge:
-   * Pressurized seismic rumble + rising 32kHz fire crackle + swirling storm intake.
+   * Black Flame Breath Hold Charge — Original "Abyssal Kaiju Spine-Ignition" Charge-Up:
+   * Inspired by kaiju atomic-breath buildup, tailored to a cursed Dark-Smoke Fire T-Rex:
+   *   1. Instant dark-energy intake flare (`kaiju_charge_start`)
+   *   2. Deep rising Kaiju Core Reactor Hum (`kaiju_reactor_hum` sweeping 0.76x -> 1.78x)
+   *   3. Pressurized volcanic black-plasma surge (`kaiju_plasma_surge` sweeping 0.84x -> 1.56x)
+   *   4. Seismic throat rumble (`charge_rumble`) + rising 32kHz ember crackle (`breath_crackle`)
+   *   5. 3 escalating dorsal spine-ignition flame pulses at 22%, 46%, 70% + epic 95% lock-on!
    */
   public startBreathCharge(): void {
     const ctx = this.ready();
     if (!ctx || !this.sfxBus) return;
     this.stopBreathAudio();
     this.fullChargeChimePlayed = false;
+    this.chargePulseStage = 0;
+    this.duckAmbient(1.15, 0.28);
 
     const now = ctx.currentTime;
+
+    // Immediate eerie inhalation surge when player begins holding LMB
+    const startVoice = this.playSample('kaiju_charge_start', {
+      gain: 0.46,
+      playbackRate: jitter(0.84, 0.03),
+      durationSec: 0.95,
+      fadeOutSec: 0.3,
+      lowpassHz: 3200,
+    });
+    if (startVoice) this.chargePulseVoices.push(startVoice);
+
+    const reactorBuf = this.decodedBuffers.get('kaiju_reactor_hum');
+    const plasmaBuf = this.decodedBuffers.get('kaiju_plasma_surge');
     const rumbleBuf = this.decodedBuffers.get('charge_rumble');
     const crackleBuf = this.decodedBuffers.get('breath_crackle');
-    const smokeBuf = this.decodedBuffers.get('smoke_ambient');
 
+    // 1. Deep rising Kaiju Core Reactor Hum (dark spine-tingling build)
+    const reactorFilter = ctx.createBiquadFilter();
+    reactorFilter.type = 'lowpass';
+    reactorFilter.frequency.setValueAtTime(480, now);
+    reactorFilter.Q.value = 1.6;
+    const reactorGain = ctx.createGain();
+    reactorGain.gain.setValueAtTime(0.001, now);
+    reactorGain.gain.linearRampToValueAtTime(0.32, now + 0.07);
+    let reactorSrc: AudioBufferSourceNode | null = null;
+    if (reactorBuf) {
+      reactorSrc = ctx.createBufferSource();
+      reactorSrc.buffer = reactorBuf;
+      reactorSrc.loop = true;
+      reactorSrc.playbackRate.setValueAtTime(0.76, now);
+      reactorSrc.connect(reactorFilter).connect(reactorGain).connect(this.sfxBus);
+      reactorSrc.start(now);
+    }
+
+    // 2. Volcanic Dark-Plasma Pressurization Surge (audible crisp presence on Android + PC)
+    const plasmaFilter = ctx.createBiquadFilter();
+    plasmaFilter.type = 'bandpass';
+    plasmaFilter.frequency.setValueAtTime(620, now);
+    plasmaFilter.Q.value = 0.85;
+    const plasmaGain = ctx.createGain();
+    plasmaGain.gain.setValueAtTime(0.001, now);
+    plasmaGain.gain.linearRampToValueAtTime(0.18, now + 0.08);
+    let plasmaSrc: AudioBufferSourceNode | null = null;
+    if (plasmaBuf) {
+      plasmaSrc = ctx.createBufferSource();
+      plasmaSrc.buffer = plasmaBuf;
+      plasmaSrc.loop = true;
+      plasmaSrc.playbackRate.setValueAtTime(0.84, now);
+      plasmaSrc.connect(plasmaFilter).connect(plasmaGain).connect(this.sfxBus);
+      plasmaSrc.start(now);
+    }
+
+    // 3. Seismic throat furnace rumble
     const rumbleFilter = ctx.createBiquadFilter();
     rumbleFilter.type = 'lowpass';
-    rumbleFilter.frequency.setValueAtTime(380, now);
+    rumbleFilter.frequency.setValueAtTime(360, now);
     const rumbleGain = ctx.createGain();
     rumbleGain.gain.setValueAtTime(0.001, now);
-    rumbleGain.gain.linearRampToValueAtTime(0.22, now + 0.06);
+    rumbleGain.gain.linearRampToValueAtTime(0.24, now + 0.06);
     let rumbleSrc: AudioBufferSourceNode | null = null;
     if (rumbleBuf) {
       rumbleSrc = ctx.createBufferSource();
       rumbleSrc.buffer = rumbleBuf;
       rumbleSrc.loop = true;
-      rumbleSrc.playbackRate.setValueAtTime(0.88, now);
+      rumbleSrc.playbackRate.setValueAtTime(0.84, now);
       rumbleSrc.connect(rumbleFilter).connect(rumbleGain).connect(this.sfxBus);
       rumbleSrc.start(now);
     }
 
+    // 4. Rising 32kHz fiery black-ember crackle
     const crackleFilter = ctx.createBiquadFilter();
     crackleFilter.type = 'lowpass';
-    crackleFilter.frequency.setValueAtTime(700, now);
+    crackleFilter.frequency.setValueAtTime(780, now);
     const crackleGain = ctx.createGain();
     crackleGain.gain.setValueAtTime(0.001, now);
     crackleGain.gain.linearRampToValueAtTime(0.14, now + 0.06);
@@ -1279,33 +1505,56 @@ export class SoundEngine {
       crackleSrc.start(now);
     }
 
-    const smokeFilter = ctx.createBiquadFilter();
-    smokeFilter.type = 'lowpass';
-    smokeFilter.frequency.setValueAtTime(380, now);
-    const smokeGain = ctx.createGain();
-    smokeGain.gain.setValueAtTime(0.001, now);
-    smokeGain.gain.linearRampToValueAtTime(0.14, now + 0.06);
-    let smokeSrc: AudioBufferSourceNode | null = null;
-    if (smokeBuf) {
-      smokeSrc = ctx.createBufferSource();
-      smokeSrc.buffer = smokeBuf;
-      smokeSrc.loop = true;
-      smokeSrc.playbackRate.setValueAtTime(0.85, now);
-      smokeSrc.connect(smokeFilter).connect(smokeGain).connect(this.sfxBus);
-      smokeSrc.start(now);
-    }
-
     this.chargeNodes = {
+      reactorSrc,
+      reactorFilter,
+      reactorGain,
+      plasmaSrc,
+      plasmaFilter,
+      plasmaGain,
       rumbleSrc,
       rumbleFilter,
       rumbleGain,
       crackleSrc,
       crackleFilter,
       crackleGain,
-      smokeSrc,
-      smokeFilter,
-      smokeGain,
     };
+  }
+
+  /**
+   * Escalating dorsal spine-ignition flame thump (unique Dark-Smoke Kaiju twist:
+   * fiery dark-resonance pulse climbing up the spine rather than a nuclear laser beep).
+   */
+  private triggerBreathSpinePulse(step: 1 | 2 | 3): void {
+    const pitchScale = step === 1 ? 0.78 : step === 2 ? 0.96 : 1.16;
+    const energyGain = step === 1 ? 0.36 : step === 2 ? 0.48 : 0.62;
+
+    const thump = this.playSample('aaa_sub_boom', {
+      gain: 0.34 + step * 0.08,
+      playbackRate: jitter(0.82 + step * 0.14, 0.03),
+      durationSec: 0.26,
+      fadeOutSec: 0.12,
+      lowpassHz: 750 + step * 250,
+    });
+    if (thump) this.chargePulseVoices.push(thump);
+
+    const aura = this.playSample('kagutsuchi_dark_aura', {
+      gain: energyGain * 0.68,
+      playbackRate: jitter(pitchScale * 0.85, 0.03),
+      durationSec: 0.32,
+      fadeOutSec: 0.14,
+      lowpassHz: 1800 + step * 700,
+    });
+    if (aura) this.chargePulseVoices.push(aura);
+
+    const flare = this.playSample(step === 3 ? 'kagutsuchi_fire_cut' : 'aaa_apex_flare', {
+      gain: energyGain * 0.64,
+      playbackRate: jitter(pitchScale, 0.03),
+      durationSec: 0.28,
+      fadeOutSec: 0.12,
+      lowpassHz: 2400 + step * 800,
+    });
+    if (flare) this.chargePulseVoices.push(flare);
   }
 
   public updateBreathCharge(charge: number): void {
@@ -1315,38 +1564,73 @@ export class SoundEngine {
     const now = ctx.currentTime;
     const n = this.chargeNodes;
 
+    // Smooth rising kaiju reactor turbine curve (accelerates dramatically near peak!)
+    const curve = c * c * 0.55 + c * 0.45;
+
+    if (n.reactorSrc) {
+      n.reactorSrc.playbackRate.setTargetAtTime(0.76 + curve * 1.04, now, 0.035);
+      n.reactorFilter.frequency.setTargetAtTime(480 + curve * 2200, now, 0.035);
+      n.reactorGain.gain.setTargetAtTime(0.32 + c * 0.38, now, 0.035);
+    }
+    if (n.plasmaSrc) {
+      n.plasmaSrc.playbackRate.setTargetAtTime(0.84 + curve * 0.74, now, 0.04);
+      n.plasmaFilter.frequency.setTargetAtTime(620 + curve * 2600, now, 0.04);
+      n.plasmaGain.gain.setTargetAtTime(0.18 + c * 0.34, now, 0.04);
+    }
     if (n.rumbleSrc) {
-      n.rumbleSrc.playbackRate.setTargetAtTime(0.88 + c * 0.46, now, 0.04);
-      n.rumbleFilter.frequency.setTargetAtTime(380 + c * 1150, now, 0.04);
-      n.rumbleGain.gain.setTargetAtTime(0.22 + c * 0.28, now, 0.04);
+      n.rumbleSrc.playbackRate.setTargetAtTime(0.84 + c * 0.52, now, 0.04);
+      n.rumbleFilter.frequency.setTargetAtTime(360 + c * 1250, now, 0.04);
+      n.rumbleGain.gain.setTargetAtTime(0.24 + c * 0.3, now, 0.04);
     }
     if (n.crackleSrc) {
-      n.crackleFilter.frequency.setTargetAtTime(700 + c * 2800, now, 0.04);
-      n.crackleGain.gain.setTargetAtTime(0.14 + c * 0.26, now, 0.04);
-    }
-    if (n.smokeSrc) {
-      n.smokeFilter.frequency.setTargetAtTime(380 + c * 1050, now, 0.04);
-      n.smokeSrc.playbackRate.setTargetAtTime(0.85 + c * 0.42, now, 0.04);
-      n.smokeGain.gain.setTargetAtTime(0.14 + c * 0.2, now, 0.04);
+      n.crackleFilter.frequency.setTargetAtTime(780 + c * 3200, now, 0.04);
+      n.crackleGain.gain.setTargetAtTime(0.14 + c * 0.32, now, 0.04);
     }
 
+    // 3 escalating dorsal spine-ignition flame beats (tail -> back -> neck!)
+    if (c >= 0.22 && this.chargePulseStage < 1) {
+      this.chargePulseStage = 1;
+      this.triggerBreathSpinePulse(1);
+    } else if (c >= 0.46 && this.chargePulseStage < 2) {
+      this.chargePulseStage = 2;
+      this.triggerBreathSpinePulse(2);
+    } else if (c >= 0.7 && this.chargePulseStage < 3) {
+      this.chargePulseStage = 3;
+      this.triggerBreathSpinePulse(3);
+    }
+
+    // 100% OVERCHARGED ABYSSAL KAIJU LOCK-ON CLIMAX!
     if (c >= 0.95 && !this.fullChargeChimePlayed) {
       this.fullChargeChimePlayed = true;
-      this.playSample('aaa_charge_confirm', {
+      const lock = this.playSample('aaa_charge_confirm', {
+        gain: 0.68,
+        playbackRate: 0.94,
+      });
+      if (lock) this.chargePulseVoices.push(lock);
+
+      const drop = this.playSample('aaa_sub_boom', {
         gain: 0.62,
-        playbackRate: 1.12,
+        playbackRate: 1.06,
+        durationSec: 0.4,
+        fadeOutSec: 0.18,
       });
-      this.playSample('charge_ready', {
-        gain: 0.36,
-        playbackRate: 1.14,
-        durationSec: 0.38,
+      if (drop) this.chargePulseVoices.push(drop);
+
+      const ring = this.playSample('kagutsuchi_blade', {
+        gain: 0.42,
+        playbackRate: 0.82,
+        lowpassHz: 3200,
+      });
+      if (ring) this.chargePulseVoices.push(ring);
+
+      const ignite = this.playSample('breath_ignite', {
+        gain: 0.48,
+        playbackRate: 1.24,
+        durationSec: 0.3,
         fadeOutSec: 0.12,
+        highpassHz: 340,
       });
-      this.playSample('smoke_puff', {
-        gain: 0.24,
-        playbackRate: 0.92,
-        lowpassHz: 1800,
-      });
+      if (ignite) this.chargePulseVoices.push(ignite);
     }
   }
 
@@ -1470,6 +1754,7 @@ export class SoundEngine {
     const ctx = this.ctx;
     const now = ctx ? ctx.currentTime : 0;
     this.fullChargeChimePlayed = false;
+    this.chargePulseStage = 0;
 
     if (this.chargeNodes) {
       const n = this.chargeNodes;
@@ -1485,9 +1770,25 @@ export class SoundEngine {
           // Already stopped
         }
       };
+      fadeStop(n.reactorSrc, n.reactorGain);
+      fadeStop(n.plasmaSrc, n.plasmaGain);
       fadeStop(n.rumbleSrc, n.rumbleGain);
       fadeStop(n.crackleSrc, n.crackleGain);
-      fadeStop(n.smokeSrc, n.smokeGain);
+    }
+
+    if (this.chargePulseVoices.length > 0) {
+      const pulses = this.chargePulseVoices;
+      this.chargePulseVoices = [];
+      for (const v of pulses) {
+        try {
+          v.gain.gain.cancelScheduledValues(now);
+          v.gain.gain.setValueAtTime(Math.max(0.001, v.gain.gain.value), now);
+          v.gain.gain.linearRampToValueAtTime(0.001, now + 0.035);
+          v.src.stop(now + 0.045);
+        } catch {
+          // Already stopped
+        }
+      }
     }
 
     if (this.fireVoices.length > 0) {

@@ -2,7 +2,7 @@
 
 All sound effects packed into `public/sfx/soundbank.sbank` are real recorded audio samples licensed under **CC0 1.0 Universal (Public Domain)** and stored locally inside the binary soundbank bundle (zero runtime remote URLs, zero procedural audio synthesis).
 
-## Newly Added CC0 1.0 Real SFX Sources (v8 AAA Soundbank)
+## Newly Added CC0 1.0 Real SFX Sources (v9 AAA Soundbank)
 
 | Soundbank Key(s) | Original Asset / Pack | License | Source |
 | :--- | :--- | :--- | :--- |
@@ -21,9 +21,9 @@ All sound effects packed into `public/sfx/soundbank.sbank` are real recorded aud
 | `kagutsuchi_fire_cut`, `kagutsuchi_blaze` | LEGIT Audio: Fire Staff Sound Effects (`Fire_Staff 1 & 8`) | CC0 1.0 | https://opengameart.org/content/fire-staff-sound-effects |
 | `kagutsuchi_blade`, `kagutsuchi_dark_aura` | RPG Sound Pack by artisticdude (`sword-unsheathe.wav`, `magic1.wav`) | CC0 1.0 | https://opengameart.org/content/rpg-sound-pack |
 | `aaa_sub_boom` | Muffled Distant Explosion by NenadSimic | CC0 1.0 | https://opengameart.org/content/muffled-distant-explosion |
-| `aaa_death_boom`, `aaa_shockwave`, `aaa_impact_snap`, `aaa_dash_blink`, `aaa_charge_confirm`, `aaa_apex_flare` | Electricity Game Sound Pack (`deathboom.wav`, `shieldhit.wav`, `groundhit.wav`, `teleport_1.wav`, `killconfirmed.wav`, `powerup.wav`) | CC0 1.0 | https://opengameart.org/content/electricity-game-sound-pack |
+| `aaa_death_boom`, `aaa_shockwave`, `aaa_impact_snap`, `aaa_dash_blink`, `aaa_charge_confirm`, `aaa_apex_flare`, `kaiju_reactor_hum`, `kaiju_charge_start`, `kaiju_plasma_surge` | Electricity Game Sound Pack (`deathboom.wav`, `shieldhit.wav`, `groundhit.wav`, `teleport_1.wav`, `killconfirmed.wav`, `powerup.wav`, `shieldloop.wav`, `chargestart.wav`, `charge.wav`) | CC0 1.0 | https://opengameart.org/content/electricity-game-sound-pack |
 
-## Existing Curated CC0 Entries (Retained & AAA Re-Mastered in v8)
+## Existing Curated CC0 Entries (Retained & AAA Re-Mastered in v9)
 - `stomp_walk_1..3`, `stomp_run_1..3`
 - `bite_1..3`
 - `breath_flamethrower`, `breath_ignite`, `breath_crackle`
