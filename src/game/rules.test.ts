@@ -563,10 +563,30 @@ test('WorldBurnMask stamps radial/cone burns, spreads strictly bounded embers, s
   assert.equal(mask.sampleAt(10, 0).char, 0, 'wildfire creep must stop cleanly at zero-fuel roads');
   assert.equal(mask.sampleAt(-7, 0).char, 0, 'wildfire creep must self-extinguish within ~2.2u and never burn whole map');
 
-  // Sweeping cone stamp torches along +Z direction
-  mask.stampBurnCone(-5, 10, 0, 1, 9.0, 0.4, 1.0, 0.95);
-  assert.ok(mask.sampleAt(-5, 15).char > 0.85);
-  assert.equal(mask.sampleAt(-5, 5).char, 0);
+  // Incremental rolling brush builds up heat & char smoothly instead of snapping to 1.0 on frame 1
+  mask.addBurnBrush(-5, 16, 1.5, 0.14, 0.10);
+  const step1 = mask.sampleAt(-5, 16);
+  assert.ok(step1.heat > 0.05 && step1.heat < 0.35, `expected gradual heat buildup on step 1, got ${step1.heat}`);
+  assert.ok(step1.char > 0.03 && step1.char < 0.28, `expected gradual char buildup on step 1, got ${step1.char}`);
+  for (let i = 0; i < 10; i++) {
+    mask.addBurnBrush(-5, 16, 1.5, 0.14, 0.10);
+  }
+  assert.ok(mask.sampleAt(-5, 16).heat > 0.9, 'continuous rolling brush should build up to full heat');
+  assert.ok(mask.sampleAt(-5, 16).char > 0.85, 'continuous rolling brush should build up to deep char');
+
+  // Paved asphalt roads always carry zero fuel, mark isPaved=true, and still accept subtle soot
+  const asphaltMask = new WorldBurnMask(WORLD_HALF_EXTENT);
+  asphaltMask.bakeFuel((wx) =>
+    wx >= -4 && wx <= 4
+      ? { fuel: 0.9, isWater: false, isPaved: true }
+      : { fuel: 0.9, isWater: false, isPaved: false },
+  );
+  assert.equal(asphaltMask.sampleAt(0, 0).fuel, 0, 'paved asphalt must enforce fuel = 0');
+  assert.equal(asphaltMask.sampleAt(0, 0).isPaved, true, 'paved asphalt must report isPaved = true');
+  assert.equal(asphaltMask.sampleAt(10, 0).isPaved, false);
+  asphaltMask.addBurnBrush(0, 0, 1.8, 0.4, 0.4);
+  assert.ok(asphaltMask.sampleAt(0, 0).char > 0.2, 'paved asphalt may keep subtle dark soot');
+  asphaltMask.dispose();
 
   // Reset clears R & G cleanly while keeping baked Channel B fuel intact
   mask.reset();

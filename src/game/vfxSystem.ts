@@ -319,8 +319,9 @@ export class VfxSystem {
   private breathCropCharCooldown = 0;
   private grassIgniteWispCooldown = 0;
   private onGroundBurnStamp:
-    | ((x: number, z: number, radius: number, heat: number, char: number) => void)
+    | ((x: number, z: number, radius: number, heat: number, char: number, incremental?: boolean) => void)
     | null = null;
+  private isNonBurnableSurface: ((x: number, z: number) => boolean) | null = null;
 
   // Active one-shot systems tracked so reset() cleans them cleanly
   private readonly transientSystems = new Set<ParticleSystem>();
@@ -1559,7 +1560,12 @@ export class VfxSystem {
    * Drives the Black Flame Breath charge orb, inward-sucking wisps, tapered eroding
    * flame torrent mesh, short-lived stream/spark particles, and scorching ground wake.
    */
-  public syncBlackFlame(state: BeastState, mouthPos: THREE.Vector3, dt: number): void {
+  public syncBlackFlame(
+    state: BeastState,
+    mouthPos: THREE.Vector3,
+    dt: number,
+    breathBurnFront?: number,
+  ): void {
     const isCharging = state.action === 'breath_charge';
     const isFiring = state.action === 'breath_fire';
 
@@ -1695,15 +1701,24 @@ export class VfxSystem {
       this.breathMistSystem.emitter.position.copy(mouthPos);
       this.breathMistSystem.emitter.lookAt(aimX, aimY, aimZ);
 
-      // Layer 3 — Active smoldering ground fire patches spaced organically along the swept path (max 18 pooled)
+      // Layer 3 — Active smoldering ground fire patches strictly clamped to <= breathBurnFront
+      // so flame tongues ignite sequentially front-to-back right behind the rolling flamethrower head
+      const maxPatchDist =
+        breathBurnFront !== undefined ? Math.min(beamLen, breathBurnFront) : beamLen;
       this.breathScorchEmitTimer -= dt;
-      if (this.breathScorchEmitTimer <= 0 && fade > 0.25) {
+      if (this.breathScorchEmitTimer <= 0 && fade > 0.25 && maxPatchDist >= 1.75) {
         this.breathScorchEmitTimer = 0.075;
-        const dist = 2.0 + Math.random() * Math.max(1.5, beamLen - 2.4);
-        const spread = (Math.random() - 0.5) * (0.9 + dist * 0.3);
+        const minDist = Math.min(1.5, maxPatchDist * 0.45);
+        // Bias toward the advancing rolling head while still filling gaps behind it
+        const rollBias = 0.3 + 0.7 * Math.sqrt(Math.random());
+        const dist = minDist + (maxPatchDist - minDist) * rollBias;
+        const spread = (Math.random() - 0.5) * (0.65 + dist * 0.25);
         const sx = mouthPos.x + state.breathDirX * dist - state.breathDirZ * spread;
         const sz = mouthPos.z + state.breathDirZ * dist + state.breathDirX * spread;
-        this.spawnSmolderingPatch(sx, sz, power);
+        // Skip spawning grassy ground flame tongues on paved asphalt roads & pond water
+        if (!this.isNonBurnableSurface?.(sx, sz)) {
+          this.spawnSmolderingPatch(sx, sz, power, true);
+        }
       }
     } else {
       this.breathBeamGroup.visible = false;
@@ -1716,9 +1731,11 @@ export class VfxSystem {
   }
 
   public setGroundBurnCallback(
-    cb: (x: number, z: number, radius: number, heat: number, char: number) => void,
+    cb: (x: number, z: number, radius: number, heat: number, char: number, incremental?: boolean) => void,
+    isNonBurnableSurface?: (x: number, z: number) => boolean,
   ): void {
     this.onGroundBurnStamp = cb;
+    this.isNonBurnableSurface = isNonBurnableSurface ?? null;
   }
 
   /**
@@ -1755,15 +1772,28 @@ export class VfxSystem {
     }
   }
 
-  private spawnSmolderingPatch(x: number, z: number, power: number): void {
+  private spawnSmolderingPatch(x: number, z: number, power: number, progressive = false): void {
     // Synchronize local grass & terrain scorching directly with every smoldering ground patch
-    this.onGroundBurnStamp?.(
-      x,
-      z,
-      1.6 + Math.min(1, power) * 0.8,
-      Math.min(1, 0.72 + power * 0.28),
-      Math.min(1, 0.68 + power * 0.27),
-    );
+    if (progressive) {
+      // Gentle incremental boost under rolling Black Flame tongues (zero sudden 1.0 pop!)
+      this.onGroundBurnStamp?.(
+        x,
+        z,
+        1.35 + Math.min(1, power) * 0.55,
+        0.28 + Math.min(1, power) * 0.14,
+        0.22 + Math.min(1, power) * 0.12,
+        true,
+      );
+    } else {
+      this.onGroundBurnStamp?.(
+        x,
+        z,
+        1.6 + Math.min(1, power) * 0.8,
+        Math.min(1, 0.72 + power * 0.28),
+        Math.min(1, 0.68 + power * 0.27),
+        false,
+      );
+    }
 
     // Organic spacing so patches distribute cleanly along the swept ground arc
     for (const existing of this.firePatches) {

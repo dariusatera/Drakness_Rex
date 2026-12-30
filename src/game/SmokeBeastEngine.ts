@@ -133,7 +133,7 @@ export class SmokeBeastEngine {
   private elapsed = 0;
   private lastTime = 0;
   private hudThrottle = 0;
-  private breathBurnStampTimer = 0;
+  private breathBurnFront = 1.2;
   private frameId = 0;
   private disposed = false;
 
@@ -250,9 +250,16 @@ export class SmokeBeastEngine {
     this.scene.add(this.meteorForm.smokeMeteorGroup);
 
     this.vfx = new VfxSystem();
-    this.vfx.setGroundBurnCallback((x, z, r, heat, charAmt) => {
-      this.farm.burnMask.stampBurn(x, z, r, heat, charAmt);
-    });
+    this.vfx.setGroundBurnCallback(
+      (x, z, r, heat, charAmt, incremental) => {
+        if (incremental) {
+          this.farm.burnMask.addBurnBrush(x, z, r, heat, charAmt);
+        } else {
+          this.farm.burnMask.stampBurn(x, z, r, heat, charAmt);
+        }
+      },
+      (x, z) => this.farm.burnMask.isWater(x, z) || (this.farm.burnMask.isPavedOrWater(x, z) && Math.random() < 0.72),
+    );
     this.scene.add(this.vfx.root);
 
     this.sound = new SoundEngine();
@@ -867,6 +874,7 @@ export class SmokeBeastEngine {
     this.clearHeldInputs();
     this.stompCamDip = 0;
     this.stompCamVel = 0;
+    this.breathBurnFront = 1.2;
     this.camZoomFactor = 1.0;
     this.camera.zoom = 1.0;
     this.camera.updateProjectionMatrix();
@@ -1223,6 +1231,7 @@ export class SmokeBeastEngine {
 
       if (events.breathFired) {
         const { dirX, dirZ, power, fullCharge } = events.breathFired;
+        this.breathBurnFront = 1.2;
         this.sound.playBreathFire(power, this.beastState.actionDuration, fullCharge);
         this.rumble('breath_fire');
         if (!this.beastRig.getMouthWorldPosition(_mouthPos)) {
@@ -1419,7 +1428,7 @@ export class SmokeBeastEngine {
       dt,
     );
 
-    // Sync Black Flame Breath VFX (mouth orb, torrent mesh, stream/sparks, scorching wake)
+    // Sync Black Flame Breath VFX (mouth orb, torrent mesh, stream/sparks, sequential rolling scorching wake)
     if (!this.beastRig.getMouthWorldPosition(_mouthPos)) {
       _mouthPos.set(
         this.beastState.x + Math.sin(this.beastState.facing) * 2.2,
@@ -1427,18 +1436,35 @@ export class SmokeBeastEngine {
         this.beastState.z + Math.cos(this.beastState.facing) * 2.2,
       );
     }
-    this.vfx.syncBlackFlame(this.beastState, _mouthPos, dt);
 
-    // Sweeping Black Flame cone destruction hitbox while firing (5.5-13 units, 20-28 deg half-angle)
-    if (this.phase === 'playing' && this.beastState.action === 'breath_fire') {
+    // Advance live traveling burn wavefront strictly synced to moving Black Flame billows (1.2u -> maxRange over ~0.36-0.44s)
+    const isFiringBreath = this.phase === 'playing' && this.beastState.action === 'breath_fire';
+    let breathBeamLen = 4.6;
+    if (isFiringBreath) {
       const power = this.beastState.breathPower;
-      const beamLen =
-        power < BEAST_BREATH_MIN_CHARGE
-          ? 4.6
-          : BEAST_BREATH_MIN_LENGTH + power * (BEAST_BREATH_MAX_LENGTH - BEAST_BREATH_MIN_LENGTH);
+      const isQuick = power < BEAST_BREATH_MIN_CHARGE;
+      breathBeamLen = isQuick
+        ? 4.6
+        : BEAST_BREATH_MIN_LENGTH + power * (BEAST_BREATH_MAX_LENGTH - BEAST_BREATH_MIN_LENGTH);
+      const travelDur = isQuick ? 0.24 : 0.36 + power * 0.08;
+      const reachT = Math.min(1, this.beastState.actionTimer / travelDur);
+      const easedReach = 1 - Math.pow(1 - reachT, 1.65);
+      this.breathBurnFront = 1.2 + (breathBeamLen - 1.2) * easedReach;
+    } else {
+      this.breathBurnFront = 1.2;
+    }
+
+    this.vfx.syncBlackFlame(this.beastState, _mouthPos, dt, this.breathBurnFront);
+
+    // Sweeping Black Flame cone destruction hitbox & sequential rolling brush burn while firing
+    if (isFiringBreath) {
+      const power = this.beastState.breathPower;
+      const beamLen = breathBeamLen;
       const halfAngle = THREE.MathUtils.degToRad(20 + power * 8);
       const dirX = this.beastState.breathDirX;
       const dirZ = this.beastState.breathDirZ;
+      const perpX = -dirZ;
+      const perpZ = dirX;
       const breathHitCallbacks = {
         ...hitCallbacks,
         onPoleSnap: (px: number, py: number, pz: number) => {
@@ -1467,23 +1493,50 @@ export class SmokeBeastEngine {
         power >= 0.85 ? 0.24 : 0.32,
       );
 
-      // Continuously torch a sweeping fiery blackened swath across meadow grass along the flame cone
-      this.breathBurnStampTimer -= dt;
-      if (this.breathBurnStampTimer <= 0) {
-        this.breathBurnStampTimer = 0.045;
-        this.farm.burnMask.stampBurnCone(
-          _mouthPos.x,
-          _mouthPos.z,
-          dirX,
-          dirZ,
-          beamLen,
-          halfAngle,
-          1.0,
-          0.95,
-        );
+      // Incremental rolling circular brush strokes between 1.2u and breathBurnFront (ZERO instant full-cone pop!)
+      const lifeP = Math.min(
+        1,
+        this.beastState.actionTimer / Math.max(0.01, this.beastState.actionDuration),
+      );
+      const tailFade = lifeP > 0.72 ? Math.max(0, 1 - (lifeP - 0.72) / 0.28) : 1.0;
+      if (tailFade > 0.12) {
+        const front = this.breathBurnFront;
+        const span = Math.max(0, front - 1.2);
+        const steps = span < 0.35 ? 0 : Math.ceil(span / 1.35);
+        const maxDistSpan = Math.max(1.0, beamLen - 1.2);
+        const tanHalf = Math.tan(halfAngle);
+        const baseHeatAdd = 5.4 * dt * tailFade;
+        const baseCharAdd = 4.6 * dt * tailFade;
+
+        for (let i = 0; i <= steps; i++) {
+          const sampleD = steps === 0 ? 1.2 : 1.2 + span * (i / steps);
+          const distFrac = Math.max(0, Math.min(1, (sampleD - 1.2) / maxDistSpan));
+          // Match the full visual width of the rolling Black Flame billows across distance
+          const coneHalfW = 0.65 + sampleD * tanHalf * 0.72;
+          const brushR = 1.35 + distFrac * 0.95; // widens smoothly 1.35 -> 2.30
+          const leadSoft = sampleD > front - 1.6 ? 0.72 : 1.0;
+
+          // Fan 1 center stroke near jaws, expanding to 3 overlapping strokes across the wider far cone
+          const lateralFracs = sampleD < 3.2 ? [0] : [-0.62, 0, 0.62];
+          for (const lf of lateralFracs) {
+            const lateralPos = lf * coneHalfW + (Math.random() - 0.5) * (0.45 + distFrac * 0.7);
+            const alongJitter = (Math.random() - 0.5) * 0.4;
+            const bx = _mouthPos.x + dirX * (sampleD + alongJitter) + perpX * lateralPos;
+            const bz = _mouthPos.z + dirZ * (sampleD + alongJitter) + perpZ * lateralPos;
+            // Slightly softer outer wings so edges stay ragged & natural, never a sharp triangle
+            const wingFactor = lf === 0 ? 1.0 : 0.82;
+            this.farm.burnMask.addBurnBrush(
+              bx,
+              bz,
+              brushR,
+              baseHeatAdd * leadSoft * wingFactor,
+              baseCharAdd * leadSoft * wingFactor,
+              1.0,
+              0.96,
+            );
+          }
+        }
       }
-    } else {
-      this.breathBurnStampTimer = 0;
     }
 
     // Living dark smoky wind ambient bed scaled by action intensity (silent on title/pause/mute)

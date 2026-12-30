@@ -8,6 +8,8 @@ export interface BurnFuelSample {
   fuel: number;
   /** True on pond water so meadow ground scorching never darkens water */
   isWater: boolean;
+  /** True on paved asphalt roads so heat glow is heavily dampened into subtle dark soot */
+  isPaved?: boolean;
 }
 
 function clampByte(v: number): number {
@@ -71,6 +73,25 @@ export class WorldBurnMask {
   }
 
   /**
+   * Fast O(1) water check so pond water never spawns ground fire patches or scorching.
+   */
+  public isWater(worldX: number, worldZ: number): boolean {
+    const tx = Math.round(this.worldToTexelFloat(worldX));
+    const ty = Math.round(this.worldToTexelFloat(worldZ));
+    return this.data[(ty * this.size + tx) * 4 + 3] === 0;
+  }
+
+  /**
+   * Fast O(1) check for paved asphalt roads (zero grass fuel, sparser fire patches).
+   */
+  public isPavedOrWater(worldX: number, worldZ: number): boolean {
+    const tx = Math.round(this.worldToTexelFloat(worldX));
+    const ty = Math.round(this.worldToTexelFloat(worldZ));
+    const alpha = this.data[(ty * this.size + tx) * 4 + 3];
+    return alpha < 192;
+  }
+
+  /**
    * Reads the nearest texel's normalized { char, heat, fuel, isWater } at world (x, z).
    */
   public sampleAt(worldX: number, worldZ: number): {
@@ -78,15 +99,18 @@ export class WorldBurnMask {
     heat: number;
     fuel: number;
     isWater: boolean;
+    isPaved: boolean;
   } {
     const tx = Math.round(this.worldToTexelFloat(worldX));
     const ty = Math.round(this.worldToTexelFloat(worldZ));
     const i4 = (ty * this.size + tx) * 4;
+    const alpha = this.data[i4 + 3];
     return {
       char: this.data[i4] / 255,
       heat: this.data[i4 + 1] / 255,
       fuel: this.data[i4 + 2] / 255,
-      isWater: this.data[i4 + 3] === 0,
+      isWater: alpha === 0,
+      isPaved: alpha > 0 && alpha < 192,
     };
   }
 
@@ -110,8 +134,11 @@ export class WorldBurnMask {
         const wx = this.texelToWorld(tx);
         const sample = sampler(wx, wz);
         const i4 = (ty * s + tx) * 4;
-        this.data[i4 + 2] = clampByte(Math.round(Math.max(0, Math.min(1, sample.fuel)) * 255));
-        this.data[i4 + 3] = sample.isWater ? 0 : 255;
+        // Paved asphalt & water always carry zero grass fuel
+        const safeFuel = sample.isWater || sample.isPaved ? 0 : sample.fuel;
+        this.data[i4 + 2] = clampByte(Math.round(Math.max(0, Math.min(1, safeFuel)) * 255));
+        // Channel A encodes surface type: 0 = pond water, 128 = paved asphalt road, 255 = dirt/meadow land
+        this.data[i4 + 3] = sample.isWater ? 0 : sample.isPaved ? 128 : 255;
       }
     }
     this.texture.needsUpdate = true;
@@ -144,6 +171,85 @@ export class WorldBurnMask {
         }
       }
     }
+    if (modified) {
+      this.texture.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Incremental rolling brush stamp (`add` heat & char progressively, clamped to caps)
+   * used by Black Flame Breath so grass visibly heats up -> ignites -> shrivels sequentially
+   * as the flame wavefront travels outward instead of popping an instant 1.0 triangle on frame 1.
+   */
+  public addBurnBrush(
+    worldX: number,
+    worldZ: number,
+    radius: number,
+    heatDelta: number,
+    charDelta: number,
+    maxHeat = 1.0,
+    maxChar = 0.96,
+  ): void {
+    if (radius <= 0.05) return;
+    const hDelta = Math.max(0, heatDelta);
+    const cDelta = Math.max(0, charDelta);
+    if (hDelta <= 0 && cDelta <= 0) return;
+
+    const heatCap = clampByte(Math.round(Math.max(0, Math.min(1, maxHeat)) * 255));
+    const charCap = clampByte(Math.round(Math.max(0, Math.min(1, maxChar)) * 255));
+
+    const maxR = radius * 1.24;
+    const s = this.size;
+    const txMin = Math.max(0, Math.floor(this.worldToTexelFloat(worldX - maxR)));
+    const txMax = Math.min(s - 1, Math.ceil(this.worldToTexelFloat(worldX + maxR)));
+    const tyMin = Math.max(0, Math.floor(this.worldToTexelFloat(worldZ - maxR)));
+    const tyMax = Math.min(s - 1, Math.ceil(this.worldToTexelFloat(worldZ + maxR)));
+
+    let modified = false;
+
+    for (let ty = tyMin; ty <= tyMax; ty++) {
+      const wz = this.texelToWorld(ty);
+      const dz = wz - worldZ;
+      for (let tx = txMin; tx <= txMax; tx++) {
+        const i4 = (ty * s + tx) * 4;
+        // Never char pond water
+        if (this.data[i4 + 3] === 0) continue;
+
+        const wx = this.texelToWorld(tx);
+        const dx = wx - worldX;
+        const dist = Math.hypot(dx, dz);
+
+        const jitter = (hashTexel(tx, ty, 43) - 0.5) * 0.42;
+        const effectiveR = Math.max(0.25, radius * (1.0 + jitter));
+        if (dist >= effectiveR) continue;
+
+        const norm = 1.0 - dist / effectiveR;
+        const smooth = norm * norm * (3.0 - 2.0 * norm);
+
+        const addChar = Math.round(cDelta * smooth * 255);
+        const addHeat = Math.round(hDelta * smooth * 255);
+
+        if (addChar > 0 && this.data[i4] < charCap) {
+          const nextChar = Math.min(charCap, this.data[i4] + addChar);
+          if (nextChar > this.data[i4]) {
+            this.data[i4] = nextChar;
+            modified = true;
+          }
+        }
+        if (addHeat > 0 && this.data[i4 + 1] < heatCap) {
+          const prevHeat = this.data[i4 + 1];
+          const nextHeat = Math.min(heatCap, prevHeat + addHeat);
+          if (nextHeat > prevHeat) {
+            if (prevHeat === 0 && nextHeat > 0) {
+              this.activeHeatCount++;
+            }
+            this.data[i4 + 1] = nextHeat;
+            modified = true;
+          }
+        }
+      }
+    }
+
     if (modified) {
       this.texture.needsUpdate = true;
     }

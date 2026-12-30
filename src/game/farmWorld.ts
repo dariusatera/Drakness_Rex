@@ -2380,9 +2380,9 @@ export class FarmWorld {
       const yardNorm = Math.hypot((x + 16.5) / 14.4, (z + 16.5) / 9.5);
       if (yardNorm < 1.0) return { blocked: true, roadTransition: 0, wildEdge: 0 };
 
-      // 3. Western slate asphalt road & gravel shoulder
+      // 3. Western slate asphalt road & gravel shoulder (exact match to 9.4u shoulder -> 4.7u half-width)
       const dAsphalt = distToPoly(x, z, asphaltPts);
-      if (dAsphalt < 5.3) return { blocked: true, roadTransition: 0, wildEdge: 0 };
+      if (dAsphalt < 4.75) return { blocked: true, roadTransition: 0, wildEdge: 0 };
 
       // 4. All winding ochre dirt roads & wheel ruts (track trodden transition zone beside roads!)
       let minRoadMargin = 99;
@@ -2426,7 +2426,7 @@ export class FarmWorld {
       // Trodden short-grass transition beside dirt roads, crossroads & worn barnyard edges
       let roadTransition = 0;
       if (minRoadMargin < 2.35) roadTransition = Math.max(roadTransition, 1.0 - minRoadMargin / 2.35);
-      if (dAsphalt < 7.4) roadTransition = Math.max(roadTransition, (7.4 - dAsphalt) / 2.1);
+      if (dAsphalt < 6.8) roadTransition = Math.max(roadTransition, (6.8 - dAsphalt) / 2.05);
       if (crossNorm < 1.28) roadTransition = Math.max(roadTransition, (1.28 - crossNorm) / 0.28);
       if (yardNorm < 1.24) roadTransition = Math.max(roadTransition, (1.24 - yardNorm) / 0.24);
 
@@ -2624,15 +2624,21 @@ export class FarmWorld {
       }
     }
 
-    // Bake WorldBurnMask Channel B (fuel density) & Channel A (non-water land mask) ONCE at init
+    // Bake WorldBurnMask Channel B (fuel density) & Channel A (surface mask: 0=water, 128=asphalt, 255=land) ONCE at init
     this.burnMask.bakeFuel((wx, wz) => {
       const pondNorm = Math.hypot((wx - 36) / 8.2, (wz - 36) / 6.4);
       if (pondNorm < 0.98) {
-        return { fuel: 0, isWater: true };
+        return { fuel: 0, isWater: true, isPaved: false };
+      }
+      // Paved western slate asphalt surface ONLY (7.2u wide -> 3.6u half-width) gets dampened ember glow,
+      // while the gravel shoulder (3.65..4.75) keeps fuel=0 (firebreak) and chars seamlessly with the meadow edge!
+      const dAsphalt = distToPoly(wx, wz, asphaltPts);
+      if (dAsphalt < 3.65) {
+        return { fuel: 0, isWater: false, isPaved: true };
       }
       const mask = checkTerrainMask(wx, wz);
       if (mask.blocked) {
-        return { fuel: 0, isWater: false };
+        return { fuel: 0, isWater: false, isPaved: false };
       }
       const dField = densityFbm(wx, wz);
       const hField = heightFbm(wx, wz);
@@ -2642,7 +2648,7 @@ export class FarmWorld {
       );
       // Sparse clearings stay below spread threshold (< 0.58), while thick wild clumps hit 0.80-1.0 fuel!
       const fuel = Math.max(0.18, Math.min(1.0, 0.20 + wildScore * 0.84));
-      return { fuel, isWater: false };
+      return { fuel, isWater: false, isPaved: false };
     });
     for (const tree of this.trees) {
       this.burnMask.boostFuelSpot(tree.x, tree.z, 2.3, 0.94);

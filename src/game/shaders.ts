@@ -2569,7 +2569,7 @@ export function createFarmGroundMaterial(
     color: 0xffffff,
   });
 
-  material.customProgramCacheKey = () => 'farm-ground-burn-v1';
+  material.customProgramCacheKey = () => 'farm-ground-burn-v5';
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
     shader.uniforms.uBurnMask = uniforms.uBurnMask;
@@ -2599,24 +2599,35 @@ export function createFarmGroundMaterial(
       .replace(
         '#include <map_fragment>',
         `#include <map_fragment>
-        vec2 gBurnUv = clamp((vGroundWorldPos.xz + uWorldHalfExtent) / (2.0 * uWorldHalfExtent), 0.0, 1.0);
+        // Quantize ground burn lookup to crisp indie pixel-art texel steps (~0.22u) so edges never look like blurry fog
+        vec2 qWorldXZ = (floor(vGroundWorldPos.xz * 4.5) + 0.5) / 4.5;
+        vec2 gBurnUv = clamp((qWorldXZ + uWorldHalfExtent) / (2.0 * uWorldHalfExtent), 0.0, 1.0);
         float gEdgeFade = (1.0 - smoothstep(uWorldHalfExtent - 2.0, uWorldHalfExtent, abs(vGroundWorldPos.x)))
           * (1.0 - smoothstep(uWorldHalfExtent - 2.0, uWorldHalfExtent, abs(vGroundWorldPos.z)));
         vec4 gBurn = texture2D(uBurnMask, gBurnUv);
-        float gChar = gBurn.r * gBurn.a * gEdgeFade;
-        float gHeat = gBurn.g * gBurn.a * gEdgeFade;
+        // Channel A: 0 = pond water, ~0.5 = paved asphalt road, 1.0 = meadow/dirt/gravel land
+        float gLandMask = smoothstep(0.08, 0.25, gBurn.a);
+        float gAsphaltMask = gLandMask * (1.0 - smoothstep(0.60, 0.82, gBurn.a));
+        float gChar = gBurn.r * gLandMask * gEdgeFade;
+        float gHeat = gBurn.g * gLandMask * gEdgeFade;
+        // Soft natural dampening on asphalt (0.48 instead of hard 0.0 cutoff!) so fire sits ON TOP of asphalt smoothly
+        float gRoadFuelMask = mix(1.0, 0.48, gAsphaltMask);
 
-        if (gChar > 0.02) {
-          // Crisp pixelated ground grain so scorched soil looks charred & textured, never flat
-          vec2 qCell = floor(vGroundWorldPos.xz * 2.6);
+        if (gChar > 0.04) {
+          // Crisp pixelated ground grain & jagged dithered border (matches our 2.5D pixel-art farm texture!)
+          vec2 qCell = floor(vGroundWorldPos.xz * 4.5);
           float grain = fract(sin(dot(qCell, vec2(127.1, 311.7))) * 43758.5453);
-          vec3 toastSoil = vec3(0.088, 0.054, 0.024);     // toasted brown soil rim
-          vec3 charDark = vec3(0.0138, 0.0097, 0.0185);   // #1f1924 deep charred ash
-          vec3 charMid  = vec3(0.0284, 0.0199, 0.0252);   // #2f262c smoky soot
-          vec3 ashSoil  = mix(charDark, charMid, grain);
+          float ditherChar = clamp(gChar + (grain - 0.5) * 0.26, 0.0, 1.0);
 
-          float toastMix = smoothstep(0.04, 0.36, gChar) * 0.72;
-          float ashMix   = smoothstep(0.30, 0.85, gChar) * 0.90;
+          vec3 toastSoil = vec3(0.082, 0.048, 0.022);     // toasted dry earth rim
+          vec3 charDark  = vec3(0.0115, 0.0082, 0.0160);  // #1b1521 deep charred ash
+          vec3 charMid   = vec3(0.0240, 0.0172, 0.0235);  // #2a212a smoky soot
+          vec3 ashSoil   = mix(charDark, charMid, step(0.55, grain));
+
+          // Seamless deep charred soot across meadow, gravel, AND asphalt (no bright cutoff line along the curb!)
+          float grassSoilMask = smoothstep(0.02, 0.22, gBurn.b) * (1.0 - gAsphaltMask);
+          float toastMix = smoothstep(0.14, 0.36, ditherChar) * 0.72 * grassSoilMask;
+          float ashMix   = smoothstep(0.26, 0.62, ditherChar) * mix(0.92, 0.88, gAsphaltMask);
           diffuseColor.rgb = mix(diffuseColor.rgb, toastSoil, toastMix);
           diffuseColor.rgb = mix(diffuseColor.rgb, ashSoil, ashMix);
         }`,
@@ -2624,17 +2635,23 @@ export function createFarmGroundMaterial(
       .replace(
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
-        if (gHeat > 0.06) {
-          vec2 qE = floor(vGroundWorldPos.xz * 3.4);
-          float vein = fract(sin(dot(qE, vec2(41.3, 289.1))) * 43758.5453);
-          float pulse = 0.55 + 0.45 * sin(uTime * 11.5 + vGroundWorldPos.x * 2.3 + vGroundWorldPos.z * 2.1 + vein * 6.28);
-          float emberMask = smoothstep(0.06, 0.78, gHeat) * smoothstep(0.28, 0.88, vein * 0.65 + gHeat * 0.55);
-          vec3 violetEdge = vec3(0.18, 0.04, 0.62);    // subtle dark-violet flame base
-          vec3 orangeGlow = vec3(1.05, 0.14, 0.0);     // #ff5a00 molten ember
-          vec3 goldGlow   = vec3(1.15, 0.76, 0.06);    // #ffd93b hot ember spark
-          vec3 emberCol = mix(violetEdge, orangeGlow, smoothstep(0.15, 0.55, gHeat));
-          emberCol = mix(emberCol, goldGlow, smoothstep(0.65, 0.95, gHeat * pulse));
-          totalEmissiveRadiance += emberCol * emberMask * (0.48 + 0.42 * pulse);
+        if (gHeat > 0.10) {
+          // Sparse crisp glowing ember cracks/specks in dark charcoal (NOT a solid flat orange paint carpet!)
+          vec2 qE = floor(vGroundWorldPos.xz * 4.5);
+          float speckA = fract(sin(dot(qE, vec2(41.3, 289.1))) * 43758.5453);
+          float speckB = fract(sin(dot(floor(qE * 0.5), vec2(93.7, 157.3))) * 43758.5453);
+          float pulse = 0.50 + 0.50 * sin(uTime * 10.5 + qE.x * 0.62 + qE.y * 0.51 + speckA * 6.28);
+          float crackPattern = speckA * 0.72 + speckB * 0.28;
+          // Only sparse hot crevices/sparks (~25-35% of pixels) glow so charred soil stays dark & grass blades steal the show!
+          float emberThreshold = mix(0.76, 0.54, gHeat * gRoadFuelMask);
+          float emberMask = smoothstep(emberThreshold, emberThreshold + 0.14, crackPattern)
+            * smoothstep(0.10, 0.65, gHeat);
+          vec3 violetCore = vec3(0.22, 0.04, 0.72);     // dark black-flame violet ember
+          vec3 orangeGlow = vec3(0.95, 0.14, 0.0);      // #f25a00 warm ember crevice
+          vec3 goldSpark  = vec3(1.18, 0.76, 0.06);     // #ffd93b hot spark speck
+          vec3 emberCol = mix(violetCore, orangeGlow, smoothstep(0.20, 0.62, crackPattern));
+          emberCol = mix(emberCol, goldSpark, smoothstep(0.82, 0.96, crackPattern) * pulse);
+          totalEmissiveRadiance += emberCol * emberMask * (0.36 + 0.34 * pulse) * gRoadFuelMask;
         }`,
       );
   };
@@ -2668,7 +2685,7 @@ export function createLushGrassMaterial(
     color: 0xffffff,
     side: THREE.DoubleSide,
     transparent: false,
-    cacheKey: () => 'csm-lush-instanced-grass-burn-v3',
+    cacheKey: () => 'csm-lush-instanced-grass-burn-v4',
     uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
     vertexShader: /* glsl */ `
       uniform float uTime;
@@ -2715,15 +2732,17 @@ export function createLushGrassMaterial(
         // Sample world-space GPU burn mask (R = persistent char, G = active heat, A = land mask)
         vec2 burnUv = clamp((instOrigin.xz + uWorldHalfExtent) / (2.0 * uWorldHalfExtent), 0.0, 1.0);
         vec4 burnSample = texture2D(uBurnMask, burnUv);
-        float charAmt = burnSample.r * burnSample.a;
-        float heatAmt = burnSample.g * burnSample.a;
+        float landMask = smoothstep(0.08, 0.25, burnSample.a);
+        float charAmt = burnSample.r * landMask;
+        float heatAmt = burnSample.g * landMask;
         vBurnChar = charAmt;
         vBurnHeat = heatAmt;
 
-        // Shrivel & stiffen into uneven jagged burnt stubble (0.22x-0.34x height) as char rises
+        // Keep actively burning grass standing tall enough to blaze visibly, then shrivel into jagged burnt stubble (0.22x-0.34x) as embers cool!
         float instHash = fract(sin(dot(instOrigin.xz, vec2(12.9898, 78.233))) * 43758.5453);
         float stubbleScale = mix(0.22, 0.34, instHash);
-        float burnShrink = mix(1.0, stubbleScale, smoothstep(0.06, 0.92, charAmt));
+        float cooledChar = charAmt * (1.0 - heatAmt * 0.55);
+        float burnShrink = mix(1.0, stubbleScale, smoothstep(0.06, 0.92, cooledChar));
 
         vec3 deformedPos = position;
         deformedPos.y *= burnShrink;
@@ -2818,27 +2837,27 @@ export function createLushGrassMaterial(
 
         csm_DiffuseColor = vec4(col, 1.0);
 
-        // Active burning glow along the flame front (molten orange-gold #ff5a00->#ffd93b edged with dark violet-black #7c3aed/#0a0710)
+        // Active burning glow along the flame front (blazing orange-gold #ff5a00->#ffd93b edged with dark violet-black #7c3aed/#0a0710)
         // Explicit csm_UnlitFac = 0.0 keeps healthy & dead charred grass 100% lit/shadowed by Three.js Lambert pipeline!
         csm_UnlitFac = 0.0;
         csm_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-        if (vBurnHeat > 0.06) {
-          float flick = 0.5 + 0.5 * sin(uTime * 15.5 + vGrassWorld.x * 4.3 + vGrassWorld.z * 3.7 + vStrandShade * 9.0)
-            * cos(uTime * 11.2 - vGrassWorld.x * 2.9 + vGrassWorld.z * 5.1);
-          float burnFront = smoothstep(0.06, 0.82, vBurnHeat);
-          float fireBand = clamp(burnFront * (0.42 + 0.78 * vBladeH) + flick * 0.28 * burnFront, 0.0, 1.0);
+        if (vBurnHeat > 0.05) {
+          float flick = 0.5 + 0.5 * sin(uTime * 16.5 + vGrassWorld.x * 4.3 + vGrassWorld.z * 3.7 + vStrandShade * 9.0)
+            * cos(uTime * 11.8 - vGrassWorld.x * 2.9 + vGrassWorld.z * 5.1);
+          float burnFront = smoothstep(0.05, 0.65, vBurnHeat);
+          float fireBand = clamp(burnFront * (0.48 + 0.82 * vBladeH) + flick * 0.30 * burnFront, 0.0, 1.0);
 
-          vec3 blackFlame = vec3(0.003, 0.002, 0.005);   // #0a0710 abyss core
-          vec3 violetRim  = vec3(0.201, 0.042, 0.847);   // #7c3aed dark violet flame
-          vec3 moltenOrg  = vec3(1.10,  0.115, 0.0);     // #ff5a00 blazing orange
-          vec3 blazingGld = vec3(1.25,  0.80,  0.055);   // #ffd93b incandescent gold tip
+          vec3 blackFlame = vec3(0.005, 0.003, 0.009);   // #0a0710 abyss core
+          vec3 violetRim  = vec3(0.28,  0.06,  0.95);    // #8b5cf6 vivid violet flame edge
+          vec3 moltenOrg  = vec3(1.25,  0.16,  0.0);     // #ff6200 blazing orange blade
+          vec3 blazingGld = vec3(1.45,  0.92,  0.08);    // #ffd93b incandescent gold tip
 
-          vec3 fireCol = mix(blackFlame, violetRim, smoothstep(0.12, 0.35, fireBand));
-          fireCol = mix(fireCol, moltenOrg, smoothstep(0.32, 0.62, fireBand));
-          fireCol = mix(fireCol, blazingGld, smoothstep(0.62, 0.90, fireBand));
+          vec3 fireCol = mix(blackFlame, violetRim, smoothstep(0.10, 0.32, fireBand));
+          fireCol = mix(fireCol, moltenOrg, smoothstep(0.28, 0.56, fireBand));
+          fireCol = mix(fireCol, blazingGld, smoothstep(0.56, 0.86, fireBand));
 
           csm_FragColor = vec4(fireCol, 1.0);
-          csm_UnlitFac = smoothstep(0.06, 0.34, vBurnHeat) * smoothstep(0.18, 0.68, fireBand) * 0.94;
+          csm_UnlitFac = smoothstep(0.05, 0.28, vBurnHeat) * smoothstep(0.14, 0.56, fireBand) * 0.96;
         }
       }
     `,
@@ -2899,8 +2918,9 @@ export function createLushWildflowerMaterial(sharedUniforms: LushGrassUniforms):
 
         vec2 burnUv = clamp((instOrigin.xz + uWorldHalfExtent) / (2.0 * uWorldHalfExtent), 0.0, 1.0);
         vec4 burnSample = texture2D(uBurnMask, burnUv);
-        float charAmt = burnSample.r * burnSample.a;
-        float heatAmt = burnSample.g * burnSample.a;
+        float landMask = smoothstep(0.08, 0.25, burnSample.a);
+        float charAmt = burnSample.r * landMask;
+        float heatAmt = burnSample.g * landMask;
         vBurnChar = charAmt;
         vBurnHeat = heatAmt;
 
