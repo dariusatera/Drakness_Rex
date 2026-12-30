@@ -8,6 +8,7 @@ import {
   TintableMaterialEntry,
 } from './farmAssets';
 import {
+  applyWorldBurnToMaterial,
   createCorrugatedMetalTexture,
   createFarmGroundMaterial,
   createFarmGroundTexture,
@@ -2004,9 +2005,11 @@ export class FarmWorld {
     // 0. Rice Paddy fallback mesh (swapped in-place with crop_rice.glb!)
     const riceGeo = new THREE.ConeGeometry(0.45, 1.25, 5);
     riceGeo.translate(0, 0.62, 0);
+    const riceFallbackMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    applyWorldBurnToMaterial(riceFallbackMat, this.groundBurnUniforms);
     this.riceMesh = new THREE.InstancedMesh(
       riceGeo,
-      new THREE.MeshLambertMaterial({ color: 0xffffff }),
+      riceFallbackMat,
       Math.max(1, riceList.length),
     );
     this.riceMesh.castShadow = true;
@@ -2027,9 +2030,11 @@ export class FarmWorld {
     // 1. Golden Wheat fallback mesh (swapped in-place with crop_wheat.glb!)
     const wheatGeo = new THREE.ConeGeometry(0.42, 1.35, 5);
     wheatGeo.translate(0, 0.65, 0);
+    const wheatFallbackMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    applyWorldBurnToMaterial(wheatFallbackMat, this.groundBurnUniforms);
     this.wheatMesh = new THREE.InstancedMesh(
       wheatGeo,
-      new THREE.MeshLambertMaterial({ color: 0xffffff }),
+      wheatFallbackMat,
       Math.max(1, wheatList.length),
     );
     this.wheatMesh.castShadow = true;
@@ -2050,9 +2055,11 @@ export class FarmWorld {
     // 2. Tall Leafy Corn stalks
     const cornGeo = new THREE.CylinderGeometry(0.22, 0.36, 1.9, 6);
     cornGeo.translate(0, 0.95, 0);
+    const cornFallbackMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    applyWorldBurnToMaterial(cornFallbackMat, this.groundBurnUniforms);
     this.cornMesh = new THREE.InstancedMesh(
       cornGeo,
-      new THREE.MeshLambertMaterial({ color: 0xffffff }),
+      cornFallbackMat,
       Math.max(1, cornList.length),
     );
     this.cornMesh.castShadow = true;
@@ -2074,9 +2081,11 @@ export class FarmWorld {
     const cabbageGeo = new THREE.DodecahedronGeometry(0.56, 0);
     cabbageGeo.scale(1.12, 0.82, 1.12);
     cabbageGeo.translate(0, 0.36, 0);
+    const cabbageFallbackMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    applyWorldBurnToMaterial(cabbageFallbackMat, this.groundBurnUniforms);
     this.cabbageMesh = new THREE.InstancedMesh(
       cabbageGeo,
-      new THREE.MeshLambertMaterial({ color: 0xffffff }),
+      cabbageFallbackMat,
       Math.max(1, cabbageList.length),
     );
     this.cabbageMesh.castShadow = true;
@@ -2635,6 +2644,13 @@ export class FarmWorld {
       const dAsphalt = distToPoly(wx, wz, asphaltPts);
       if (dAsphalt < 3.65) {
         return { fuel: 0, isWater: false, isPaved: true };
+      }
+      // Crop plots carry crop fuel (dry wheat/rice/corn catch fire nicely; cabbages resist spread)
+      for (const bed of cropBeds) {
+        if (Math.abs(wx - bed.cx) < bed.hw && Math.abs(wz - bed.cz) < bed.hd) {
+          const isCabbagePlot = bed.cx < 0;
+          return { fuel: isCabbagePlot ? 0.48 : 0.78, isWater: false, isPaved: false };
+        }
       }
       const mask = checkTerrainMask(wx, wz);
       if (mask.blocked) {
@@ -3363,6 +3379,15 @@ export class FarmWorld {
         if (!template || this.disposed) return;
         const { group } = this.assetLibrary.instantiateFitted(template, fit);
         const batch = new InstancedGlbBatch(group, list.length, { castShadow: true, receiveShadow: true });
+        // Patch every cloned crop GLB material to char, wilt & glow in sync with WorldBurnMask on the GPU!
+        for (const part of batch.parts) {
+          const mats = Array.isArray(part.mesh.material)
+            ? part.mesh.material
+            : [part.mesh.material];
+          for (const m of mats) {
+            if (m) applyWorldBurnToMaterial(m, this.groundBurnUniforms);
+          }
+        }
         assignBatch(batch);
         for (const crop of list) {
           this.writeCropMatrix(crop, 0);

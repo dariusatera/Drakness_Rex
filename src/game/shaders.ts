@@ -2722,6 +2722,123 @@ export function createFarmGroundMaterial(
 }
 
 /**
+ * Patches any `MeshLambertMaterial` or `MeshStandardMaterial` (used by instanced 3D crops:
+ * rice, wheat, corn, cabbage — both standing and trampled/flattened!) to sample `WorldBurnMask`
+ * 100% on the GPU: wilts/shrivels burned stalks, scorches bright green/yellow leaves into toasted
+ * brown -> deep charcoal ash (#16111c/#241c2c), and flickers molten orange-gold embers while burning!
+ */
+export function applyWorldBurnToMaterial(
+  material: THREE.Material,
+  sharedUniforms: FarmGroundBurnUniforms,
+): void {
+  if (
+    !(material instanceof THREE.MeshLambertMaterial) &&
+    !(material instanceof THREE.MeshStandardMaterial)
+  ) {
+    return;
+  }
+
+  const prevCacheKey = material.customProgramCacheKey?.bind(material);
+  material.customProgramCacheKey = () =>
+    `${prevCacheKey ? prevCacheKey() : material.type}-world-burn-crop-v1`;
+
+  const prevCompile = material.onBeforeCompile;
+  material.onBeforeCompile = (shader, renderer) => {
+    prevCompile?.call(material, shader, renderer);
+    shader.uniforms.uTime = sharedUniforms.uTime;
+    shader.uniforms.uBurnMask = sharedUniforms.uBurnMask;
+    shader.uniforms.uWorldHalfExtent = sharedUniforms.uWorldHalfExtent;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uTime;
+        uniform sampler2D uBurnMask;
+        uniform float uWorldHalfExtent;
+        varying float vCropChar;
+        varying float vCropHeat;
+        varying float vCropLocalY;
+        varying vec3 vCropWorldPos;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        #ifdef USE_INSTANCING
+          vec4 cropInstOrigin = modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        #else
+          vec4 cropInstOrigin = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        #endif
+        vCropWorldPos = cropInstOrigin.xyz;
+        vCropLocalY = max(0.0, position.y);
+
+        vec2 cBurnUv = clamp((cropInstOrigin.xz + uWorldHalfExtent) / (2.0 * uWorldHalfExtent), 0.0, 1.0);
+        vec4 cBurnSample = texture2D(uBurnMask, cBurnUv);
+        float cLand = smoothstep(0.08, 0.25, cBurnSample.a);
+        vCropChar = cBurnSample.r * cLand;
+        vCropHeat = cBurnSample.g * cLand;
+
+        // Wilt & shrivel burned stalks/leaves while letting actively blazing crops stay briefly visible
+        if (vCropChar > 0.04) {
+          float cooled = vCropChar * (1.0 - vCropHeat * 0.45);
+          float wiltT = smoothstep(0.06, 0.88, cooled);
+          transformed.y *= mix(1.0, 0.36, wiltT);
+          transformed.xz *= mix(1.0, 0.74, wiltT);
+        }
+        if (vCropHeat > 0.06) {
+          float shim = sin(uTime * 30.0 + cropInstOrigin.x * 5.7 + cropInstOrigin.z * 6.3 + position.y * 4.0);
+          float amp = smoothstep(0.06, 0.75, vCropHeat) * min(1.0, vCropLocalY) * 0.055;
+          transformed.x += shim * amp;
+          transformed.z -= shim * amp * 0.75;
+        }`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uTime;
+        varying float vCropChar;
+        varying float vCropHeat;
+        varying float vCropLocalY;
+        varying vec3 vCropWorldPos;`,
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        if (vCropChar > 0.03) {
+          float tipMask = clamp(vCropLocalY * 0.75, 0.0, 1.0);
+          vec3 toastCrop = mix(vec3(0.058, 0.034, 0.012), vec3(0.118, 0.072, 0.020), tipMask);
+          vec3 ashDark   = vec3(0.0082, 0.0056, 0.0112); // #16111c charred ash
+          vec3 ashMid    = vec3(0.0176, 0.0116, 0.0252); // #241c2c smoky charcoal tip
+          vec3 ashCrop   = mix(ashDark, ashMid, tipMask);
+
+          float toastMix = smoothstep(0.05, 0.38, vCropChar);
+          float ashMix   = smoothstep(0.32, 0.80, vCropChar);
+          diffuseColor.rgb = mix(diffuseColor.rgb, toastCrop, toastMix);
+          diffuseColor.rgb = mix(diffuseColor.rgb, ashCrop, ashMix);
+        }`,
+      )
+      .replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+        if (vCropHeat > 0.06) {
+          float flick = 0.5 + 0.5 * sin(uTime * 15.0 + vCropWorldPos.x * 3.9 + vCropWorldPos.z * 4.1 + vCropLocalY * 5.0);
+          float tipBoost = 0.45 + 0.55 * clamp(vCropLocalY * 0.9, 0.0, 1.0);
+          float glowStr = smoothstep(0.06, 0.68, vCropHeat) * tipBoost * (0.55 + 0.45 * flick);
+          vec3 darkViolet = vec3(0.24, 0.05, 0.78);
+          vec3 emberOrg   = vec3(1.15, 0.15, 0.0);
+          vec3 emberGold  = vec3(1.30, 0.82, 0.06);
+          vec3 fireCol = mix(darkViolet, emberOrg, smoothstep(0.15, 0.55, vCropHeat + flick * 0.25));
+          fireCol = mix(fireCol, emberGold, smoothstep(0.60, 0.92, vCropHeat * tipBoost + flick * 0.25));
+          totalEmissiveRadiance += fireCol * glowStr * 0.85;
+        }`,
+      );
+  };
+  material.needsUpdate = true;
+}
+
+/**
  * Ultra-lightweight GPU-animated fibrous fine-stroke grass material extending `THREE.MeshLambertMaterial`.
  * - 100% opaque (zero alpha overdraw), receives soft shadows (`receiveShadow = true`)
  * - Height-aware wind sway & interactive T-Rex parting (`uBeastPos`, `uBeastRadius`)
