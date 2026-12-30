@@ -965,7 +965,7 @@ export class SmokeMeteorForm {
     this.ownedMaterials.push(eyeMatBundle.material);
 
     const eyeInnerHotMat = new THREE.MeshBasicMaterial({
-      color: 0xfff9d1,
+      color: new THREE.Color().setRGB(2.05, 1.94, 1.25),
       toneMapped: false,
       side: THREE.DoubleSide,
     });
@@ -1159,7 +1159,7 @@ export class SmokeMeteorForm {
     // 5. IMPACT — BRIEF PALE-YELLOW CRATER CORE GLINT + 28 DARK SMOKE WAVE BILLOWS
     // -------------------------------------------------------------------------
     this.glintOuterMat = new THREE.MeshBasicMaterial({
-      color: 0xffd93b,
+      color: new THREE.Color().setRGB(1.85, 1.48, 0.36),
       transparent: true,
       opacity: 1,
       side: THREE.DoubleSide,
@@ -1167,7 +1167,7 @@ export class SmokeMeteorForm {
       toneMapped: false,
     });
     this.glintInnerMat = new THREE.MeshBasicMaterial({
-      color: 0xfff3b0,
+      color: new THREE.Color().setRGB(2.25, 2.08, 1.38),
       transparent: true,
       opacity: 1,
       side: THREE.DoubleSide,

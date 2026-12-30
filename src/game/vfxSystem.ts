@@ -45,10 +45,12 @@ import {
   SmolderingCraterUniforms,
 } from './shaders';
 import type { MeteorFlightTelemetry } from './smokeMeteorForm';
+import type { WingFlightTelemetry } from './smokeWingForm';
 import {
   BEAST_BREATH_MAX_LENGTH,
   BEAST_BREATH_MIN_CHARGE,
   BEAST_BREATH_MIN_LENGTH,
+  BEAST_WING_MELT_END,
   BeastState,
   METEOR_MELT_END,
   StructureMaterial,
@@ -279,6 +281,11 @@ export class VfxSystem {
   private readonly meteorTrailSmokeSystem: ParticleSystem;
   private readonly meteorTrailEmberSystem: ParticleSystem;
   private readonly meteorTrailFlameSystem: ParticleSystem;
+  private readonly wingtipSparkL: ParticleSystem;
+  private readonly wingtipSparkR: ParticleSystem;
+  private readonly wingWakeSmokeL: ParticleSystem;
+  private readonly wingWakeSmokeR: ParticleSystem;
+  private readonly wingWakeSmokeCenter: ParticleSystem;
   private readonly slamChargeSmokeSystem: ParticleSystem;
   private readonly slamVortexInstanced: THREE.InstancedMesh;
   private readonly slamVortexPool: SlamVortexParticle[] = [];
@@ -315,12 +322,14 @@ export class VfxSystem {
   private readonly groundFlameUniforms: GroundFlameUniforms;
   private readonly groundFlameGeo: THREE.PlaneGeometry;
   private readonly scorchPatchGeo: THREE.PlaneGeometry;
+  private readonly footprintGeo: THREE.PlaneGeometry;
   private readonly firePatches: SmolderingPatch[] = [];
   private readonly biteJawArcGeo: THREE.ShapeGeometry;
   private readonly biteSnapFxs: BiteSnapFx[] = [];
   private breathScorchEmitTimer = 0;
   private breathCropCharCooldown = 0;
   private grassIgniteWispCooldown = 0;
+  private wingTier1BlastCooldown = 0;
   private onGroundBurnStamp:
     | ((x: number, z: number, radius: number, heat: number, char: number, incremental?: boolean) => void)
     | null = null;
@@ -351,6 +360,11 @@ export class VfxSystem {
 
   private elapsed = 0;
   private treeBurstCooldown = 0;
+  private particleScale = 1.0;
+
+  public setParticleQuality(mode: 'reduced' | 'full'): void {
+    this.particleScale = mode === 'reduced' ? 0.5 : 1.0;
+  }
 
   constructor() {
     this.root.add(this.batchRenderer);
@@ -379,9 +393,11 @@ export class VfxSystem {
     });
     this.flashSpriteMat = new THREE.MeshBasicMaterial({
       map: this.burstTex,
+      color: new THREE.Color().setRGB(1.9, 1.85, 1.25),
       alphaTest: 0.35,
       transparent: false,
       depthWrite: false,
+      toneMapped: false,
       side: THREE.DoubleSide,
     });
     this.dustSpriteMat = new THREE.MeshBasicMaterial({
@@ -697,16 +713,20 @@ export class VfxSystem {
     this.breathEmberDotTex = createPixelEmberDotTexture();
     this.breathEmberMat = new THREE.MeshBasicMaterial({
       map: this.breathEmberDotTex,
+      color: new THREE.Color().setRGB(1.85, 1.62, 1.25),
       alphaTest: 0.4,
       transparent: false,
       depthWrite: false,
+      toneMapped: false,
       side: THREE.DoubleSide,
     });
     this.sparkSpriteMat = new THREE.MeshBasicMaterial({
       map: this.burstTex,
+      color: new THREE.Color().setRGB(1.9, 1.68, 1.22),
       alphaTest: 0.35,
       transparent: false,
       depthWrite: false,
+      toneMapped: false,
       side: THREE.DoubleSide,
     });
 
@@ -726,11 +746,12 @@ export class VfxSystem {
     const wispMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
     this.chargeWispInstanced = new THREE.InstancedMesh(wispGeo, wispMat, MAX_CHARGE_WISPS);
     this.chargeWispInstanced.frustumCulled = false;
+    this.chargeWispInstanced.visible = false;
     this.root.add(this.chargeWispInstanced);
     const wispColors = [
       new THREE.Color('#0a0710'),
       new THREE.Color('#584a70'),
-      new THREE.Color('#ffd93b'),
+      new THREE.Color().setRGB(1.85, 1.5, 0.32),
     ];
     for (let i = 0; i < MAX_CHARGE_WISPS; i++) {
       this.chargeWisps.push({
@@ -782,6 +803,7 @@ export class VfxSystem {
     this.groundFlameGeo.translate(0, 0.525, 0);
     this.scorchPatchGeo = new THREE.PlaneGeometry(1, 1);
     this.scorchPatchGeo.rotateX(-Math.PI / 2);
+    this.footprintGeo = new THREE.PlaneGeometry(1, 1);
 
     // Crisp pixel-art curved fang-arc geometry for Ferocious Bite jaw-snap glint
     const jawShape = new THREE.Shape();
@@ -1130,6 +1152,95 @@ export class VfxSystem {
     this.root.add(this.meteorTrailFlameSystem.emitter);
     this.batchRenderer.addSystem(this.meteorTrailFlameSystem);
 
+    // Pooled Shadow-Wing Skim wingtip blazing ember streams (understated crisp sparks — rate 0 when idle!)
+    const makeWingtipSparkSystem = () => {
+      const sys = new ParticleSystem({
+        duration: 5,
+        looping: true,
+        worldSpace: true,
+        emissionOverTime: new ConstantValue(0),
+        shape: new SphereEmitter({ radius: 0.28, thickness: 0.85 }),
+        startLife: new IntervalValue(0.22, 0.44),
+        startSpeed: new IntervalValue(2.2, 5.8),
+        startSize: new IntervalValue(0.16, 0.34),
+        startRotation: new IntervalValue(0, Math.PI * 2),
+        startColor: new ConstantColor(new QVec4(1.0, 0.84, 0.36, 1)),
+        renderMode: RenderMode.BillBoard,
+        material: this.breathEmberMat,
+        behaviors: [
+          new SizeOverLife(makeLinearCurve(1.0, 0.14)),
+          new LimitSpeedOverLife(makeLinearCurve(2.2, 0.9), 0.18),
+          new ColorOverLife(
+            new Gradient(
+              [
+                [new QVec3(1.0, 0.88, 0.38), 0],
+                [new QVec3(1.0, 0.56, 0.12), 0.45],
+                [new QVec3(0.85, 0.26, 0.04), 0.82],
+                [new QVec3(0.16, 0.12, 0.24), 1],
+              ],
+              [
+                [1, 0],
+                [1, 1],
+              ],
+            ),
+          ),
+          new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.4)),
+        ],
+      });
+      this.root.add(sys.emitter);
+      this.batchRenderer.addSystem(sys);
+      return sys;
+    };
+    this.wingtipSparkL = makeWingtipSparkSystem();
+    this.wingtipSparkR = makeWingtipSparkSystem();
+
+    // 3 Pooled Shadow-Wing Skim Billowing Dark Smoke Wake Emitters (Left Wingtip, Right Wingtip, Central Wake)
+    // Leaves a dramatic lingering wall of rolling 3-tone black-violet smoke eroding into pixel ink flecks!
+    const makeWingWakeSmokeSystem = (isCenter: boolean) => {
+      const sys = new ParticleSystem({
+        duration: 5,
+        looping: true,
+        worldSpace: true,
+        emissionOverTime: new ConstantValue(0),
+        shape: new SphereEmitter({ radius: isCenter ? 0.95 : 0.58, thickness: 0.85 }),
+        startLife: new IntervalValue(isCenter ? 0.62 : 0.52, isCenter ? 1.02 : 0.88),
+        startSpeed: new IntervalValue(1.4, isCenter ? 4.4 : 3.6),
+        startSize: new IntervalValue(isCenter ? 2.15 : 1.55, isCenter ? 3.55 : 2.65),
+        startRotation: new IntervalValue(0, Math.PI * 2),
+        startColor: new ConstantColor(new QVec4(1.0, 1.0, 1.0, 1)),
+        uTileCount: 6,
+        vTileCount: 6,
+        renderMode: RenderMode.BillBoard,
+        material: this.blackFlameSpriteMat,
+        behaviors: [
+          new SizeOverLife(
+            new PiecewiseBezier([
+              [new Bezier(0.46, 1.12, 1.58, 1.76), 0],
+              [new Bezier(1.76, 1.82, 1.62, 1.14), 0.55],
+            ]),
+          ),
+          // Start at frame 8 -> 100% pure lush 3-tone dark cel-shaded smoke eroding cleanly into ink shreds!
+          new FrameOverLife(makeLinearCurve(8, 35.9)),
+          new RotationOverLife(new IntervalValue(-2.8, 2.8)),
+          new LimitSpeedOverLife(makeLinearCurve(2.2, 0.8), 0.16),
+          new Noise(new ConstantValue(0.65), new ConstantValue(2.1), new ConstantValue(0.95)),
+          new TurbulenceField(
+            new QVec3(1.4, 1.4, 1.4),
+            2,
+            new QVec3(0.9, 1.15, 0.9),
+            new QVec3(0.45, 0.6, 0.45),
+          ),
+          new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(isCenter ? 5.6 : 4.8)),
+        ],
+      });
+      this.root.add(sys.emitter);
+      this.batchRenderer.addSystem(sys);
+      return sys;
+    };
+    this.wingWakeSmokeL = makeWingWakeSmokeSystem(false);
+    this.wingWakeSmokeR = makeWingWakeSmokeSystem(false);
+    this.wingWakeSmokeCenter = makeWingWakeSmokeSystem(true);
+
     // Shared plane geometry for pooled smoldering molten craters (max 3 active)
     this.craterPlaneGeo = new THREE.PlaneGeometry(10.0, 10.0);
     this.craterPlaneGeo.rotateX(-Math.PI / 2);
@@ -1169,12 +1280,13 @@ export class VfxSystem {
       MAX_SLAM_VORTEX_PARTICLES,
     );
     this.slamVortexInstanced.frustumCulled = false;
+    this.slamVortexInstanced.visible = false;
     this.root.add(this.slamVortexInstanced);
     const vortexColors = [
       new THREE.Color('#140f1d'),
-      new THREE.Color('#ff6a00'),
-      new THREE.Color('#ffd93b'),
-      new THREE.Color('#fff3b0'),
+      new THREE.Color().setRGB(1.85, 0.72, 0.05),
+      new THREE.Color().setRGB(1.95, 1.58, 0.35),
+      new THREE.Color().setRGB(2.15, 1.98, 1.18),
     ];
     for (let i = 0; i < MAX_SLAM_VORTEX_PARTICLES; i++) {
       this.slamVortexPool.push({
@@ -1204,6 +1316,7 @@ export class VfxSystem {
       MAX_DEBRIS_PARTICLES,
     );
     this.debrisInstanced.frustumCulled = false;
+    this.debrisInstanced.visible = false;
     this.root.add(this.debrisInstanced);
 
     for (let i = 0; i < MAX_DEBRIS_PARTICLES; i++) {
@@ -1241,6 +1354,7 @@ export class VfxSystem {
     );
     this.buildingDebrisInstanced.castShadow = true;
     this.buildingDebrisInstanced.frustumCulled = false;
+    this.buildingDebrisInstanced.visible = false;
     this.root.add(this.buildingDebrisInstanced);
 
     for (let i = 0; i < MAX_BUILDING_DEBRIS; i++) {
@@ -1305,6 +1419,8 @@ export class VfxSystem {
     const isMeteorAirborne =
       (state.action === 'leap_up' && state.actionTimer >= METEOR_MELT_END) ||
       state.action === 'leap_slam';
+    const isWingMelt = state.action === 'wing_dash' && state.actionTimer < BEAST_WING_MELT_END;
+    const isWingAirborne = state.action === 'wing_dash' && state.actionTimer >= BEAST_WING_MELT_END;
     const isImpactFreeze = state.action === 'leap_recover' && state.hitstop > 0;
     const isRun = state.action === 'run';
     const isWalk = state.action === 'walk';
@@ -1312,19 +1428,20 @@ export class VfxSystem {
     const upPull = isDash ? 1.2 : isRun ? 1.45 : isWalk ? 1.85 : 2.1;
     const forceMag = Math.hypot(backX * backPull, upPull, backZ * backPull);
 
+    const qScale = this.particleScale;
     for (const item of this.auraSystems) {
       const rate =
-        isMeteorAirborne || isImpactFreeze
+        isMeteorAirborne || isWingAirborne || isImpactFreeze
           ? 0
-          : isMeteorMelt
-            ? Math.round(item.baseRate * 0.45)
+          : isMeteorMelt || isWingMelt
+            ? Math.round(item.baseRate * 0.45 * qScale)
             : isDash
-              ? item.dashRate
+              ? Math.round(item.dashRate * qScale)
               : isRun
-                ? item.walkRate
+                ? Math.round(item.walkRate * qScale)
                 : isWalk
-                  ? Math.round(item.baseRate + (item.walkRate - item.baseRate) * 0.65)
-                  : item.baseRate;
+                  ? Math.round((item.baseRate + (item.walkRate - item.baseRate) * 0.65) * qScale)
+                  : Math.round(item.baseRate * qScale);
       (item.system.emissionOverTime as ConstantValue).value = rate;
       item.backForce.direction.set(backX * backPull, upPull, backZ * backPull).normalize();
       item.backForce.magnitudeValue = forceMag;
@@ -1340,11 +1457,11 @@ export class VfxSystem {
       }
     }
 
-    // Stream drifting dark ink-smoke wisps around spineBack/tailMid, or shedding off the airborne Smoke Meteor!
-    (this.fleckSystem.emissionOverTime as ConstantValue).value =
-      isMeteorAirborne
+    // Stream drifting dark ink-smoke wisps around spineBack/tailMid, or shedding off the airborne Smoke Meteor / Shadow-Wing!
+    (this.fleckSystem.emissionOverTime as ConstantValue).value = Math.round(
+      (isMeteorAirborne || isWingAirborne
         ? 64
-        : isMeteorMelt
+        : isMeteorMelt || isWingMelt
           ? 42
           : isDash
             ? 54
@@ -1352,9 +1469,10 @@ export class VfxSystem {
               ? 44
               : isWalk
                 ? 30
-                : 18;
-    if (isMeteorAirborne && meteorCorePos) {
-      this.fleckBackForce.direction.set(backX * 2.8, state.action === 'leap_slam' ? 4.5 : -2.2, backZ * 2.8).normalize();
+                : 18) * qScale,
+    );
+    if ((isMeteorAirborne || isWingAirborne) && meteorCorePos) {
+      this.fleckBackForce.direction.set(backX * 2.8, state.action === 'leap_slam' ? 4.5 : isWingAirborne ? 1.6 : -2.2, backZ * 2.8).normalize();
       this.fleckBackForce.magnitudeValue = 4.2;
       this.fleckSystem.emitter.position.copy(meteorCorePos);
     } else {
@@ -1376,10 +1494,10 @@ export class VfxSystem {
     }
 
     // Low-hanging translucent smoky ground mist pooling under the belly, legs, and melting puddle
-    (this.groundMistSystem.emissionOverTime as ConstantValue).value =
-      isMeteorAirborne || isImpactFreeze
+    (this.groundMistSystem.emissionOverTime as ConstantValue).value = Math.round(
+      (isMeteorAirborne || isWingAirborne || isImpactFreeze
         ? 0
-        : isMeteorMelt
+        : isMeteorMelt || isWingMelt
           ? 46
           : isDash
             ? 44
@@ -1387,7 +1505,8 @@ export class VfxSystem {
               ? 32
               : isWalk
                 ? 22
-                : 12;
+                : 12) * qScale,
+    );
     this.groundMistBackForce.direction
       .set(backX * (backPull * 0.65), 0.75, backZ * (backPull * 0.65))
       .normalize();
@@ -1451,6 +1570,7 @@ export class VfxSystem {
     }
 
     let vortexDirty = false;
+    let activeVortex = 0;
     for (let i = 0; i < MAX_SLAM_VORTEX_PARTICLES; i++) {
       const p = this.slamVortexPool[i];
       if (!p.active) continue;
@@ -1462,6 +1582,7 @@ export class VfxSystem {
         this.slamVortexInstanced.setMatrixAt(i, _mat4);
         continue;
       }
+      activeVortex++;
       const t = p.age / p.maxAge;
       const pull = 1 - t * t;
       const curR = p.radius * pull + 0.35;
@@ -1475,6 +1596,7 @@ export class VfxSystem {
       _mat4.compose(_pos, _quat, _scale);
       this.slamVortexInstanced.setMatrixAt(i, _mat4);
     }
+    this.slamVortexInstanced.visible = activeVortex > 0;
     if (vortexDirty) {
       this.slamVortexInstanced.instanceMatrix.needsUpdate = true;
     }
@@ -1624,6 +1746,7 @@ export class VfxSystem {
 
     // Update active inward charge wisps (bounded pool of 28)
     let wispDirty = false;
+    let activeWisps = 0;
     for (let i = 0; i < MAX_CHARGE_WISPS; i++) {
       const w = this.chargeWisps[i];
       if (!w.active) continue;
@@ -1635,6 +1758,7 @@ export class VfxSystem {
         this.chargeWispInstanced.setMatrixAt(i, _mat4);
         continue;
       }
+      activeWisps++;
       const t = w.age / w.maxAge;
       const pull = t * t;
       _pos.set(
@@ -1649,6 +1773,7 @@ export class VfxSystem {
       _mat4.compose(_pos, _quat, _scale);
       this.chargeWispInstanced.setMatrixAt(i, _mat4);
     }
+    this.chargeWispInstanced.visible = activeWisps > 0;
     if (wispDirty) {
       this.chargeWispInstanced.instanceMatrix.needsUpdate = true;
     }
@@ -2297,6 +2422,7 @@ export class VfxSystem {
     p.trailTimer = 0.04;
     p.color.setHex(colorHex);
 
+    this.debrisInstanced.visible = true;
     this.debrisInstanced.setColorAt(idx, p.color);
     if (this.debrisInstanced.instanceColor) {
       this.debrisInstanced.instanceColor.needsUpdate = true;
@@ -2333,7 +2459,8 @@ export class VfxSystem {
     });
     const printW = isRun ? 1.65 : 1.52;
     const printL = isRun ? 1.88 : 1.72;
-    const printMesh = new THREE.Mesh(new THREE.PlaneGeometry(printW, printL), printMat);
+    const printMesh = new THREE.Mesh(this.footprintGeo, printMat);
+    printMesh.scale.set(printW, printL, 1);
     printMesh.rotation.x = -Math.PI / 2;
     printGroup.add(printMesh);
     this.pushScar({
@@ -2345,7 +2472,7 @@ export class VfxSystem {
     });
 
     // Chunkier soil & tan dirt clods kicked outward and up from the stomp
-    const clodCount = isRun ? 9 : 6;
+    const clodCount = Math.max(2, Math.round((isRun ? 9 : 6) * this.particleScale));
     const clodColors = [0x6b4b2d, 0xcba16e, 0x9c7648];
     for (let i = 0; i < clodCount; i++) {
       const a = Math.random() * Math.PI * 2;
@@ -2365,7 +2492,7 @@ export class VfxSystem {
     }
 
     // Crisp low radial tan dust shock-ring hugging the ground at the exact planted foot
-    const dustCount = isRun ? 11 : 7;
+    const dustCount = Math.max(3, Math.round((isRun ? 11 : 7) * this.particleScale));
     const dustPuff = new ParticleSystem({
       autoDestroy: true,
       looping: false,
@@ -2406,7 +2533,7 @@ export class VfxSystem {
     this.registerTransient(dustPuff);
 
     // Dark eroding storm-smoke wisps curling out heavily from the stomped ankle
-    const wispCount = isRun ? 9 : 6;
+    const wispCount = Math.max(3, Math.round((isRun ? 9 : 6) * this.particleScale));
     const smokeWisp = new ParticleSystem({
       autoDestroy: true,
       looping: false,
@@ -2438,7 +2565,7 @@ export class VfxSystem {
     this.registerTransient(smokeWisp);
 
     // Translucent smoky ground mist pooling outward from each heavy stomp
-    const mistCount = isRun ? 5 : 3;
+    const mistCount = Math.max(2, Math.round((isRun ? 5 : 3) * this.particleScale));
     const footMist = new ParticleSystem({
       autoDestroy: true,
       looping: false,
@@ -2524,6 +2651,7 @@ export class VfxSystem {
     p.smokeTrail = smokeTrail;
     p.trailTimer = 0.04 + Math.random() * 0.06;
     p.color.setHex(colorHex);
+    this.buildingDebrisInstanced.visible = true;
     this.buildingDebrisInstanced.setColorAt(idx, p.color);
     if (this.buildingDebrisInstanced.instanceColor) {
       this.buildingDebrisInstanced.instanceColor.needsUpdate = true;
@@ -2774,7 +2902,8 @@ export class VfxSystem {
   }
 
   public spawnWoodBurst(x: number, z: number, colorHex: number): void {
-    for (let i = 0; i < 12; i++) {
+    const count = Math.max(5, Math.round(12 * this.particleScale));
+    for (let i = 0; i < count; i++) {
       const a = Math.random() * Math.PI * 2;
       const spd = 3.5 + Math.random() * 6.5;
       this.emitDebris(
@@ -2794,7 +2923,8 @@ export class VfxSystem {
   }
 
   public spawnElectricSparks(x: number, y: number, z: number): void {
-    for (let i = 0; i < 16; i++) {
+    const sparkCount = Math.max(7, Math.round(16 * this.particleScale));
+    for (let i = 0; i < sparkCount; i++) {
       const a = Math.random() * Math.PI * 2;
       const spd = 4.0 + Math.random() * 8.0;
       this.emitDebris(
@@ -2810,7 +2940,7 @@ export class VfxSystem {
         16,
       );
     }
-    // Brief bright yellow spark flash on utility pole snap
+    // Brief HDR golden-white electric spark flash + crisp ember burst on utility pole snap
     const flash = new ParticleSystem({
       autoDestroy: true,
       looping: false,
@@ -2818,19 +2948,43 @@ export class VfxSystem {
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
       emissionBursts: [
-        { time: 0, count: new ConstantValue(3), cycle: 1, interval: 0.1, probability: 1 },
+        { time: 0, count: new ConstantValue(4), cycle: 1, interval: 0.1, probability: 1 },
       ],
-      shape: new SphereEmitter({ radius: 0.4, thickness: 0.5 }),
-      startLife: new IntervalValue(0.14, 0.22),
-      startSpeed: new IntervalValue(0.5, 2.0),
-      startSize: new IntervalValue(1.4, 2.2),
-      startColor: new ConstantColor(new QVec4(1.0, 0.92, 0.42, 1)),
+      shape: new SphereEmitter({ radius: 0.45, thickness: 0.5 }),
+      startLife: new IntervalValue(0.14, 0.24),
+      startSpeed: new IntervalValue(0.8, 2.8),
+      startSize: new IntervalValue(1.45, 2.25),
+      startColor: new ConstantColor(new QVec4(1.0, 0.94, 0.52, 1)),
       renderMode: RenderMode.BillBoard,
       material: this.flashSpriteMat,
       behaviors: [new SizeOverLife(makeLinearCurve(1.0, 0.08))],
     });
     flash.emitter.position.set(x, y, z);
     this.registerTransient(flash);
+
+    const hdrSparks = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.18,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        { time: 0, count: new ConstantValue(Math.max(6, Math.round(14 * this.particleScale))), cycle: 1, interval: 0.1, probability: 1 },
+      ],
+      shape: new SphereEmitter({ radius: 0.35, thickness: 0.6 }),
+      startLife: new IntervalValue(0.24, 0.48),
+      startSpeed: new IntervalValue(5.0, 11.5),
+      startSize: new IntervalValue(0.22, 0.42),
+      startColor: new ConstantColor(new QVec4(1.0, 0.96, 0.72, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.sparkSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(1.0, 0.1)),
+        new ApplyForce(new QVec3(0, -1, 0), new ConstantValue(14.0)),
+      ],
+    });
+    hdrSparks.emitter.position.set(x, y, z);
+    this.registerTransient(hdrSparks);
   }
 
   public spawnCropLeaves(x: number, z: number): void {
@@ -3601,6 +3755,664 @@ export class VfxSystem {
     }
   }
 
+  /**
+   * Streams a dramatic lingering wall of rolling 3-tone dark smoke clouds from 3 pooled emitters
+   * (left wingtip, right wingtip, central wake) + subtle crackling wingtip embers during Wing Skim.
+   */
+  public syncWingSkimVfx(
+    telemetry: WingFlightTelemetry,
+    corePos: THREE.Vector3,
+    tipL: THREE.Vector3,
+    tipR: THREE.Vector3,
+  ): void {
+    const sparkRate = telemetry.skimming
+      ? Math.round(30 * this.particleScale)
+      : telemetry.melting
+        ? Math.round(14 * this.particleScale)
+        : 0;
+    const tipSmokeRate = telemetry.skimming
+      ? Math.round(46 * this.particleScale)
+      : telemetry.melting
+        ? Math.round(24 * this.particleScale)
+        : 0;
+    const centerSmokeRate = telemetry.skimming
+      ? Math.round(54 * this.particleScale)
+      : telemetry.melting
+        ? Math.round(32 * this.particleScale)
+        : 0;
+
+    (this.wingtipSparkL.emissionOverTime as ConstantValue).value = sparkRate;
+    (this.wingtipSparkR.emissionOverTime as ConstantValue).value = sparkRate;
+    (this.wingWakeSmokeL.emissionOverTime as ConstantValue).value = tipSmokeRate;
+    (this.wingWakeSmokeR.emissionOverTime as ConstantValue).value = tipSmokeRate;
+    (this.wingWakeSmokeCenter.emissionOverTime as ConstantValue).value = centerSmokeRate;
+
+    if (tipSmokeRate > 0) {
+      this.wingtipSparkL.emitter.position.copy(tipL);
+      this.wingtipSparkR.emitter.position.copy(tipR);
+      this.wingWakeSmokeL.emitter.position.copy(tipL);
+      this.wingWakeSmokeR.emitter.position.copy(tipR);
+      this.wingWakeSmokeCenter.emitter.position.set(corePos.x, Math.max(0.55, corePos.y), corePos.z);
+    }
+  }
+
+  /**
+   * Heavy, billowing 3-tone dark-smoke impact detonation triggered when Shadow-Wing Skim
+   * smashes through props/poles (Tier 1, throttled 0.07s) or buildings/structures (Tier 2 / Tier 3).
+   */
+  public spawnWingImpactExplosion(
+    x: number,
+    z: number,
+    tier: 1 | 2 | 3,
+    dirX = 0,
+    dirZ = 0,
+  ): void {
+    if (tier === 1) {
+      if (this.wingTier1BlastCooldown > 0) return;
+      this.wingTier1BlastCooldown = 0.07;
+
+      // Tier 1: 7 heavy billowing 3-tone dark smoke clouds + sharp molten orange flash + scattered sparks
+      const smokeBurst = new ParticleSystem({
+        autoDestroy: true,
+        looping: false,
+        duration: 0.16,
+        worldSpace: true,
+        emissionOverTime: new ConstantValue(0),
+        emissionBursts: [
+          {
+            time: 0,
+            count: new ConstantValue(Math.max(5, Math.round(7 * this.particleScale))),
+            cycle: 1,
+            interval: 0.1,
+            probability: 1,
+          },
+        ],
+        shape: new SphereEmitter({ radius: 0.75, thickness: 0.8 }),
+        startLife: new IntervalValue(0.45, 0.78),
+        startSpeed: new IntervalValue(4.2, 10.5),
+        startSize: new IntervalValue(1.9, 3.1),
+        startRotation: new IntervalValue(0, Math.PI * 2),
+        startColor: new ConstantColor(new QVec4(1.0, 1.0, 1.0, 1)),
+        uTileCount: 6,
+        vTileCount: 6,
+        renderMode: RenderMode.BillBoard,
+        material: this.blackFlameSpriteMat,
+        behaviors: [
+          new SizeOverLife(
+            new PiecewiseBezier([
+              [new Bezier(0.5, 1.18, 1.62, 1.75), 0],
+              [new Bezier(1.75, 1.72, 1.48, 1.02), 0.55],
+            ]),
+          ),
+          new FrameOverLife(makeLinearCurve(6, 35.9)),
+          new RotationOverLife(new IntervalValue(-3.2, 3.2)),
+          new LimitSpeedOverLife(makeLinearCurve(2.0, 0.75), 0.15),
+          new Noise(new ConstantValue(0.55), new ConstantValue(1.8), new ConstantValue(0.85)),
+          new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(5.4)),
+        ],
+      });
+      smokeBurst.emitter.position.set(x, 0.85, z);
+      this.registerTransient(smokeBurst);
+
+      // Sharp brief molten orange ignition glint
+      const flash = new ParticleSystem({
+        autoDestroy: true,
+        looping: false,
+        duration: 0.12,
+        worldSpace: true,
+        emissionOverTime: new ConstantValue(0),
+        emissionBursts: [{ time: 0, count: new ConstantValue(2), cycle: 1, interval: 0.1, probability: 1 }],
+        shape: new SphereEmitter({ radius: 0.35, thickness: 0.5 }),
+        startLife: new IntervalValue(0.08, 0.14),
+        startSpeed: new IntervalValue(1.0, 2.8),
+        startSize: new IntervalValue(1.25, 1.95),
+        startColor: new ConstantColor(new QVec4(1.0, 0.54, 0.12, 1)),
+        renderMode: RenderMode.BillBoard,
+        material: this.breathEmberMat,
+        behaviors: [new SizeOverLife(makeLinearCurve(1.0, 0.12))],
+      });
+      flash.emitter.position.set(x, 0.85, z);
+      this.registerTransient(flash);
+
+      for (let i = 0; i < 6; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const spd = 6.0 + Math.random() * 7.5;
+        this.emitDebris(
+          x,
+          0.65,
+          z,
+          Math.cos(a) * spd + dirX * 2.5,
+          4.2 + Math.random() * 4.5,
+          Math.sin(a) * spd + dirZ * 2.5,
+          i % 2 === 0 ? 0xff7a18 : 0x251e38,
+          0.46,
+          0.44,
+          16,
+        );
+      }
+      return;
+    }
+
+    // Tier 2 / Tier 3 Building Smash: MASSIVE 18-22 billowing dark-violet smoke starburst + HDR core + ground fire!
+    const isTier3 = tier === 3;
+    const cloudCount = Math.max(12, Math.round((isTier3 ? 22 : 18) * this.particleScale));
+    const scaleBoost = isTier3 ? 1.85 : 1.58;
+
+    const massiveSmoke = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.24,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        { time: 0, count: new ConstantValue(cloudCount), cycle: 1, interval: 0.1, probability: 1 },
+      ],
+      shape: new SphereEmitter({ radius: isTier3 ? 1.8 : 1.4, thickness: 0.85 }),
+      startLife: new IntervalValue(0.72, 1.28),
+      startSpeed: new IntervalValue(isTier3 ? 7.5 : 6.0, isTier3 ? 17.5 : 14.5),
+      startSize: new IntervalValue(2.3 * scaleBoost, 3.6 * scaleBoost),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 1.0, 1.0, 1)),
+      uTileCount: 6,
+      vTileCount: 6,
+      renderMode: RenderMode.BillBoard,
+      material: this.blackFlameSpriteMat,
+      behaviors: [
+        new SizeOverLife(
+          new PiecewiseBezier([
+            [new Bezier(0.45, 1.15, 1.66, 1.86), 0],
+            [new Bezier(1.86, 1.9, 1.65, 1.08), 0.55],
+          ]),
+        ),
+        new FrameOverLife(makeLinearCurve(7, 35.9)),
+        new RotationOverLife(new IntervalValue(-3.0, 3.0)),
+        new LimitSpeedOverLife(makeLinearCurve(2.4, 0.7), 0.15),
+        new Noise(new ConstantValue(0.7), new ConstantValue(2.3), new ConstantValue(0.95)),
+        new TurbulenceField(
+          new QVec3(1.5, 1.5, 1.5),
+          2,
+          new QVec3(0.95, 1.25, 0.95),
+          new QVec3(0.5, 0.65, 0.5),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(isTier3 ? 7.8 : 6.6)),
+      ],
+    });
+    massiveSmoke.emitter.position.set(x, 1.2, z);
+    this.registerTransient(massiveSmoke);
+
+    // Towering inner smoke shreds whipping up above the collapsed structure
+    const inkRing = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.2,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(Math.max(10, Math.round((isTier3 ? 22 : 16) * this.particleScale))),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new CircleEmitter({ radius: 1.6, thickness: 0.6, mode: EmitterMode.Random }),
+      startLife: new IntervalValue(0.55, 0.98),
+      startSpeed: new IntervalValue(9.5, 19.5),
+      startSize: new IntervalValue(1.1, 2.2),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(1.12, 0.22)),
+        new FrameOverLife(makeLinearCurve(8, 15.9)),
+        new RotationOverLife(new IntervalValue(-4.2, 4.2)),
+        new LimitSpeedOverLife(makeLinearCurve(2.2, 0.9), 0.15),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(4.4)),
+      ],
+    });
+    inkRing.emitter.position.set(x, 0.95, z);
+    inkRing.emitter.rotation.x = -Math.PI / 2;
+    this.registerTransient(inkRing);
+
+    // Brief HDR golden-orange ignition core flash inside the erupting dark smoke
+    const coreFlash = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.15,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        { time: 0, count: new ConstantValue(isTier3 ? 4 : 3), cycle: 1, interval: 0.1, probability: 1 },
+      ],
+      shape: new SphereEmitter({ radius: 0.65, thickness: 0.5 }),
+      startLife: new IntervalValue(0.1, 0.18),
+      startSpeed: new IntervalValue(1.5, 4.2),
+      startSize: new IntervalValue(isTier3 ? 2.6 : 2.1, isTier3 ? 3.8 : 3.0),
+      startColor: new ConstantColor(new QVec4(1.0, 0.62, 0.16, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.breathEmberMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(1.0, 0.1)),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.92, 0.45), 0],
+              [new QVec3(1.0, 0.46, 0.06), 0.55],
+              [new QVec3(0.45, 0.14, 0.06), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+      ],
+    });
+    coreFlash.emitter.position.set(x, 1.3, z);
+    this.registerTransient(coreFlash);
+
+    // 18-24 crisp HDR ember flecks bursting high out of the demolition smoke!
+    const emberBurst = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.2,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(Math.max(12, Math.round((isTier3 ? 24 : 20) * this.particleScale))),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new SphereEmitter({ radius: 1.2, thickness: 0.85 }),
+      startLife: new IntervalValue(0.55, 1.05),
+      startSpeed: new IntervalValue(8.5, 18.5),
+      startSize: new IntervalValue(0.22, 0.48),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.92, 0.55, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.sparkSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(1.0, 0.14)),
+        new LimitSpeedOverLife(makeLinearCurve(2.2, 0.8), 0.15),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.95, 0.68), 0],
+              [new QVec3(1.0, 0.72, 0.18), 0.42],
+              [new QVec3(1.0, 0.35, 0.0), 0.82],
+              [new QVec3(0.32, 0.12, 0.06), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(4.2)),
+      ],
+    });
+    emberBurst.emitter.position.set(x, 1.15, z);
+    this.registerTransient(emberBurst);
+
+    // Extra wide WorldBurnMask scorch stamp (radius 4.6-5.4) + 2-3 smoldering ground patches (MAX_FIRE_PATCHES = 30!)
+    this.onGroundBurnStamp?.(x, z, isTier3 ? 5.4 : 4.6, 0.96, 0.95, false);
+    const fireCount = isTier3 ? 3 : 2;
+    for (let i = 0; i < fireCount; i++) {
+      const ang = (i / fireCount) * Math.PI * 2 + Math.random() * 0.8;
+      const r = 1.4 + Math.random() * 1.9;
+      const px = x + Math.cos(ang) * r;
+      const pz = z + Math.sin(ang) * r;
+      if (!this.isNonBurnableSurface?.(px, pz)) {
+        this.spawnSmolderingPatch(px, pz, 0.92, false);
+      }
+    }
+  }
+
+  /**
+   * Phase 1 Wing Unfurl burst: explosive dark smoke + amber sparks + radial dust cloud concealing snap melt.
+   */
+  public spawnWingUnfurlBurst(x: number, z: number, dirX: number, dirZ: number): void {
+    const perpX = -dirZ;
+    const perpZ = dirX;
+    const burst = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.16,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        { time: 0, count: new ConstantValue(Math.max(10, Math.round(18 * this.particleScale))), cycle: 1, interval: 0.1, probability: 1 },
+      ],
+      shape: new SphereEmitter({ radius: 0.9, thickness: 0.8 }),
+      startLife: new IntervalValue(0.38, 0.68),
+      startSpeed: new IntervalValue(4.5, 11.5),
+      startSize: new IntervalValue(1.5, 2.7),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeSmokeSizeCurve()),
+        new FrameOverLife(makeLinearCurve(1, 15.9)),
+        new RotationOverLife(new IntervalValue(-3.4, 3.4)),
+        new LimitSpeedOverLife(makeLinearCurve(1.8, 0.8), 0.16),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.8)),
+      ],
+    });
+    burst.emitter.position.set(x, 0.75, z);
+    this.registerTransient(burst);
+
+    // Sweeping wing-unfurl amber sparks shooting outward along the wingspan!
+    const sparkCount = Math.max(8, Math.round(16 * this.particleScale));
+    for (let i = 0; i < sparkCount; i++) {
+      const side = i % 2 === 0 ? 1 : -1;
+      const spd = 6.5 + Math.random() * 9.0;
+      this.emitDebris(
+        x + perpX * side * 0.65,
+        0.75 + Math.random() * 0.6,
+        z + perpZ * side * 0.65,
+        perpX * side * spd - dirX * (2.5 + Math.random() * 3.5),
+        2.5 + Math.random() * 4.5,
+        perpZ * side * spd - dirZ * (2.5 + Math.random() * 3.5),
+        i % 3 === 0 ? 0xfff3b0 : i % 3 === 1 ? 0xffb82e : 0xff6a00,
+        0.48,
+        0.42,
+        10.0,
+      );
+    }
+    this.spawnHitDustPuff(x, 0.45, z, 8, 1.45);
+    if (!this.isNonBurnableSurface?.(x, z)) {
+      this.spawnSmolderingPatch(x, z, 0.85, true);
+    }
+  }
+
+  /**
+   * Phase 2 Wide-Wake Staggered Ground Fire & Sideways Grass/Dirt Kick across the 7.0u wingspan.
+   */
+  public spawnWingSkimWake(x: number, z: number, dirX: number, dirZ: number): void {
+    const perpX = -dirZ;
+    const perpZ = dirX;
+    // Stagger burning patches across left, center, and right wake (strictly respecting MAX_FIRE_PATCHES = 30 & 1.35u spacing!)
+    const offsets = [-2.2, 0, 2.2];
+    const pick = offsets[Math.floor(Math.random() * offsets.length)];
+    const px = x - dirX * 0.6 + perpX * (pick + (Math.random() - 0.5) * 0.8);
+    const pz = z - dirZ * 0.6 + perpZ * (pick + (Math.random() - 0.5) * 0.8);
+    if (!this.isNonBurnableSurface?.(px, pz)) {
+      this.spawnSmolderingPatch(px, pz, 0.85, true);
+    }
+
+    // Fling mostly dark dirt/grass clods with sparse ember accents outward so rolling dark smoke dominates!
+    for (const side of [-1, 1]) {
+      this.emitDebris(
+        x + perpX * side * (1.6 + Math.random() * 1.4),
+        0.32,
+        z + perpZ * side * (1.6 + Math.random() * 1.4),
+        perpX * side * (6.2 + Math.random() * 4.5) - dirX * 2.0,
+        3.8 + Math.random() * 3.4,
+        perpZ * side * (6.2 + Math.random() * 4.5) - dirZ * 2.0,
+        Math.random() < 0.16 ? 0xff7a18 : Math.random() < 0.5 ? 0x28203d : Math.random() < 0.5 ? 0x6da83d : 0x9b7247,
+        0.62,
+        0.46,
+        16,
+      );
+    }
+  }
+
+  /**
+   * Flings shredded fence/prop splinters forcefully outward perpendicular to the Shadow-Wing flight!
+   */
+  public spawnWingSideWoodBurst(
+    x: number,
+    z: number,
+    colorHex: number,
+    sideDirX: number,
+    sideDirZ: number,
+  ): void {
+    const count = Math.max(5, Math.round(10 * this.particleScale));
+    for (let i = 0; i < count; i++) {
+      const spd = 6.5 + Math.random() * 8.5;
+      const spread = (Math.random() - 0.5) * 0.7;
+      this.emitDebris(
+        x + (Math.random() - 0.5) * 0.5,
+        0.55 + Math.random() * 0.6,
+        z + (Math.random() - 0.5) * 0.5,
+        (sideDirX - sideDirZ * spread) * spd,
+        4.8 + Math.random() * 5.2,
+        (sideDirZ + sideDirX * spread) * spd,
+        i % 4 === 0 ? 0xff7a18 : colorHex,
+        0.92 + Math.random() * 0.55,
+        0.7 + Math.random() * 0.3,
+        22,
+        i % 3 === 0,
+      );
+    }
+    this.spawnHitDustPuff(x, 0.6, z, 4, 0.95);
+  }
+
+  /**
+   * Phase 3 Blazing Braking Skid Finale:
+   * Shatters the wing form into a thick forward-rolling tidal wave of billowing 3-tone dark smoke plumes,
+   * heavy tan dust clouds, and 26-34 crisp HDR pixel embers surging ahead of the sliding T-Rex!
+   */
+  public spawnWingBrakingSkidFan(
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    blocked: boolean,
+  ): void {
+    const perpX = -dirZ;
+    const perpZ = dirX;
+
+    // Thick forward-rolling tidal wave of towering 3-tone dark smoke plumes (blackFlameSpriteMat frame 7->35.9!)
+    const tidalSmoke = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.24,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(Math.max(16, Math.round((blocked ? 30 : 26) * this.particleScale))),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new ConeEmitter({ radius: 1.75, angle: 0.78, thickness: 0.88 }),
+      startLife: new IntervalValue(0.62, 1.12),
+      startSpeed: new IntervalValue(blocked ? 6.5 : 11.5, blocked ? 16.0 : 22.0),
+      startSize: new IntervalValue(2.35, 4.1),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 1.0, 1.0, 1)),
+      uTileCount: 6,
+      vTileCount: 6,
+      renderMode: RenderMode.BillBoard,
+      material: this.blackFlameSpriteMat,
+      behaviors: [
+        new SizeOverLife(
+          new PiecewiseBezier([
+            [new Bezier(0.48, 1.16, 1.68, 1.88), 0],
+            [new Bezier(1.88, 1.9, 1.62, 1.05), 0.55],
+          ]),
+        ),
+        new FrameOverLife(makeLinearCurve(7, 35.9)),
+        new RotationOverLife(new IntervalValue(-3.0, 3.0)),
+        new LimitSpeedOverLife(makeLinearCurve(2.5, 0.75), 0.15),
+        new Noise(new ConstantValue(0.68), new ConstantValue(2.2), new ConstantValue(0.95)),
+        new TurbulenceField(
+          new QVec3(1.45, 1.45, 1.45),
+          2,
+          new QVec3(0.9, 1.2, 0.9),
+          new QVec3(0.45, 0.6, 0.45),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(5.8)),
+      ],
+    });
+    tidalSmoke.emitter.position.set(x, 0.85, z);
+    tidalSmoke.emitter.lookAt(x + dirX * 10, 1.05, z + dirZ * 10);
+    this.registerTransient(tidalSmoke);
+
+    // Secondary fast-flying dark ink-shred wisps fanning across the ground ahead of the skid
+    const smokeFan = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.2,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(Math.max(10, Math.round(16 * this.particleScale))),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new ConeEmitter({ radius: 1.45, angle: 0.74, thickness: 0.85 }),
+      startLife: new IntervalValue(0.48, 0.86),
+      startSpeed: new IntervalValue(blocked ? 6.5 : 11.0, blocked ? 15.0 : 21.0),
+      startSize: new IntervalValue(1.4, 2.5),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
+      uTileCount: 4,
+      vTileCount: 4,
+      renderMode: RenderMode.BillBoard,
+      material: this.smokeSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(1.1, 0.22)),
+        new FrameOverLife(makeLinearCurve(8, 15.9)),
+        new RotationOverLife(new IntervalValue(-3.6, 3.6)),
+        new LimitSpeedOverLife(makeLinearCurve(2.2, 0.75), 0.16),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.8)),
+      ],
+    });
+    smokeFan.emitter.position.set(x, 0.72, z);
+    smokeFan.emitter.lookAt(x + dirX * 10, 0.9, z + dirZ * 10);
+    this.registerTransient(smokeFan);
+
+    // Billowing tan dirt/dust plumes kicked up in front of the sliding claws
+    const dustFan = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.2,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(Math.max(10, Math.round(18 * this.particleScale))),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new ConeEmitter({ radius: 1.15, angle: 0.72, thickness: 0.85 }),
+      startLife: new IntervalValue(0.42, 0.76),
+      startSpeed: new IntervalValue(7.0, 15.0),
+      startSize: new IntervalValue(1.35, 2.4),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(0.86, 0.7, 0.48, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.dustSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(0.88, 0.1)),
+        new LimitSpeedOverLife(makeLinearCurve(1.8, 0.8), 0.16),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.4)),
+      ],
+    });
+    dustFan.emitter.position.set(x, 0.32, z);
+    dustFan.emitter.lookAt(x + dirX * 10, 0.65, z + dirZ * 10);
+    this.registerTransient(dustFan);
+
+    // 30 crisp HDR pixel embers (#fff3b0, #ffd93b, #ff6a00) spraying forward in a blazing fan!
+    const emberFan = new ParticleSystem({
+      autoDestroy: true,
+      looping: false,
+      duration: 0.2,
+      worldSpace: true,
+      emissionOverTime: new ConstantValue(0),
+      emissionBursts: [
+        {
+          time: 0,
+          count: new ConstantValue(Math.max(18, Math.round((blocked ? 36 : 30) * this.particleScale))),
+          cycle: 1,
+          interval: 0.1,
+          probability: 1,
+        },
+      ],
+      shape: new ConeEmitter({ radius: 0.9, angle: blocked ? 1.05 : 0.74, thickness: 0.9 }),
+      startLife: new IntervalValue(0.48, 0.92),
+      startSpeed: new IntervalValue(9.0, 20.5),
+      startSize: new IntervalValue(0.24, 0.56),
+      startRotation: new IntervalValue(0, Math.PI * 2),
+      startColor: new ConstantColor(new QVec4(1.0, 0.94, 0.68, 1)),
+      renderMode: RenderMode.BillBoard,
+      material: this.sparkSpriteMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(1.0, 0.14)),
+        new LimitSpeedOverLife(makeLinearCurve(2.2, 0.8), 0.15),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.953, 0.69), 0],
+              [new QVec3(1.0, 0.851, 0.231), 0.38],
+              [new QVec3(1.0, 0.416, 0.0), 0.76],
+              [new QVec3(0.36, 0.12, 0.06), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+        new Noise(new ConstantValue(0.6), new ConstantValue(2.2), new ConstantValue(0.9)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.8)),
+      ],
+    });
+    emberFan.emitter.position.set(x, 0.65, z);
+    emberFan.emitter.lookAt(x + dirX * 10, 1.35, z + dirZ * 10);
+    this.registerTransient(emberFan);
+
+    // Extra fiery gravel clods & blazing sparks sprayed outward on braking slide
+    for (let i = 0; i < 10; i++) {
+      const side = (Math.random() - 0.5) * 1.4;
+      const spd = 7.5 + Math.random() * 9.0;
+      this.emitDebris(
+        x + perpX * side * 0.8,
+        0.38,
+        z + perpZ * side * 0.8,
+        (dirX + perpX * side * 0.6) * spd,
+        3.5 + Math.random() * 4.5,
+        (dirZ + perpZ * side * 0.6) * spd,
+        i % 3 === 0 ? 0xff6a00 : i % 3 === 1 ? 0x251e38 : 0x9b7247,
+        0.65,
+        0.55,
+        18,
+      );
+    }
+
+    // 2 staggered burning ground patches right at the braking skid trench
+    for (const s of [-1.1, 1.1]) {
+      const px = x + dirX * 1.1 + perpX * s;
+      const pz = z + dirZ * 1.1 + perpZ * s;
+      if (!this.isNonBurnableSurface?.(px, pz)) {
+        this.spawnSmolderingPatch(px, pz, 0.85, false);
+      }
+    }
+  }
+
   private pushScar(scar: GroundScar): void {
     this.root.add(scar.group);
     this.scars.push(scar);
@@ -3617,7 +4429,7 @@ export class VfxSystem {
     }
     scar.group.traverse((obj) => {
       const mesh = obj as THREE.Mesh;
-      if (mesh.isMesh && mesh.geometry) {
+      if (mesh.isMesh && mesh.geometry && mesh.geometry !== this.footprintGeo) {
         mesh.geometry.dispose();
       }
     });
@@ -3635,14 +4447,20 @@ export class VfxSystem {
     if (this.grassIgniteWispCooldown > 0) {
       this.grassIgniteWispCooldown = Math.max(0, this.grassIgniteWispCooldown - dt);
     }
+    if (this.wingTier1BlastCooldown > 0) {
+      this.wingTier1BlastCooldown = Math.max(0, this.wingTier1BlastCooldown - dt);
+    }
 
     // 1. Update three.quarks BatchedRenderer simulation every frame
     this.batchRenderer.update(dt);
 
     // 2. Update pooled dirt/wood/grass/spark debris (+ smoking charred debris trails)
+    let debrisDirty = false;
+    let activeDebris = 0;
     for (let i = 0; i < MAX_DEBRIS_PARTICLES; i++) {
       const p = this.debrisPool[i];
       if (!p.active) continue;
+      debrisDirty = true;
       p.age += dt;
       if (p.age >= p.maxAge) {
         p.active = false;
@@ -3651,6 +4469,7 @@ export class VfxSystem {
         this.debrisInstanced.setMatrixAt(i, _mat4);
         continue;
       }
+      activeDebris++;
       const t = p.age / p.maxAge;
       p.vy -= p.gravity * dt;
       p.x += p.vx * dt;
@@ -3697,10 +4516,14 @@ export class VfxSystem {
       _mat4.compose(_pos, _quat, _scale);
       this.debrisInstanced.setMatrixAt(i, _mat4);
     }
-    this.debrisInstanced.instanceMatrix.needsUpdate = true;
+    this.debrisInstanced.visible = activeDebris > 0;
+    if (debrisDirty) {
+      this.debrisInstanced.instanceMatrix.needsUpdate = true;
+    }
 
     // 2b. Update pooled structural demolition debris chunks (planks, panels, glass shards, metal sheets)
     let bDebrisDirty = false;
+    let activeBDebris = 0;
     for (let i = 0; i < MAX_BUILDING_DEBRIS; i++) {
       const p = this.buildingDebrisPool[i];
       if (!p.active) continue;
@@ -3713,6 +4536,7 @@ export class VfxSystem {
         this.buildingDebrisInstanced.setMatrixAt(i, _mat4);
         continue;
       }
+      activeBDebris++;
       const t = p.age / p.maxAge;
       p.vy -= p.gravity * dt;
       p.x += p.vx * dt;
@@ -3747,6 +4571,7 @@ export class VfxSystem {
       _mat4.compose(_pos, _quat, _scale);
       this.buildingDebrisInstanced.setMatrixAt(i, _mat4);
     }
+    this.buildingDebrisInstanced.visible = activeBDebris > 0;
     if (bDebrisDirty) {
       this.buildingDebrisInstanced.instanceMatrix.needsUpdate = true;
     }
@@ -3958,6 +4783,7 @@ export class VfxSystem {
       _mat4.makeScale(0, 0, 0);
       this.debrisInstanced.setMatrixAt(i, _mat4);
     }
+    this.debrisInstanced.visible = false;
     this.debrisInstanced.instanceMatrix.needsUpdate = true;
 
     for (let i = 0; i < MAX_BUILDING_DEBRIS; i++) {
@@ -3965,6 +4791,7 @@ export class VfxSystem {
       _mat4.makeScale(0, 0, 0);
       this.buildingDebrisInstanced.setMatrixAt(i, _mat4);
     }
+    this.buildingDebrisInstanced.visible = false;
     this.buildingDebrisInstanced.instanceMatrix.needsUpdate = true;
     this.buildingDebrisCursor = 0;
 
@@ -4000,17 +4827,29 @@ export class VfxSystem {
     (this.meteorTrailSmokeSystem.emissionOverTime as ConstantValue).value = 0;
     (this.meteorTrailEmberSystem.emissionOverTime as ConstantValue).value = 0;
     (this.meteorTrailFlameSystem.emissionOverTime as ConstantValue).value = 0;
+    (this.wingtipSparkL.emissionOverTime as ConstantValue).value = 0;
+    (this.wingtipSparkR.emissionOverTime as ConstantValue).value = 0;
+    (this.wingWakeSmokeL.emissionOverTime as ConstantValue).value = 0;
+    (this.wingWakeSmokeR.emissionOverTime as ConstantValue).value = 0;
+    (this.wingWakeSmokeCenter.emissionOverTime as ConstantValue).value = 0;
     (this.slamChargeSmokeSystem.emissionOverTime as ConstantValue).value = 0;
     this.meteorTrailSmokeSystem.restart();
     this.meteorTrailEmberSystem.restart();
     this.meteorTrailFlameSystem.restart();
+    this.wingtipSparkL.restart();
+    this.wingtipSparkR.restart();
+    this.wingWakeSmokeL.restart();
+    this.wingWakeSmokeR.restart();
+    this.wingWakeSmokeCenter.restart();
     this.slamChargeSmokeSystem.restart();
+    this.wingTier1BlastCooldown = 0;
     this.slamVortexEmitTimer = 0;
     for (let i = 0; i < MAX_SLAM_VORTEX_PARTICLES; i++) {
       this.slamVortexPool[i].active = false;
       _mat4.makeScale(0, 0, 0);
       this.slamVortexInstanced.setMatrixAt(i, _mat4);
     }
+    this.slamVortexInstanced.visible = false;
     this.slamVortexInstanced.instanceMatrix.needsUpdate = true;
     this.columnShredTimer = 0;
     for (const crater of this.meteorCraters) {
@@ -4053,6 +4892,7 @@ export class VfxSystem {
       _mat4.makeScale(0, 0, 0);
       this.chargeWispInstanced.setMatrixAt(i, _mat4);
     }
+    this.chargeWispInstanced.visible = false;
     this.chargeWispInstanced.instanceMatrix.needsUpdate = true;
   }
 
@@ -4071,6 +4911,7 @@ export class VfxSystem {
     this.groundFlameMat.dispose();
     this.groundFlameGeo.dispose();
     this.scorchPatchGeo.dispose();
+    this.footprintGeo.dispose();
     this.batchRenderer.deleteSystem(this.breathStreamSystem);
     this.batchRenderer.deleteSystem(this.breathSparkSystem);
     this.batchRenderer.deleteSystem(this.breathAshSystem);
@@ -4122,14 +4963,29 @@ export class VfxSystem {
     this.batchRenderer.deleteSystem(this.meteorTrailSmokeSystem);
     this.batchRenderer.deleteSystem(this.meteorTrailEmberSystem);
     this.batchRenderer.deleteSystem(this.meteorTrailFlameSystem);
+    this.batchRenderer.deleteSystem(this.wingtipSparkL);
+    this.batchRenderer.deleteSystem(this.wingtipSparkR);
+    this.batchRenderer.deleteSystem(this.wingWakeSmokeL);
+    this.batchRenderer.deleteSystem(this.wingWakeSmokeR);
+    this.batchRenderer.deleteSystem(this.wingWakeSmokeCenter);
     this.batchRenderer.deleteSystem(this.slamChargeSmokeSystem);
     this.root.remove(this.meteorTrailSmokeSystem.emitter);
     this.root.remove(this.meteorTrailEmberSystem.emitter);
     this.root.remove(this.meteorTrailFlameSystem.emitter);
+    this.root.remove(this.wingtipSparkL.emitter);
+    this.root.remove(this.wingtipSparkR.emitter);
+    this.root.remove(this.wingWakeSmokeL.emitter);
+    this.root.remove(this.wingWakeSmokeR.emitter);
+    this.root.remove(this.wingWakeSmokeCenter.emitter);
     this.root.remove(this.slamChargeSmokeSystem.emitter);
     this.meteorTrailSmokeSystem.dispose();
     this.meteorTrailEmberSystem.dispose();
     this.meteorTrailFlameSystem.dispose();
+    this.wingtipSparkL.dispose();
+    this.wingtipSparkR.dispose();
+    this.wingWakeSmokeL.dispose();
+    this.wingWakeSmokeR.dispose();
+    this.wingWakeSmokeCenter.dispose();
     this.slamChargeSmokeSystem.dispose();
     this.slamVortexInstanced.geometry.dispose();
     (this.slamVortexInstanced.material as THREE.Material).dispose();

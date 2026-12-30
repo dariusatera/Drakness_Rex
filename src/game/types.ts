@@ -10,6 +10,8 @@ export type BeastAction =
   | 'leap_recover'
   | 'slash'
   | 'dash'
+  | 'wing_dash'
+  | 'wing_skid'
   | 'breath_charge'
   | 'breath_fire';
 
@@ -68,6 +70,9 @@ export interface HudSnapshot {
   slamCharge: number;
   slamCharging: boolean;
   slamStage: 1 | 2;
+  wingComboReady: boolean;
+  dashStage: 1 | 2;
+  fps: number;
 }
 
 export interface InputState {
@@ -85,6 +90,7 @@ export interface InputState {
   slamTargetZ: number | null;
   slashBuffered: number;
   dashBuffered: number;
+  wingDashBuffered: number;
   biteBuffered: number;
   aimDirX: number | null;
   aimDirZ: number | null;
@@ -113,6 +119,11 @@ export interface BeastState {
   trauma: number;
   dashDirX: number;
   dashDirZ: number;
+  dashStage: 1 | 2;
+  wingSkimEmitTimer: number;
+  wingSkidSpeed: number;
+  wingSkidBlocked: boolean;
+  wingHitstopCooldown: number;
   slashDirX: number;
   slashDirZ: number;
   slashFired: boolean;
@@ -154,6 +165,15 @@ export interface StepEvents {
   slashTriggered: { x: number; z: number; dirX: number; dirZ: number } | null;
   dashStarted: { x: number; z: number; dirX: number; dirZ: number } | null;
   dashTrenchPoint: { x: number; z: number; dirX: number; dirZ: number } | null;
+  wingDashStarted: { x: number; z: number; dirX: number; dirZ: number } | null;
+  wingSkimPulse: { x: number; z: number; dirX: number; dirZ: number } | null;
+  wingSkidStarted: {
+    x: number;
+    z: number;
+    dirX: number;
+    dirZ: number;
+    blocked: boolean;
+  } | null;
   biteStarted: boolean;
   biteSnap: { x: number; z: number; dirX: number; dirZ: number } | null;
   breathChargeStarted: boolean;
@@ -207,6 +227,17 @@ export const BEAST_SLAM_AFTERSHOCK_DELAY = 0.14;
 export const BEAST_SLAM_MAX_AIM_RANGE = 18.0;
 export const BEAST_SLASH_DURATION = 0.38;
 export const BEAST_DASH_DURATION = 0.52;
+export const BEAST_WING_COMBO_HOLD_MIN = 0.12;
+export const BEAST_WING_MELT_END = 0.1;
+export const BEAST_WING_DASH_SPEED = 46.0;
+export const BEAST_WING_DASH_DURATION = 0.6; // 0.10s Snap Melt/Unfurl + 0.50s Low-Altitude Skim (~23u)
+export const BEAST_WING_SKID_DURATION = 0.34;
+export const BEAST_WING_SKID_CANCEL_TIME = 0.2;
+export const BEAST_WING_DASH_COOLDOWN = 3.8;
+export const BEAST_WING_HALF_WIDTH = 3.5; // 7.0u full wingspan destruction swath
+export const BEAST_WING_TIER1_BLAST_RADIUS = 3.2;
+export const BEAST_WING_STRUCTURE_BLAST_RADIUS = 7.0;
+export const BEAST_WING_HITSTOP_COOLDOWN = 0.16;
 export const BEAST_BITE_DURATION = 0.36;
 export const BEAST_BITE_SNAP_TIME = 0.14;
 export const BEAST_LMB_HOLD_THRESHOLD = 0.2;

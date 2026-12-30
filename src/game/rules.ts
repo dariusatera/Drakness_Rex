@@ -24,6 +24,13 @@ import {
   BEAST_SLAM_STAGE2_COOLDOWN,
   BEAST_SLASH_DURATION,
   BEAST_WALK_SPEED,
+  BEAST_WING_DASH_COOLDOWN,
+  BEAST_WING_DASH_DURATION,
+  BEAST_WING_DASH_SPEED,
+  BEAST_WING_HITSTOP_COOLDOWN,
+  BEAST_WING_MELT_END,
+  BEAST_WING_SKID_CANCEL_TIME,
+  BEAST_WING_SKID_DURATION,
   BeastState,
   DestructionStats,
   InputState,
@@ -58,6 +65,11 @@ export function createInitialBeastState(): BeastState {
     trauma: 0,
     dashDirX: Math.sin(Math.PI * 0.68),
     dashDirZ: Math.cos(Math.PI * 0.68),
+    dashStage: 1,
+    wingSkimEmitTimer: 0,
+    wingSkidSpeed: 0,
+    wingSkidBlocked: false,
+    wingHitstopCooldown: 0,
     slashDirX: Math.sin(Math.PI * 0.68),
     slashDirZ: Math.cos(Math.PI * 0.68),
     slashFired: false,
@@ -118,6 +130,7 @@ export function createEmptyInput(): InputState {
     slamTargetZ: null,
     slashBuffered: 0,
     dashBuffered: 0,
+    wingDashBuffered: 0,
     biteBuffered: 0,
     aimDirX: null,
     aimDirZ: null,
@@ -272,6 +285,9 @@ export function stepBeastSimulation(
     slashTriggered: null,
     dashStarted: null,
     dashTrenchPoint: null,
+    wingDashStarted: null,
+    wingSkimPulse: null,
+    wingSkidStarted: null,
     biteStarted: false,
     biteSnap: null,
     breathChargeStarted: false,
@@ -281,9 +297,11 @@ export function stepBeastSimulation(
 
   // Decay trauma & input buffers in real dt
   state.trauma = Math.max(0, state.trauma - dt * 1.9);
+  state.wingHitstopCooldown = Math.max(0, state.wingHitstopCooldown - dt);
   input.slamBuffered = Math.max(0, input.slamBuffered - dt);
   input.slashBuffered = Math.max(0, input.slashBuffered - dt);
   input.dashBuffered = Math.max(0, input.dashBuffered - dt);
+  input.wingDashBuffered = Math.max(0, input.wingDashBuffered - dt);
   input.biteBuffered = Math.max(0, input.biteBuffered - dt);
 
   // Cooldowns tick in real time
@@ -325,13 +343,72 @@ export function stepBeastSimulation(
       ? state.actionTimer >= BEAST_SLAM_STAGE2_CANCEL_TIME
       : state.actionTimer >= state.actionDuration * 0.55);
 
+  const wingSkidCancelReady =
+    state.action === 'wing_skid' && state.actionTimer >= BEAST_WING_SKID_CANCEL_TIME;
+
   const canStartSkill =
     state.action === 'idle' ||
     state.action === 'walk' ||
     state.action === 'run' ||
-    recoverCancelReady;
+    recoverCancelReady ||
+    wingSkidCancelReady;
 
-  if (canStartSkill) {
+  // Overcharge Branch Combo: Hold SPACE (Meteor Charge) + Press RMB / K -> Cancel into Comet Dash Stage 2 (Wing Skim)!
+  // Does NOT trigger Meteor Slam or consume cooldowns.slam!
+  if (
+    input.wingDashBuffered > 0 &&
+    state.cooldowns.dash <= 0 &&
+    (canStartSkill || state.action === 'leap_charge')
+  ) {
+    input.wingDashBuffered = 0;
+    input.dashBuffered = 0;
+    input.slamBuffered = 0;
+    input.slamHeld = false;
+    input.slamReleased = false;
+    state.biteActive = false;
+    state.slamCharge = 0;
+    state.cooldowns.dash = BEAST_WING_DASH_COOLDOWN;
+    state.dashStage = 2;
+    state.action = 'wing_dash';
+    state.actionTimer = 0;
+    state.actionDuration = BEAST_WING_DASH_DURATION;
+    state.wingSkimEmitTimer = 0;
+    state.wingSkidSpeed = 0;
+    state.wingSkidBlocked = false;
+
+    let dirX = Math.sin(state.facing);
+    let dirZ = Math.cos(state.facing);
+    if (input.aimDirX !== null && input.aimDirZ !== null) {
+      const aimLen = Math.hypot(input.aimDirX, input.aimDirZ);
+      if (aimLen > 0.01) {
+        dirX = input.aimDirX / aimLen;
+        dirZ = input.aimDirZ / aimLen;
+      }
+      input.aimDirX = null;
+      input.aimDirZ = null;
+    } else if (input.cursorAimX !== null && input.cursorAimZ !== null) {
+      const aimLen = Math.hypot(input.cursorAimX, input.cursorAimZ);
+      if (aimLen > 0.01) {
+        dirX = input.cursorAimX / aimLen;
+        dirZ = input.cursorAimZ / aimLen;
+      }
+    } else if (hasMove) {
+      dirX = moveVec.x;
+      dirZ = moveVec.z;
+    }
+    const len = Math.hypot(dirX, dirZ) || 1;
+    state.dashDirX = dirX / len;
+    state.dashDirZ = dirZ / len;
+    state.facing = Math.atan2(state.dashDirX, state.dashDirZ);
+    state.targetFacing = state.facing;
+    state.trauma = Math.min(1, state.trauma + 0.52);
+    events.wingDashStarted = {
+      x: state.x,
+      z: state.z,
+      dirX: state.dashDirX,
+      dirZ: state.dashDirZ,
+    };
+  } else if (canStartSkill) {
     if (input.slamBuffered > 0 && state.cooldowns.slam <= 0) {
       // Quick Tap (< 0.25s): Stage 1 Dark Smoke Slam immediately!
       input.slamBuffered = 0;
@@ -377,6 +454,7 @@ export function stepBeastSimulation(
       input.dashBuffered = 0;
       state.biteActive = false;
       state.cooldowns.dash = SKILL_COOLDOWNS.dash;
+      state.dashStage = 1;
       state.action = 'dash';
       state.actionTimer = 0;
       state.actionDuration = BEAST_DASH_DURATION;
@@ -711,6 +789,82 @@ export function stepBeastSimulation(
       state.action = hasMove ? (input.sprint ? 'run' : 'walk') : 'idle';
       state.actionTimer = 0;
     }
+  } else if (state.action === 'wing_dash') {
+    state.actionTimer += dt;
+    const t = Math.min(state.actionDuration, state.actionTimer);
+
+    if (t < BEAST_WING_MELT_END) {
+      // Phase 1 (0.00s - 0.10s): Snap Melt & Explosive Wing Unfurl lifting into low hover
+      const u = t / BEAST_WING_MELT_END;
+      const surgeSpeed = 14.0 * u * u;
+      state.vx = state.dashDirX * surgeSpeed;
+      state.vz = state.dashDirZ * surgeSpeed;
+      state.y = 1.15 * (1 - Math.pow(1 - u, 2.2));
+      const next = clampWorldPos(state.x + state.vx * dt, state.z + state.vz * dt);
+      state.x = next.x;
+      state.z = next.z;
+    } else {
+      // Phase 2 (0.10s - 0.60s): Blazing low-altitude Shadow-Wing skim (~46 u/s -> ~23u horizontal swath)
+      const skimDur = Math.max(0.01, state.actionDuration - BEAST_WING_MELT_END);
+      const u = Math.min(1, (t - BEAST_WING_MELT_END) / skimDur);
+      const speedCurve = u < 0.88 ? 1.0 : Math.max(0.62, 1 - ((u - 0.88) / 0.12) * 0.38);
+      const speed = BEAST_WING_DASH_SPEED * speedCurve;
+      state.vx = state.dashDirX * speed;
+      state.vz = state.dashDirZ * speed;
+      state.y = 1.18 + Math.sin(u * Math.PI * 3.5) * 0.13;
+
+      const next = clampWorldPos(state.x + state.vx * dt, state.z + state.vz * dt);
+      state.x = next.x;
+      state.z = next.z;
+
+      state.wingSkimEmitTimer -= dt;
+      if (state.wingSkimEmitTimer <= 0) {
+        state.wingSkimEmitTimer = 0.036;
+        events.wingSkimPulse = {
+          x: state.x,
+          z: state.z,
+          dirX: state.dashDirX,
+          dirZ: state.dashDirZ,
+        };
+      }
+    }
+
+    if (state.actionTimer >= state.actionDuration) {
+      state.action = 'wing_skid';
+      state.actionTimer = 0;
+      state.actionDuration = BEAST_WING_SKID_DURATION;
+      state.y = 0;
+      state.wingSkidSpeed = 24.5;
+      state.wingSkidBlocked = false;
+      state.trauma = Math.min(1, state.trauma + 0.42);
+      events.wingSkidStarted = {
+        x: state.x,
+        z: state.z,
+        dirX: state.dashDirX,
+        dirZ: state.dashDirZ,
+        blocked: false,
+      };
+    }
+  } else if (state.action === 'wing_skid') {
+    state.actionTimer += dt;
+    state.y = 0;
+    const p = Math.min(1, state.actionTimer / Math.max(0.01, state.actionDuration));
+    // Decelerating forward braking slide
+    const slideSpeed = state.wingSkidSpeed * Math.pow(1 - p, 1.85);
+    state.vx = state.dashDirX * slideSpeed;
+    state.vz = state.dashDirZ * slideSpeed;
+    const next = clampWorldPos(state.x + state.vx * dt, state.z + state.vz * dt);
+    state.x = next.x;
+    state.z = next.z;
+
+    // Snappy early movement cancel after 0.20s so combat stays responsive
+    if (hasMove && state.actionTimer >= BEAST_WING_SKID_CANCEL_TIME) {
+      state.action = input.sprint ? 'run' : 'walk';
+      state.actionTimer = 0;
+    } else if (state.actionTimer >= state.actionDuration) {
+      state.action = hasMove ? (input.sprint ? 'run' : 'walk') : 'idle';
+      state.actionTimer = 0;
+    }
   } else if (state.action === 'breath_charge') {
     state.actionTimer += dt;
     state.y = 0;
@@ -903,6 +1057,7 @@ export function stepBeastSimulation(
   }
 
   // Enforce solid building collision ONLY when grounded (airborne Meteor Slam sails cleanly over roofs,
+  // low-altitude Shadow-Wing Skim resolves Tier 2 demolition / Tier 3 wing-scrape directly in farmWorld,
   // and on the exact slamImpact frame we let destruction resolve first so demolished buildings open immediately!)
   if (
     colliders &&
@@ -910,7 +1065,8 @@ export function stepBeastSimulation(
     !events.slamImpact &&
     state.y < 1.2 &&
     state.action !== 'leap_up' &&
-    state.action !== 'leap_slam'
+    state.action !== 'leap_slam' &&
+    state.action !== 'wing_dash'
   ) {
     const resolved = resolveBeastBuildingCollisions(
       state.x,
@@ -956,6 +1112,64 @@ function computeClampedSlamTarget(
     state.x + Math.sin(state.facing) * dist,
     state.z + Math.cos(state.facing) * dist,
   );
+}
+
+/**
+ * Immediately interrupts `wing_dash` into a dramatic wing-scrape braking skid when slamming
+ * into a still-standing Tier 3 landmark (Barn, Farmhouse, Windmill).
+ */
+export function triggerWingSkidStop(state: BeastState): void {
+  state.action = 'wing_skid';
+  state.actionTimer = 0;
+  state.actionDuration = BEAST_WING_SKID_DURATION;
+  state.y = 0;
+  state.wingSkidSpeed = -5.5; // slight rebound recoil off the massive Tier 3 wall!
+  state.wingSkidBlocked = true;
+  state.trauma = Math.min(1, state.trauma + 0.65);
+}
+
+/**
+ * Applies a snappy rate-limited 28-35ms micro hit-stop & strong directional camera shake punch
+ * when plowing through a Tier 2 or Tier 3 building during Blazing Shadow-Wing Skim.
+ */
+export function applyWingStructureHitPunch(state: BeastState, tier: 2 | 3): boolean {
+  state.trauma = Math.min(1, state.trauma + (tier === 3 ? 0.58 : 0.42));
+  if (state.wingHitstopCooldown > 0) {
+    return false;
+  }
+  state.hitstop = Math.max(state.hitstop, tier === 3 ? 0.035 : 0.028);
+  state.wingHitstopCooldown = BEAST_WING_HITSTOP_COOLDOWN;
+  return true;
+}
+
+/**
+ * Oriented rectangular swath check used by Blazing Shadow-Wing Skim (`width ~7.0u`).
+ * Returns `{ hit, perpSide }` where `perpSide` (-1 or +1) lets debris fling outward to left/right!
+ */
+export function pointInWingSwath(
+  originX: number,
+  originZ: number,
+  dirX: number,
+  dirZ: number,
+  targetX: number,
+  targetZ: number,
+  targetRadius: number,
+  halfWidth: number,
+  forwardReach = 2.6,
+  backReach = 1.6,
+): { hit: boolean; perpSide: number } {
+  const dx = targetX - originX;
+  const dz = targetZ - originZ;
+  const along = dx * dirX + dz * dirZ;
+  if (along < -(backReach + targetRadius) || along > forwardReach + targetRadius) {
+    return { hit: false, perpSide: 1 };
+  }
+  // Perpendicular signed offset along (-dirZ, dirX)
+  const perp = dx * -dirZ + dz * dirX;
+  if (Math.abs(perp) > halfWidth + targetRadius) {
+    return { hit: false, perpSide: 1 };
+  }
+  return { hit: true, perpSide: perp >= 0 ? 1 : -1 };
 }
 
 export function pointInBreathCone(

@@ -1,7 +1,13 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { createSkinnedSmokeMaterial, SmokeShaderUniforms } from './shaders';
-import { BEAST_RUN_SPEED, BEAST_WALK_SPEED, BeastState, METEOR_MELT_END } from './types';
+import {
+  BEAST_RUN_SPEED,
+  BEAST_WALK_SPEED,
+  BEAST_WING_MELT_END,
+  BeastState,
+  METEOR_MELT_END,
+} from './types';
 import type { BeastAuraAnchors } from './vfxSystem';
 
 interface BoneRestData {
@@ -277,6 +283,7 @@ export class SmokeBeastRig {
   private scaleZ = 1;
   private modelScale = 6.2;
   private modelMinY = 0;
+  private realShadowsEnabled = true;
 
   constructor() {
     // Skinning-safe storm-black 3-tone matte charcoal-violet CSM smoke material (ZERO gloss!)
@@ -288,14 +295,14 @@ export class SmokeBeastRig {
       rimHex: '#42355c',
     });
 
-    // Piercing unlit golden-yellow eyes (#ffd93b) clearly readable from isometric views
+    // Piercing HDR golden-yellow eyes (#ffd93b) clearly readable & selectively blooming above 1.05 threshold
     this.eyeMat = new THREE.MeshBasicMaterial({
-      color: 0xffd93b,
+      color: new THREE.Color().setRGB(1.65, 1.32, 0.22),
       toneMapped: false,
       side: THREE.DoubleSide,
     });
     this.eyeCoreMat = new THREE.MeshBasicMaterial({
-      color: 0xfff8b5,
+      color: new THREE.Color().setRGB(2.05, 1.92, 1.15),
       toneMapped: false,
       side: THREE.DoubleSide,
     });
@@ -313,6 +320,7 @@ export class SmokeBeastRig {
     });
     this.contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
     this.contactShadow.position.set(0, 0.03, -0.25);
+    this.contactShadow.visible = false;
     this.root.add(this.contactShadow);
 
     // Hierarchy: root -> modelPivot (leap Y / squash-stretch) -> modelSpinGroup (mid-air curl spin) -> gltf.scene
@@ -325,6 +333,17 @@ export class SmokeBeastRig {
 
   public isLoaded(): boolean {
     return this.modelLoaded;
+  }
+
+  /**
+   * Hides the legacy flat oval blob contact shadow whenever real directional shadows are active,
+   * and restores it gracefully only when Shadow Quality is turned Off.
+   */
+  public setRealShadowsEnabled(enabled: boolean): void {
+    this.realShadowsEnabled = enabled;
+    if (enabled) {
+      this.contactShadow.visible = false;
+    }
   }
 
   private getBone(canonicalName: string): THREE.Bone | null {
@@ -902,7 +921,7 @@ export class SmokeBeastRig {
     this.eyeBreathFlare = 0;
     this.prevFacing = state.facing;
     this.modelPivot.visible = true;
-    this.contactShadow.visible = true;
+    this.contactShadow.visible = !this.realShadowsEnabled;
     this.modelSpinGroup.rotation.set(0, 0, 0);
     this.scaleX = 1;
     this.scaleY = 1;
@@ -1012,11 +1031,14 @@ export class SmokeBeastRig {
     const isMeteorAirborne =
       (state.action === 'leap_up' && state.actionTimer >= METEOR_MELT_END) ||
       state.action === 'leap_slam';
+    const isWingMelt = state.action === 'wing_dash' && state.actionTimer < BEAST_WING_MELT_END;
+    const isWingAirborne = state.action === 'wing_dash' && state.actionTimer >= BEAST_WING_MELT_END;
+    const isWingSkid = state.action === 'wing_skid';
     const isImpactFreeze = state.action === 'leap_recover' && state.hitstop > 0;
     const isComet = state.action === 'dash';
 
-    // Flare the real head-attached eyes fiercely during Comet Dash & Black Flame Breath
-    this.eyeDashFlare = THREE.MathUtils.damp(this.eyeDashFlare, isComet ? 1 : 0, 16, dt);
+    // Flare the real head-attached eyes fiercely during Comet Dash, Wing Skim & Black Flame Breath
+    this.eyeDashFlare = THREE.MathUtils.damp(this.eyeDashFlare, isComet || isWingSkid ? 1 : 0, 16, dt);
     const targetBreathEye =
       state.action === 'breath_fire'
         ? 1.0
@@ -1037,30 +1059,31 @@ export class SmokeBeastRig {
     // - Phase 1 (0.00-0.14s): Rapidly squash T-Rex_LowPoly flat (scale.y -> 0.25, widen X/Z) and hide inside puddle
     // - Phases 2-5 (0.14-0.78s incl. impact hitstop): Hide solid dinosaur mesh & shadow completely
     // - Phase 6 (0.78-0.98s): Unhide inside settling impact cloud and spring up from low crouched landing pose
-    if (isMeteorMelt) {
-      const meltP = THREE.MathUtils.clamp(state.actionTimer / METEOR_MELT_END, 0, 1);
+    if (isMeteorMelt || isWingMelt) {
+      const meltDur = isWingMelt ? BEAST_WING_MELT_END : METEOR_MELT_END;
+      const meltP = THREE.MathUtils.clamp(state.actionTimer / meltDur, 0, 1);
       const squashEase = 1 - Math.pow(1 - meltP, 2.2);
       this.modelPivot.visible = meltP < 0.74;
-      this.contactShadow.visible = meltP < 0.55;
+      this.contactShadow.visible = !this.realShadowsEnabled && meltP < 0.55;
       this.modelPivot.position.set(0, 0, 0);
       this.modelSpinGroup.rotation.set(0, 0, 0);
-      this.scaleX = 1 + squashEase * 0.46;
+      this.scaleX = 1 + squashEase * (isWingMelt ? 0.52 : 0.46);
       this.scaleY = Math.max(0.24, 1 - squashEase * 0.76);
-      this.scaleZ = 1 + squashEase * 0.34;
+      this.scaleZ = 1 + squashEase * (isWingMelt ? 0.42 : 0.34);
       this.modelPivot.scale.set(this.scaleX, this.scaleY, this.scaleZ);
-    } else if (isMeteorAirborne || isImpactFreeze) {
+    } else if (isMeteorAirborne || isWingAirborne || isImpactFreeze) {
       this.modelPivot.visible = false;
       this.contactShadow.visible = false;
       this.modelPivot.position.set(0, 0, 0);
       this.modelSpinGroup.rotation.set(0, 0, 0);
-      // Pre-seed crouched landing squash so Phase 6 springs cleanly up on the very first visible frame
-      this.scaleX = 1.32;
-      this.scaleY = 0.42;
-      this.scaleZ = 1.24;
+      // Pre-seed crouched landing/braking squash so Reform springs cleanly up on the very first visible frame
+      this.scaleX = isWingAirborne ? 1.24 : 1.32;
+      this.scaleY = isWingAirborne ? 0.56 : 0.42;
+      this.scaleZ = isWingAirborne ? 1.28 : 1.24;
       this.modelPivot.scale.set(this.scaleX, this.scaleY, this.scaleZ);
     } else {
       this.modelPivot.visible = true;
-      this.contactShadow.visible = true;
+      this.contactShadow.visible = !this.realShadowsEnabled;
       if (isComet) {
         this.modelPivot.position.set(0, 0.42, 0);
         this.modelSpinGroup.rotation.x = 0.08;
@@ -1084,6 +1107,15 @@ export class SmokeBeastRig {
         this.scaleX = THREE.MathUtils.lerp(1.32, 1.0, rise) - overshoot * 0.4;
         this.scaleY = THREE.MathUtils.lerp(0.42, 1.0, rise) + overshoot;
         this.scaleZ = THREE.MathUtils.lerp(1.24, 1.0, rise) - overshoot * 0.3;
+        this.modelPivot.scale.set(this.scaleX, this.scaleY, this.scaleZ);
+      } else if (isWingSkid) {
+        // Phase 3 Wing Skim Braking Skid: spring cleanly out of crouched skid into upright stance!
+        const p = THREE.MathUtils.clamp(state.actionTimer / Math.max(0.01, state.actionDuration), 0, 1);
+        const rise = 1 - Math.pow(1 - Math.min(1, p / 0.65), 2.2);
+        const overshoot = Math.sin(Math.min(1, p / 0.65) * Math.PI) * 0.07;
+        this.scaleX = THREE.MathUtils.lerp(1.24, 1.0, rise) - overshoot * 0.35;
+        this.scaleY = THREE.MathUtils.lerp(0.56, 1.0, rise) + overshoot;
+        this.scaleZ = THREE.MathUtils.lerp(1.28, 1.0, rise) - overshoot * 0.3;
         this.modelPivot.scale.set(this.scaleX, this.scaleY, this.scaleZ);
       } else {
         if (state.action === 'leap_charge') {
@@ -1135,10 +1167,11 @@ export class SmokeBeastRig {
     const moveBlend = THREE.MathUtils.clamp(speed / (BEAST_WALK_SPEED * 0.55), 0, 1);
 
     // -------------------------------------------------------------------------
-    // METEOR SLAM PHASES 1–5 (Melt squash into puddle -> hidden while SmokeMeteorForm flies)
+    // METEOR SLAM & WING SKIM MELT / AIRBORNE HANDOFF
     // -------------------------------------------------------------------------
-    if (isMeteorMelt) {
-      const meltP = THREE.MathUtils.clamp(state.actionTimer / METEOR_MELT_END, 0, 1);
+    if (isMeteorMelt || isWingMelt) {
+      const meltDur = isWingMelt ? BEAST_WING_MELT_END : METEOR_MELT_END;
+      const meltP = THREE.MathUtils.clamp(state.actionTimer / meltDur, 0, 1);
       this.frontTurnBend = 0;
       this.tailTurnBend.fill(0);
 
@@ -1156,7 +1189,7 @@ export class SmokeBeastRig {
       return;
     }
 
-    if (isMeteorAirborne || isImpactFreeze) {
+    if (isMeteorAirborne || isWingAirborne || isImpactFreeze) {
       this.wasMidAir = true;
       this.leftFoot.initialized = false;
       this.rightFoot.initialized = false;
@@ -1350,6 +1383,29 @@ export class SmokeBeastRig {
       for (const side of ['L', 'R'] as const) {
         this.setBonePose(`upper_arm.${side}`, -0.36 * crouch, 0, 0, blend);
         this.setBonePose(`forearm.${side}`, 0.3 * crouch, 0, 0, blend);
+      }
+    } else if (isWingSkid) {
+      // Phase 3 Blazing Braking Skid: pelvis dipped low, torso & head leaned sharply back against momentum,
+      // jaws snarling open, arms flared to brace, before snapping cleanly upright!
+      const p = THREE.MathUtils.clamp(state.actionTimer / Math.max(0.01, state.actionDuration), 0, 1);
+      const brace = Math.pow(Math.max(0, 1 - p), 1.25);
+      const recoilBoost = state.wingSkidBlocked ? 1.25 : 1.0;
+      const slideRumble = Math.sin(elapsed * 48) * 0.025 * brace;
+
+      this.setPelvisOffset(Math.max(-0.115, -0.11 * brace), fastBlend);
+      this.setBonePose('pelvis', -0.18 * brace * recoilBoost, 0, slideRumble, fastBlend);
+      this.setBonePose('spine.01', -0.15 * brace * recoilBoost, 0.12 * this.frontTurnBend, 0, fastBlend);
+      this.setBonePose('spine.02', -0.18 * brace * recoilBoost, 0.14 * this.frontTurnBend, 0, fastBlend);
+      this.setBonePose('chest', -0.22 * brace * recoilBoost, 0.16 * this.frontTurnBend, 0, fastBlend);
+      this.setBonePose('neck.01', -0.16 * brace, 0.18 * this.frontTurnBend, 0, fastBlend);
+      this.setBonePose('neck.02', -0.1 * brace, 0.18 * this.frontTurnBend, 0, fastBlend);
+      this.setBonePose('head', 0.14 * brace, 0.2 * this.frontTurnBend, 0, fastBlend);
+      // Fierce braking snarl snapping shut as T-Rex settles upright
+      this.setBonePose('jaw', -0.34 + 0.44 * brace + Math.sin(elapsed * 32) * 0.03 * brace, 0, 0, fastBlend);
+
+      for (const side of ['L', 'R'] as const) {
+        this.setBonePose(`upper_arm.${side}`, -0.45 * brace, 0, 0, fastBlend);
+        this.setBonePose(`forearm.${side}`, 0.35 * brace, 0, 0, fastBlend);
       }
     } else if (state.action === 'leap_recover' && state.slamStage === 2) {
       // Stage 2 Phase 6 (~0.42s): Rise from crouch -> triumphant Predator Roar Finisher (jaw open ~0.8 rad + tail whip!)
@@ -1610,6 +1666,10 @@ export class SmokeBeastRig {
           // Dramatic triumphant tail whip during Stage 2 Predator Roar Finisher!
           const rp = THREE.MathUtils.clamp(state.actionTimer / Math.max(0.01, state.actionDuration), 0, 1);
           swish = Math.sin(rp * Math.PI * 3.0 - i * 0.55) * (1 - rp * 0.45) * (0.22 + i * 0.06);
+        } else if (isWingSkid) {
+          // Sharp counterbalance tail whip during Phase 3 braking skid!
+          const sp = THREE.MathUtils.clamp(state.actionTimer / Math.max(0.01, state.actionDuration), 0, 1);
+          swish = Math.sin(sp * Math.PI * 2.6 - i * 0.5) * (1 - sp * 0.5) * (0.26 + i * 0.07);
         } else if (state.action === 'leap_charge') {
           const c = state.slamCharge;
           swish = Math.sin(elapsed * (c >= 0.95 ? 36 : 8) - i * 0.6) * (0.04 + c * 0.05);

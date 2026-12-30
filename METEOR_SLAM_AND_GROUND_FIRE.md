@@ -151,11 +151,23 @@ Agar identitas visual elemen api-asap hitam konsisten di seluruh serangan T-Rex,
 | **Meteor Slam Stage 2 — Wave 2 Aftershock** | `spawnMeteorAftershock(x, z)` | 6 patch melingkar di perimeter gelombang kejut (`radius 5.4 – 8.6`) | `0.88` |
 | **Smoke Slash (`E`)** | `update()` pada tiap `SlashWave` | 1 patch per gelombang tiap `0.11s` sepanjang lintasan cakar (`p < 0.82`) | `0.58` |
 | **Comet Dash (`RMB / K`)** | `spawnDashTrenchSegment()` | 1 patch di tiap segmen parit dash (otomatis terjarak `>= 1.35u`) | `0.72` |
+| **Comet Dash Stage 2 — Wing Skim (`Hold SPACE + RMB / K`)** | `spawnWingUnfurlBurst()`, `spawnWingSkimWake()`, `spawnWingBrakingSkidFan()` | 1 patch di launch + staggered kiri/tengah/kanan sepanjang jalur 7.0u + 2 patch di titik rem | `0.85` |
 | **Ferocious Bite (`Tap LMB`)** | `spawnBiteSnapVfx()` | 1 patch tepat di bawah titik hantaman rahang (`mouth + dir * 1.05`) | `0.48` |
 
 ---
 
-## 5. Catatan Pengembangan Selanjutnya
+## 5. Comet Dash Stage 2 — "Blazing Shadow-Wing Skim" (Meteor Charge Cancel Combo)
+
+Cabang kombo berkecepatan tinggi yang memanfaatkan arsitektur handoff mesh dan shader yang sama lewat modul terpisah **`src/game/smokeWingForm.ts`** (`smokeWingGroup`):
+
+- **Pemicu Kombo**: saat menahan `SPACE` (`leap_charge` atau `spacePressing && spaceHoldTime >= 0.12s`, juga mendukung tombol SLAM+DASH di Android / Gamepad) dan `cooldowns.dash <= 0`, menekan **`RMB` / `K`** langsung membatalkan charge Meteor Slam tanpa memakan `cooldowns.slam` dan mengunci flag `spaceConsumedByCombo = true` sehingga melepas `SPACE` sesudahnya tidak memicu Meteor Slam secara tidak sengaja.
+- **Fase 1 — Snap Melt & Wing Unfurl (`0.00s – 0.10s`)**: `T-Rex_LowPoly` mengempis cepat (`scaleY -> 0.24`, disembunyikan pada `meltP >= 0.74`) di balik ledakan asap & bara sementara `smokeWingGroup` membentangkan sayap asap-bara selebar `~7.2` unit dengan mata kuning HDR + dual eye trail + 3 pita kontrail Bishop (`leftWingtipRibbon`, `rightWingtipRibbon`, `tailRibbon`) dan bayangan sayap di tanah (`y = 0.025`).
+- **Fase 2 — Low-Altitude Blazing Wing Skim (`0.50s`, `46 u/s`, ~`23` unit)**: meluncur rendah (`y ~ 1.05–1.35`) dengan zoom kamera `1.16x` dan radius belah rumput `4.25u`, membakar jalur lebar di `WorldBurnMask`, menghancurkan Tier 1 & Tier 2 (`4 dmg`) sambil melempar serpihan ke kiri/kanan, serta menghantam Tier 3 (`4 dmg`) — jika Tier 3 masih berdiri, langsung memicu rem gesek sayap (`triggerWingSkidStop`).
+- **Fase 3 — Blazing Braking Skid & Reform (`0.34s`, early cancel setelah `0.20s`)**: `smokeWingGroup` pecah jadi kipas asap, debu, & 30 bara HDR ke depan sementara `T-Rex_LowPoly` muncul kembali dalam pose rem mengerem mundur (`wing_skid`) sebelum tegak kembali.
+
+---
+
+## 6. Catatan Pengembangan Selanjutnya
 
 - **Semua resource berat sudah pre-allocated/pooled** (`smokeMeteorGroup`, `DynamicSmokeRibbon`, `DynamicEyeTrail`, `billowPool`, `aftershockPool`, `slamVortexInstanced`, `craterPlaneGeo`, `scorchPatchGeo`, `groundFlameGeo`) sehingga tidak ada alokasi geometri saat cast skill dan FPS tetap terkunci di 60 FPS.
 - **Shader Palette Guardrail**:

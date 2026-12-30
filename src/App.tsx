@@ -1,9 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
+import { GraphicsSettingsModal } from './components/GraphicsSettingsModal';
 import { PauseModal } from './components/PauseModal';
 import { TitleOverlay } from './components/TitleOverlay';
 import { TouchControls } from './components/TouchControls';
 import { useFullscreen } from './hooks/useFullscreen';
+import {
+  GraphicsSettings,
+  loadGraphicsSettings,
+  saveGraphicsSettings,
+} from './game/graphicsSettings';
 import { createInitialDestructionStats } from './game/rules';
 import { SmokeBeastEngine } from './game/SmokeBeastEngine';
 import { GamePhase, HudSnapshot, SKILL_COOLDOWNS, SkillId } from './game/types';
@@ -27,6 +33,14 @@ export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<SmokeBeastEngine | null>(null);
   const initialPhase = useRef<GamePhase>(getInitialPhase());
+  const settingsReturnPhaseRef = useRef<GamePhase>('playing');
+
+  const [graphicsSettings, setGraphicsSettings] = useState<GraphicsSettings>(() =>
+    loadGraphicsSettings(),
+  );
+  const initialGraphicsRef = useRef<GraphicsSettings>(graphicsSettings);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [gpuLabel, setGpuLabel] = useState<string>('');
 
   const [hud, setHud] = useState<HudSnapshot>(() => ({
     phase: initialPhase.current,
@@ -44,6 +58,9 @@ export default function App() {
     slamCharge: 0,
     slamCharging: false,
     slamStage: 1,
+    wingComboReady: false,
+    dashStage: 1,
+    fps: 60,
   }));
 
   const [touchControlsEnabled, setTouchControlsEnabled] = useState<boolean>(() =>
@@ -96,14 +113,47 @@ export default function App() {
         setHud(snapshot);
       },
       initialPhase.current,
+      initialGraphicsRef.current,
     );
     engineRef.current = engine;
+    setGpuLabel(engine.getGpuRendererName());
 
     return () => {
       engine.dispose();
       engineRef.current = null;
     };
   }, []);
+
+  const handleCloseSettings = useCallback(() => {
+    setSettingsOpen(false);
+    engineRef.current?.setPhase(settingsReturnPhaseRef.current);
+  }, []);
+
+  // Capture ESC while Graphics Settings modal is open so it closes settings cleanly without toggling pause twice
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.code === 'Escape' && !e.repeat) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        handleCloseSettings();
+      }
+    };
+    window.addEventListener('keydown', onEscape, { capture: true });
+    return () => window.removeEventListener('keydown', onEscape, { capture: true });
+  }, [settingsOpen, handleCloseSettings]);
+
+  const handleOpenSettings = () => {
+    settingsReturnPhaseRef.current = hud.phase === 'paused' ? 'paused' : 'playing';
+    setSettingsOpen(true);
+    engineRef.current?.setPhase('paused');
+  };
+
+  const handleGraphicsSettingsChange = (next: GraphicsSettings) => {
+    setGraphicsSettings(next);
+    saveGraphicsSettings(next);
+    engineRef.current?.applyGraphicsSettings(next);
+  };
 
   const handleStart = () => {
     document.body.dataset.state = 'playing';
@@ -177,9 +227,19 @@ export default function App() {
   };
 
   return (
-    <main className="fixed inset-0 overflow-hidden bg-[#88b34c]">
+    <main className="fixed inset-0 overflow-hidden bg-[#7aa647]">
       {/* Isolated Three.js WebGL Canvas Container */}
       <div ref={mountRef} className="fixed inset-0 w-full h-full" />
+
+      {/* Subtle golden-pastel atmospheric depth vignette (zero WebGL pass overhead, never blocks input) */}
+      <div
+        className="fixed inset-0 z-[5] pointer-events-none"
+        style={{
+          background:
+            'radial-gradient(ellipse at center, rgba(255,244,214,0) 64%, rgba(20,14,32,0.22) 100%)',
+        }}
+        aria-hidden="true"
+      />
 
       {/* Sibling Game Shell Overlays */}
       {hud.phase === 'title' && (
@@ -199,10 +259,12 @@ export default function App() {
             touchControlsEnabled={touchControlsEnabled}
             isFullscreen={isFullscreen}
             fullscreenSupported={fullscreenSupported}
+            showFps={graphicsSettings.showFps}
             onTriggerSkill={handleTriggerSkill}
             onResetFarm={handleResetFarm}
             onToggleMute={handleToggleMute}
             onTogglePause={handleTogglePause}
+            onOpenSettings={handleOpenSettings}
             onToggleTouchControls={handleToggleTouchControls}
             onToggleFullscreen={toggleFullscreen}
           />
@@ -220,16 +282,27 @@ export default function App() {
         </>
       )}
 
-      {hud.phase === 'paused' && (
+      {hud.phase === 'paused' && !settingsOpen && (
         <PauseModal
           destruction={hud.destruction}
           inputDevice={hud.inputDevice}
           isFullscreen={isFullscreen}
           fullscreenSupported={fullscreenSupported}
           onResume={handleResume}
+          onOpenSettings={handleOpenSettings}
           onReset={handleResetFromPause}
           onTitle={handleReturnTitle}
           onToggleFullscreen={toggleFullscreen}
+        />
+      )}
+
+      {settingsOpen && (
+        <GraphicsSettingsModal
+          settings={graphicsSettings}
+          fps={hud.fps}
+          gpuLabel={gpuLabel}
+          onChange={handleGraphicsSettingsChange}
+          onClose={handleCloseSettings}
         />
       )}
     </main>

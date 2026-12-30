@@ -74,11 +74,9 @@ float snoise(vec3 v) {
 }
 
 float smokeFbm(vec3 p) {
-  float value = 0.0;
-  float amp = 0.55;
-  value += amp * snoise(p); p *= 2.07; amp *= 0.5;
-  value += amp * snoise(p + vec3(3.1, -1.7, 2.3)); p *= 2.03; amp *= 0.5;
-  value += amp * snoise(p + vec3(-2.4, 4.2, 1.1));
+  // 2-octave FBM: visually identical at pixel-art resolution while cutting ~33% fragment ALU cost
+  float value = 0.64 * snoise(p);
+  value += 0.36 * snoise(p * 2.07 + vec3(3.1, -1.7, 2.3));
   return value;
 }
 `;
@@ -1241,9 +1239,9 @@ export function createBlackFlameOrbMaterial(): {
         vec3 abyss = vec3(0.035, 0.027, 0.059);       // #09070f pitch black smoke
         vec3 deepViolet = vec3(0.298, 0.114, 0.584);  // #4c1d95 dark violet edge
         vec3 violetRim = vec3(0.427, 0.157, 0.851);   // #6d28d9 deep dark-violet flame
-        vec3 emberOrange = vec3(0.851, 0.282, 0.059); // #d9480f molten deep orange
-        vec3 blazeOrange = vec3(1.0, 0.478, 0.094);   // #ff7a18 bright molten orange
-        vec3 gold = vec3(1.0, 0.851, 0.231);          // #ffd93b hot golden core
+        vec3 emberOrange = vec3(1.25, 0.42, 0.08);    // HDR molten deep orange
+        vec3 blazeOrange = vec3(1.68, 0.78, 0.14);    // HDR bright molten orange
+        vec3 gold = vec3(2.05, 1.72, 0.46);           // HDR hot golden core (selective bloom)
 
         vec3 col = abyss;
         if (cut > 0.44 && cut < 0.58) {
@@ -1359,9 +1357,9 @@ export function createBlackFlameBeamMaterial(isInnerCore = false): {
         vec3 smokeMid    = vec3(0.157, 0.125, 0.239); // #28203d smoky midtone
         vec3 darkViolet  = vec3(0.298, 0.114, 0.584); // #4c1d95 deep dark-violet rim
         vec3 violetFlame = vec3(0.427, 0.157, 0.851); // #6d28d9 dark-violet flame edge
-        vec3 deepOrange  = vec3(0.851, 0.282, 0.059); // #d9480f molten ember orange
-        vec3 hotOrange   = vec3(1.0,   0.478, 0.094); // #ff7a18 blazing orange fire
-        vec3 moltenGold  = vec3(1.0,   0.851, 0.231); // #ffd93b intense jaw-core gold
+        vec3 deepOrange  = vec3(1.25,  0.42,  0.08);  // HDR molten ember orange
+        vec3 hotOrange   = vec3(1.72,  0.80,  0.14);  // HDR blazing orange fire
+        vec3 moltenGold  = vec3(2.05,  1.72,  0.46);  // HDR intense jaw-core gold (selective bloom)
 
         vec3 col = pitchBlack;
         ${
@@ -1464,8 +1462,8 @@ export function createGroundFlameTongueMaterial(): {
         vec3 abyss      = vec3(0.035, 0.027, 0.059); // #09070f pitch smoke flame body
         vec3 smokeMid   = vec3(0.157, 0.125, 0.239); // #28203d dark smoke crest
         vec3 darkViolet = vec3(0.298, 0.114, 0.584); // #4c1d95 restrained dark-violet rim
-        vec3 deepOrange = vec3(0.851, 0.282, 0.059); // #d9480f molten ember base
-        vec3 warmAmber  = vec3(1.0,   0.722, 0.180); // #ffb82e hot base core
+        vec3 deepOrange = vec3(1.42, 0.46, 0.09);     // HDR molten ember base
+        vec3 warmAmber  = vec3(1.92, 1.38, 0.34);     // HDR hot base core (selective bloom)
 
         vec3 col = abyss;
         if (vUv.y < 0.34 && centerDist < 0.44) {
@@ -1700,6 +1698,7 @@ export interface MeteorRibbonUniforms extends SmokeShaderUniforms {
   uFlowSpeed: { value: number };
   uHeat: { value: number };
   uSilhouetteErode: { value: number };
+  uRootPin: { value: number };
 }
 
 export interface BlazingFireUniforms {
@@ -1841,9 +1840,9 @@ export function createBlazingSmokeCloudMaterial(options?: {
 
         // Blazing inner-fire gradient (#ff5a00 -> #ffb82e -> #fff3b0) peeking through hot crevices & fiery rims
         if (uHeat > 0.02) {
-          vec3 fireOrange = vec3(1.0, 0.353, 0.0);     // #ff5a00
-          vec3 fireAmber = vec3(1.0, 0.722, 0.180);    // #ffb82e
-          vec3 fireWhite = vec3(1.0, 0.953, 0.690);    // #fff3b0
+          vec3 fireOrange = vec3(1.55, 0.54, 0.06);    // HDR #ff5a00
+          vec3 fireAmber = vec3(1.82, 1.28, 0.30);     // HDR #ffb82e
+          vec3 fireWhite = vec3(2.10, 1.96, 1.38);     // HDR #fff3b0
 
           // Hot crevices where boiling noise dips deep OR along burning inner margin near discard tears
           float crevice = smoothstep(0.32, 0.78, 1.0 - fbmA * 0.65 + (fbmB - 0.5) * 0.45);
@@ -1872,6 +1871,147 @@ export function createBlazingSmokeCloudMaterial(options?: {
 }
 
 /**
+ * Dedicated dark-smoke razor-wing material for Comet Dash Stage 2 ("Blazing Shadow-Wing Skim").
+ * Keeps ~75-80% of the sweeping wing silhouette deep, crisp 3-tone dark charcoal-violet smoke
+ * (#09070f / #140f1d / #28203d / #4e406b, strictly < 0.85 luminance) while restricting HDR molten
+ * orange-gold bloom strictly to the razor-thin leading/trailing wing edges & outer wingtip!
+ */
+export function createShadowWingEdgeMaterial(options?: {
+  displacement?: number;
+  speed?: number;
+  heat?: number;
+  silhouetteErode?: number;
+}): { material: THREE.Material; uniforms: BlazingSmokeCloudUniforms } {
+  const uniforms: BlazingSmokeCloudUniforms = {
+    uTime: { value: 0 },
+    uTurbulence: { value: 1.0 },
+    uDisplacement: { value: options?.displacement ?? 0.16 },
+    uSpeed: { value: options?.speed ?? 3.4 },
+    uErosion: { value: 0.05 },
+    uHeat: { value: options?.heat ?? 0.65 },
+    uSilhouetteErode: { value: options?.silhouetteErode ?? 0.3 },
+    uCoreColor: { value: new THREE.Color('#09070f') },
+    uMidColor: { value: new THREE.Color('#140f1d') },
+    uRimColor: { value: new THREE.Color('#4e406b') },
+    uLightDir: { value: new THREE.Vector3(0.45, 0.88, 0.35).normalize() },
+  };
+
+  const material = new CustomShaderMaterial({
+    baseMaterial: THREE.MeshToonMaterial,
+    gradientMap: getToonGradientMap(),
+    color: 0xffffff,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+    fog: false,
+    transparent: false,
+    vertexColors: false,
+    cacheKey: () => 'csm-shadow-wing-edge-v1',
+    uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
+    vertexShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uTurbulence;
+      uniform float uDisplacement;
+      uniform float uSpeed;
+
+      varying vec3 vSmokeWorldPos;
+      varying float vSmokeNoise;
+      varying vec2 vWingUv;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        float t = uTime * uSpeed;
+        vec3 baseWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+        vec3 nPos = baseWorld * 0.92 - vec3(0.0, t * 0.95, 0.0);
+        float n = smokeFbm(nPos);
+        float disp = n * uDisplacement * uTurbulence;
+        csm_Position = position + normalize(normal) * disp;
+
+        vSmokeWorldPos = (modelMatrix * vec4(csm_Position, 1.0)).xyz;
+        vSmokeNoise = n * 0.5 + 0.5;
+        vWingUv = uv;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uSpeed;
+      uniform float uErosion;
+      uniform float uHeat;
+      uniform float uSilhouetteErode;
+      uniform vec3 uCoreColor;
+      uniform vec3 uMidColor;
+      uniform vec3 uRimColor;
+      uniform vec3 uLightDir;
+
+      varying vec3 vSmokeWorldPos;
+      varying float vSmokeNoise;
+      varying vec2 vWingUv;
+
+      ${SIMPLEX_FBM_GLSL}
+
+      void main() {
+        float t = uTime * uSpeed;
+        vec3 N = normalize(vNormal);
+        if (!gl_FrontFacing) N = -N;
+        vec3 V = normalize(vViewPosition);
+        float ndv = abs(dot(N, V));
+        float fresnel = 1.0 - clamp(ndv, 0.0, 1.0);
+
+        float fbmA = smokeFbm(vSmokeWorldPos * 1.45 - vec3(0.0, t * 0.9, 0.0)) * 0.5 + 0.5;
+        float fbmB = snoise(vSmokeWorldPos * 2.9 - vec3(t * 0.5, t * 1.4, -t * 0.4)) * 0.5 + 0.5;
+        float edgeMask = fbmA * 0.56 + vSmokeNoise * 0.24 + fbmB * 0.20;
+
+        float silhouetteCut = pow(fresnel, 1.55) * uSilhouetteErode;
+        float cut = uErosion + silhouetteCut;
+        if (edgeMask < cut) {
+          discard;
+        }
+
+        // Deep 3-tone charcoal-violet cel-shaded smoke (~75-80% of wing silhouette stays strictly < 0.85 luminance!)
+        vec3 L = normalize((viewMatrix * vec4(uLightDir, 0.0)).xyz);
+        float ndl = dot(N, L);
+        float toneVal = ndl * 0.56 + edgeMask * 0.48;
+        vec3 midBand = vec3(0.157, 0.125, 0.239); // #28203d
+        vec3 col = uCoreColor;
+        col = mix(col, uMidColor, step(0.24, toneVal));
+        col = mix(col, midBand, step(0.46, toneVal));
+        float topRim = step(0.78, toneVal) + step(0.72, fresnel + (edgeMask - 0.5) * 0.2) * step(-0.1, ndl);
+        col = mix(col, uRimColor, clamp(topRim, 0.0, 1.0));
+
+        // Restrict HDR molten orange-gold bloom strictly to razor-thin leading/trailing rims & outer wingtips!
+        if (uHeat > 0.02) {
+          float leadEdge = 1.0 - smoothstep(0.0, 0.13, vWingUv.y);
+          float trailEdge = smoothstep(0.86, 1.0, vWingUv.y) * 0.85;
+          float outerTip = smoothstep(0.72, 0.98, vWingUv.x);
+          float rimZone = max(max(leadEdge, trailEdge), outerTip);
+
+          float emberLick = rimZone * uHeat * (0.68 + fbmB * 0.52);
+          // Tiny occasional dark-red/orange seam only along ragged discard edge
+          float shredRim = (1.0 - smoothstep(cut, cut + 0.09, edgeMask)) * outerTip * uHeat * 0.8;
+          float fireVal = max(emberLick, shredRim);
+
+          vec3 emberDeep = vec3(0.95, 0.24, 0.02);    // deep smoldering ember (non-blinding)
+          vec3 moltenOrg = vec3(1.42, 0.46, 0.04);    // HDR #ff6a00 crisp fiery rim
+          vec3 moltenGld = vec3(1.66, 1.18, 0.22);    // HDR #ffd93b glowing tip highlight (zero whiteout!)
+
+          if (fireVal > 0.86) {
+            col = moltenGld;
+          } else if (fireVal > 0.56) {
+            col = moltenOrg;
+          } else if (fireVal > 0.36) {
+            col = emberDeep;
+          }
+        }
+
+        csm_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+
+  return { material, uniforms };
+}
+
+/**
  * Soft-edged, rapidly eroding fiery dark-smoke ribbon shader for `SmokeMeteorForm`.
  * - Smooth normals (`flatShading: false`) + strong Fresnel-FBM silhouette `discard`
  *   so the trail NEVER looks like a stiff geometric tube or smooth cylinder.
@@ -1887,6 +2027,7 @@ export function createMeteorSmokeRibbonMaterial(options?: {
   flowSpeed?: number;
   heat?: number;
   silhouetteErode?: number;
+  rootPin?: boolean;
   coreHex?: string;
   midHex?: string;
   rimHex?: string;
@@ -1902,6 +2043,7 @@ export function createMeteorSmokeRibbonMaterial(options?: {
     uFlowSpeed: { value: options?.flowSpeed ?? 7.5 },
     uHeat: { value: options?.heat ?? 0.0 },
     uSilhouetteErode: { value: options?.silhouetteErode ?? 0.4 },
+    uRootPin: { value: options?.rootPin ? 1.0 : 0.0 },
     uCoreColor: { value: new THREE.Color(options?.coreHex ?? '#120e1c') },
     uMidColor: { value: new THREE.Color(options?.midHex ?? '#28203d') },
     uRimColor: { value: new THREE.Color(options?.rimHex ?? '#4e406b') },
@@ -1917,7 +2059,7 @@ export function createMeteorSmokeRibbonMaterial(options?: {
     fog: false,
     transparent: false,
     vertexColors: false,
-    cacheKey: () => 'csm-meteor-smoke-ribbon-v2',
+    cacheKey: () => 'csm-meteor-smoke-ribbon-v3',
     uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
     vertexShader: /* glsl */ `
       uniform float uTime;
@@ -1925,6 +2067,7 @@ export function createMeteorSmokeRibbonMaterial(options?: {
       uniform float uDisplacement;
       uniform float uSpeed;
       uniform float uFlowSpeed;
+      uniform float uRootPin;
 
       varying vec3 vSmokeWorldPos;
       varying float vSmokeNoise;
@@ -1941,7 +2084,9 @@ export function createMeteorSmokeRibbonMaterial(options?: {
         float n = smokeFbm(nPos);
         float nFine = snoise(baseWorld * 1.65 - vec3(0.0, uTime * uFlowSpeed * 0.4, 0.0));
         float combined = n * 0.72 + nFine * 0.28;
-        float alongAmp = mix(0.55, 1.55, smoothstep(0.0, 0.35, uv.y));
+        float defaultAmp = mix(0.55, 1.55, smoothstep(0.0, 0.35, uv.y));
+        float pinnedAmp = mix(0.06, 1.48, smoothstep(0.02, 0.28, uv.y));
+        float alongAmp = mix(defaultAmp, pinnedAmp, uRootPin);
         float disp = combined * uDisplacement * uTurbulence * alongAmp;
         csm_Position = position + normalize(normal) * disp;
 
@@ -2010,9 +2155,9 @@ export function createMeteorSmokeRibbonMaterial(options?: {
 
         // Blazing fiery streaks burning inside the smoky wake near the meteor head (uv.y < 0.65)
         if (uHeat > 0.02) {
-          vec3 fireOrange = vec3(1.0, 0.353, 0.0);     // #ff5a00
-          vec3 fireAmber = vec3(1.0, 0.722, 0.180);    // #ffb82e
-          vec3 fireWhite = vec3(1.0, 0.953, 0.690);    // #fff3b0
+          vec3 fireOrange = vec3(1.52, 0.52, 0.06);    // HDR #ff5a00
+          vec3 fireAmber = vec3(1.80, 1.26, 0.28);     // HDR #ffb82e
+          vec3 fireWhite = vec3(2.08, 1.94, 1.35);     // HDR #fff3b0
 
           float headBias = 1.0 - smoothstep(0.05, 0.72, vSmokeUv.y);
           float centerCore = 1.0 - fresnel;
@@ -2120,9 +2265,9 @@ export function createBlazingCoreFireMaterial(isRing = false): {
         `
         }
 
-        vec3 fireRed = vec3(1.0, 0.302, 0.0);        // #ff4d00
-        vec3 fireAmber = vec3(1.0, 0.722, 0.180);    // #ffb82e
-        vec3 fireWhite = vec3(1.0, 0.953, 0.690);    // #fff3b0
+        vec3 fireRed = vec3(1.62, 0.48, 0.05);       // HDR #ff4d00
+        vec3 fireAmber = vec3(1.92, 1.34, 0.30);     // HDR #ffb82e
+        vec3 fireWhite = vec3(2.22, 2.08, 1.48);     // HDR #fff3b0
 
         vec3 col = fireRed;
         if (hot > 0.78) {
@@ -2233,10 +2378,10 @@ export function createSmolderingCraterMaterial(seed = 0, isStage2 = false): {
         float glow = crackMask * uHeat * pulse;
         if (uStage2 > 0.5) {
           if (glow > 0.16) {
-            vec3 emberDeep = vec3(0.75, 0.18, 0.03);
-            vec3 moltenOrange = vec3(1.0, 0.416, 0.0);  // #ff6a00
-            vec3 moltenGold = vec3(1.0, 0.851, 0.231);  // #ffd93b
-            vec3 moltenHot = vec3(1.0, 0.953, 0.690);   // #fff3b0
+            vec3 emberDeep = vec3(0.95, 0.24, 0.04);
+            vec3 moltenOrange = vec3(1.68, 0.68, 0.06); // HDR #ff6a00
+            vec3 moltenGold = vec3(1.95, 1.62, 0.42);   // HDR #ffd93b
+            vec3 moltenHot = vec3(2.22, 2.08, 1.45);    // HDR #fff3b0
 
             if (glow > 0.72) {
               col = moltenHot;
@@ -2251,8 +2396,8 @@ export function createSmolderingCraterMaterial(seed = 0, isStage2 = false): {
           }
         } else if (glow > 0.36) {
           vec3 dimAshViolet = vec3(0.31, 0.25, 0.43); // #4e406b
-          vec3 paleGold = vec3(1.0, 0.851, 0.231);    // #ffd93b
-          vec3 hotCream = vec3(1.0, 0.953, 0.690);    // #fff3b0
+          vec3 paleGold = vec3(1.55, 1.30, 0.34);     // HDR #ffd93b
+          vec3 hotCream = vec3(1.88, 1.78, 1.25);     // HDR #fff3b0
 
           if (glow > 0.78) {
             col = hotCream;
@@ -2379,9 +2524,9 @@ export function createBlazingEyeMaterial(): {
         float dist = length(vLocalPos.xy * vec2(1.9, 3.4));
         float energy = (1.0 - smoothstep(0.12, 0.92, dist)) * 0.72 + flicker * 0.42 + (uFlare - 1.0) * 0.25;
 
-        vec3 emberRim = vec3(1.0, 0.48, 0.06);      // #ff7a0f fiery amber-orange edge lick
-        vec3 blazeGold = vec3(1.0, 0.851, 0.231);   // #ffd93b blazing golden-yellow
-        vec3 whiteHot = vec3(1.0, 0.976, 0.82);     // #fff9d1 incandescent white-gold core
+        vec3 emberRim = vec3(1.48, 0.70, 0.09);      // HDR #ff7a0f fiery amber-orange edge lick
+        vec3 blazeGold = vec3(1.72, 1.44, 0.36);     // HDR #ffd93b blazing golden-yellow
+        vec3 whiteHot = vec3(2.05, 1.98, 1.58);      // HDR #fff9d1 incandescent white-gold core
 
         vec3 col = emberRim;
         if (energy > 0.72) {
@@ -2460,9 +2605,9 @@ export function createBlazingEyeTrailMaterial(): {
 
         // Blazing plasma-gold gradient: white-hot core near eye -> golden-yellow streak -> fiery amber wisp tail
         float heat = (1.0 - vUv.y * 0.76) * 0.62 + (1.0 - centerDist) * 0.36 + noise * 0.24 + (uFlare - 1.0) * 0.18;
-        vec3 emberTip = vec3(1.0, 0.46, 0.05);      // #ff750d fiery amber wisp edge/tail
-        vec3 blazeGold = vec3(1.0, 0.851, 0.231);   // #ffd93b bright golden streak
-        vec3 whiteHot = vec3(1.0, 0.976, 0.82);     // #fff9d1 searing hot head core
+        vec3 emberTip = vec3(1.45, 0.66, 0.08);      // HDR #ff750d fiery amber wisp edge/tail
+        vec3 blazeGold = vec3(1.70, 1.42, 0.36);     // HDR #ffd93b bright golden streak
+        vec3 whiteHot = vec3(2.02, 1.94, 1.54);      // HDR #fff9d1 searing hot head core
 
         vec3 col = emberTip;
         if (heat > 0.86 && vUv.y < 0.58) {
@@ -2529,35 +2674,42 @@ export function createTargetReticleMaterial(): {
         if (r > 0.98) discard;
 
         // Rotating dashed outer perimeter ring + solid inner Stage-1 core ring + cardinal ticks
-        float rotAng = ang + uTime * (1.8 + uReady * 2.6);
+        float rotAng = ang + uTime * (1.8 + uReady * 2.4);
         float dash = step(-0.25, sin(rotAng * 8.0));
-        float outerRing = (1.0 - step(0.085, abs(r - 0.88))) * max(dash, uReady);
-        float innerRing = 1.0 - step(0.055, abs(r - 0.52));
+        float outerRing = (1.0 - step(0.056, abs(r - 0.89))) * max(dash, uReady);
+        float innerRing = 1.0 - step(0.038, abs(r - 0.52));
 
         // 4 chunky cardinal crosshair ticks pointing inward
-        float axisMask = max(1.0 - step(0.055, abs(p.x)), 1.0 - step(0.055, abs(p.y)));
+        float axisMask = max(1.0 - step(0.042, abs(p.x)), 1.0 - step(0.042, abs(p.y)));
         float ticks = axisMask * step(0.24, r) * (1.0 - step(0.76, r));
-        float centerDot = 1.0 - step(0.11, r);
+        float centerDot = 1.0 - step(0.095, r);
 
-        // Soft pulsing danger-zone interior tint
-        float innerFill = (1.0 - smoothstep(0.0, 0.88, r)) * (0.16 + uCharge * 0.16 + uReady * 0.12);
-        float lineMask = clamp(outerRing + innerRing * 0.85 + ticks * 0.9 + centerDot, 0.0, 1.0);
+        // Subtle readable danger-zone interior tint (never obscures terrain or blows out bloom)
+        float innerFill = (1.0 - smoothstep(0.0, 0.89, r)) * (0.12 + uCharge * 0.08 + uReady * 0.07);
+        float lineMask = clamp(outerRing + innerRing * 0.85 + ticks * 0.85 + centerDot, 0.0, 1.0);
+        float accentMask = clamp(outerRing + centerDot, 0.0, 1.0);
 
         if (lineMask < 0.05 && innerFill < 0.04) discard;
 
-        float flash = 0.5 + 0.5 * sin(uTime * 18.0);
-        vec3 darkViolet = vec3(0.22, 0.16, 0.34);    // charging fill
-        vec3 chargeRim = vec3(0.58, 0.48, 0.78);     // violet charging ring
-        vec3 moltenOrange = vec3(1.0, 0.416, 0.0);   // #ff6a00
-        vec3 blazingGold = vec3(1.0, 0.851, 0.231);  // #ffd93b
-        vec3 whiteHot = vec3(1.0, 0.96, 0.72);       // #fff5b8
+        float flash = 0.5 + 0.5 * sin(uTime * 14.0);
+        vec3 darkViolet   = vec3(0.10, 0.07, 0.20);   // charging interior tint
+        vec3 readyFill    = vec3(0.46, 0.12, 0.015);  // warm ember interior tint (non-blooming)
+        vec3 chargeRim    = vec3(0.42, 0.32, 0.72);   // crisp violet charging ring
+        vec3 chargeAmber  = vec3(0.95, 0.56, 0.07);   // warm gold-amber approaching full charge
+        vec3 moltenOrange = vec3(1.12, 0.36, 0.02);   // vivid fiery orange (non-blinding)
+        vec3 moltenGold   = vec3(1.34, 0.84, 0.10);   // crisp golden accent (under bloom blowout)
+        vec3 pulseRim     = vec3(1.46, 1.04, 0.18);   // gentle bloom kiss strictly on outer rim & center dot
 
-        vec3 fillCol = mix(darkViolet, moltenOrange, uReady * 0.78);
-        vec3 lineCol = mix(mix(chargeRim, blazingGold, uCharge), mix(moltenOrange, whiteHot, flash * 0.7 + 0.2), uReady);
+        vec3 fillCol = mix(darkViolet, readyFill, uReady);
+        vec3 chargingLine = mix(chargeRim, chargeAmber, uCharge);
+        vec3 readyInnerLine = mix(moltenOrange, moltenGold, flash * 0.45);
+        vec3 readyAccentLine = mix(moltenOrange, pulseRim, 0.35 + flash * 0.65);
+        vec3 readyLine = mix(readyInnerLine, readyAccentLine, accentMask);
+        vec3 lineCol = mix(chargingLine, readyLine, uReady);
 
         vec3 col = mix(fillCol, lineCol, step(0.2, lineMask));
-        float alpha = max(innerFill, lineMask * (0.78 + uReady * 0.2));
-        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.96));
+        float alpha = max(innerFill, lineMask * (0.76 + uReady * 0.14));
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.90));
       }
     `,
   });
@@ -2708,12 +2860,12 @@ export function createFarmGroundMaterial(
           float emberThreshold = mix(0.76, 0.54, gHeat * gRoadFuelMask);
           float emberMask = smoothstep(emberThreshold, emberThreshold + 0.14, crackPattern)
             * smoothstep(0.10, 0.65, gHeat);
-          vec3 violetCore = vec3(0.22, 0.04, 0.72);     // dark black-flame violet ember
-          vec3 orangeGlow = vec3(0.95, 0.14, 0.0);      // #f25a00 warm ember crevice
-          vec3 goldSpark  = vec3(1.18, 0.76, 0.06);     // #ffd93b hot spark speck
+          vec3 violetCore = vec3(0.28, 0.06, 0.85);     // dark black-flame violet ember
+          vec3 orangeGlow = vec3(1.42, 0.26, 0.02);     // HDR #f25a00 warm ember crevice
+          vec3 goldSpark  = vec3(1.88, 1.26, 0.16);     // HDR #ffd93b hot spark speck
           vec3 emberCol = mix(violetCore, orangeGlow, smoothstep(0.20, 0.62, crackPattern));
           emberCol = mix(emberCol, goldSpark, smoothstep(0.82, 0.96, crackPattern) * pulse);
-          totalEmissiveRadiance += emberCol * emberMask * (0.36 + 0.34 * pulse) * gRoadFuelMask;
+          totalEmissiveRadiance += emberCol * emberMask * (0.48 + 0.42 * pulse) * gRoadFuelMask;
         }`,
       );
   };
@@ -2740,7 +2892,7 @@ export function applyWorldBurnToMaterial(
 
   const prevCacheKey = material.customProgramCacheKey?.bind(material);
   material.customProgramCacheKey = () =>
-    `${prevCacheKey ? prevCacheKey() : material.type}-world-burn-crop-v1`;
+    `${prevCacheKey ? prevCacheKey() : material.type}-world-burn-crop-v2`;
 
   const prevCompile = material.onBeforeCompile;
   material.onBeforeCompile = (shader, renderer) => {
@@ -2766,8 +2918,10 @@ export function applyWorldBurnToMaterial(
         `#include <begin_vertex>
         #ifdef USE_INSTANCING
           vec4 cropInstOrigin = modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+          float cropStanding = smoothstep(0.28, 0.55, length(vec3(instanceMatrix[1].xyz)));
         #else
           vec4 cropInstOrigin = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+          float cropStanding = 1.0;
         #endif
         vCropWorldPos = cropInstOrigin.xyz;
         vCropLocalY = max(0.0, position.y);
@@ -2777,6 +2931,14 @@ export function applyWorldBurnToMaterial(
         float cLand = smoothstep(0.08, 0.25, cBurnSample.a);
         vCropChar = cBurnSample.r * cLand;
         vCropHeat = cBurnSample.g * cLand;
+
+        // Zero-CPU GPU wind sway for standing crops (completely stops when trampled flat or charred!)
+        float swayH = clamp(vCropLocalY, 0.0, 2.2) * cropStanding;
+        if (swayH > 0.12) {
+          float cropWind = sin(uTime * 2.15 + cropInstOrigin.x * 0.37 + cropInstOrigin.z * 0.31) * 0.075 * swayH * (1.0 - vCropChar * 0.85);
+          transformed.x += cropWind;
+          transformed.z += cropWind * 0.65;
+        }
 
         // Wilt & shrivel burned stalks/leaves while letting actively blazing crops stay briefly visible
         if (vCropChar > 0.04) {
@@ -2826,12 +2988,12 @@ export function applyWorldBurnToMaterial(
           float flick = 0.5 + 0.5 * sin(uTime * 15.0 + vCropWorldPos.x * 3.9 + vCropWorldPos.z * 4.1 + vCropLocalY * 5.0);
           float tipBoost = 0.45 + 0.55 * clamp(vCropLocalY * 0.9, 0.0, 1.0);
           float glowStr = smoothstep(0.06, 0.68, vCropHeat) * tipBoost * (0.55 + 0.45 * flick);
-          vec3 darkViolet = vec3(0.24, 0.05, 0.78);
-          vec3 emberOrg   = vec3(1.15, 0.15, 0.0);
-          vec3 emberGold  = vec3(1.30, 0.82, 0.06);
+          vec3 darkViolet = vec3(0.28, 0.06, 0.88);
+          vec3 emberOrg   = vec3(1.48, 0.28, 0.02);
+          vec3 emberGold  = vec3(1.88, 1.28, 0.16);
           vec3 fireCol = mix(darkViolet, emberOrg, smoothstep(0.15, 0.55, vCropHeat + flick * 0.25));
           fireCol = mix(fireCol, emberGold, smoothstep(0.60, 0.92, vCropHeat * tipBoost + flick * 0.25));
-          totalEmissiveRadiance += fireCol * glowStr * 0.85;
+          totalEmissiveRadiance += fireCol * glowStr * 0.98;
         }`,
       );
   };
@@ -2864,7 +3026,7 @@ export function createLushGrassMaterial(
     color: 0xffffff,
     side: THREE.DoubleSide,
     transparent: false,
-    cacheKey: () => 'csm-lush-instanced-grass-burn-v4',
+    cacheKey: () => 'csm-lush-instanced-grass-burn-v5',
     uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
     vertexShader: /* glsl */ `
       uniform float uTime;
@@ -2876,20 +3038,18 @@ export function createLushGrassMaterial(
       // x = normalized 0..1 root-to-tip height along each fiber, y = per-strand shade variation
       attribute vec2 aBladeInfo;
 
+      varying vec3 vGrassCol;
       varying float vBladeH;
-      varying float vStrandShade;
-      varying float vHeightTier;
-      varying float vBurnChar;
       varying float vBurnHeat;
-      varying vec3 vGrassWorld;
-      varying vec3 vInstTint;
+      varying float vHeatPhaseA;
+      varying float vHeatPhaseB;
 
       ${SHARED_GRASS_VERT_HELPERS}
 
       void main() {
         float normH = clamp(aBladeInfo.x, 0.0, 1.0);
+        float strandShade = aBladeInfo.y;
         vBladeH = normH;
-        vStrandShade = aBladeInfo.y;
 
         #ifdef USE_INSTANCING
           vec4 instOrigin = modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
@@ -2898,14 +3058,13 @@ export function createLushGrassMaterial(
           vec4 instOrigin = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
           float worldScaleY = 1.0;
         #endif
-        vGrassWorld = instOrigin.xyz;
         // 0.0 = short sparse grass (scaleY ~0.35-0.60), 0.5 = medium meadow, 1.0 = tall overgrown wild clumps (1.15-1.75)
-        vHeightTier = clamp((worldScaleY - 0.42) / 1.18, 0.0, 1.0);
+        float heightTier = clamp((worldScaleY - 0.42) / 1.18, 0.0, 1.0);
 
         #ifdef USE_INSTANCING_COLOR
-          vInstTint = instanceColor;
+          vec3 instTint = instanceColor;
         #else
-          vInstTint = vec3(1.0);
+          vec3 instTint = vec3(1.0);
         #endif
 
         // Sample world-space GPU burn mask (R = persistent char, G = active heat, A = land mask)
@@ -2914,8 +3073,45 @@ export function createLushGrassMaterial(
         float landMask = smoothstep(0.08, 0.25, burnSample.a);
         float charAmt = burnSample.r * landMask;
         float heatAmt = burnSample.g * landMask;
-        vBurnChar = charAmt;
         vBurnHeat = heatAmt;
+        vHeatPhaseA = instOrigin.x * 4.3 + instOrigin.z * 3.7 + strandShade * 9.0;
+        vHeatPhaseB = -instOrigin.x * 2.9 + instOrigin.z * 5.1;
+
+        // Precompute sunlit dapple, height-tier gradient, fiber contrast & charring per-vertex (~85% lighter fragment shader!)
+        float sunPatch = 0.5 + 0.5 * sin(instOrigin.x * 0.12 + sin(instOrigin.z * 0.10) * 1.8)
+          * cos(instOrigin.z * 0.11 - instOrigin.x * 0.08);
+
+        vec3 tallRoot = vec3(0.076, 0.195, 0.027);   // #4e7a2e deep overgrown root
+        vec3 tallMid  = vec3(0.138, 0.319, 0.038);   // #689937 rich overgrown mid
+        vec3 tallTipA = vec3(0.479, 0.708, 0.070);   // #b8db4b bright sunlit yellow-green tip
+        vec3 tallTipB = vec3(0.687, 0.831, 0.136);   // #d8eb67 sparkling golden-chartreuse tip
+
+        vec3 shortRoot = vec3(0.202, 0.328, 0.048);  // #7c9b3e warm sunlit green-ochre root
+        vec3 shortMid  = vec3(0.295, 0.435, 0.056);  // #94ae42 warm trodden meadow mid
+        vec3 shortTipA = vec3(0.397, 0.509, 0.065);  // #a9bd48 sunlit green-ochre tip
+        vec3 shortTipB = vec3(0.562, 0.678, 0.095);  // #c5d656 warm sun-kissed tip
+
+        vec3 rootCol = mix(shortRoot, tallRoot, heightTier);
+        vec3 midCol  = mix(shortMid,  tallMid,  heightTier);
+        vec3 tipCol  = mix(
+          mix(shortTipA, shortTipB, sunPatch),
+          mix(tallTipA,  tallTipB,  sunPatch),
+          heightTier
+        );
+
+        vec3 grad = mix(rootCol, midCol, smoothstep(0.0, 0.48, normH));
+        grad = mix(grad, tipCol, smoothstep(0.38, 1.0, normH));
+
+        float fiberContrast = mix(1.0, strandShade, 0.35 + normH * 0.65);
+        vec3 col = grad * mix(vec3(1.0), instTint, 0.52 + normH * 0.48) * fiberContrast;
+
+        if (charAmt > 0.03) {
+          vec3 toastedCol = mix(vec3(0.068, 0.038, 0.018), vec3(0.156, 0.102, 0.029), normH) * fiberContrast;
+          vec3 ashCol = mix(vec3(0.0086, 0.0060, 0.0116), vec3(0.0176, 0.0116, 0.0252), normH) * mix(0.85, 1.25, strandShade);
+          col = mix(col, toastedCol, smoothstep(0.08, 0.44, charAmt));
+          col = mix(col, ashCol, smoothstep(0.42, 0.88, charAmt));
+        }
+        vGrassCol = col;
 
         // Keep actively burning grass standing tall enough to blaze visibly, then shrivel into jagged burnt stubble (0.22x-0.34x) as embers cool!
         float instHash = fract(sin(dot(instOrigin.xz, vec2(12.9898, 78.233))) * 43758.5453);
@@ -2936,7 +3132,7 @@ export function createLushGrassMaterial(
 
         // Tiny high-frequency fiery shimmer tremor along actively burning upper blade tips
         if (heatAmt > 0.05) {
-          float shimA = sin(uTime * 36.0 + instOrigin.x * 7.3 + instOrigin.z * 5.9 + aBladeInfo.y * 13.0);
+          float shimA = sin(uTime * 36.0 + instOrigin.x * 7.3 + instOrigin.z * 5.9 + strandShade * 13.0);
           float shimB = cos(uTime * 29.0 - instOrigin.x * 5.1 + instOrigin.z * 8.4);
           float tremAmp = smoothstep(0.05, 0.75, heatAmt) * normH * 0.065;
           worldOffset.x += shimA * tremAmp;
@@ -2965,71 +3161,28 @@ export function createLushGrassMaterial(
     fragmentShader: /* glsl */ `
       uniform float uTime;
 
+      varying vec3 vGrassCol;
       varying float vBladeH;
-      varying float vStrandShade;
-      varying float vHeightTier;
-      varying float vBurnChar;
       varying float vBurnHeat;
-      varying vec3 vGrassWorld;
-      varying vec3 vInstTint;
+      varying float vHeatPhaseA;
+      varying float vHeatPhaseB;
 
       void main() {
-        // Broad world-space sunlit meadow dapple patches
-        float sunPatch = 0.5 + 0.5 * sin(vGrassWorld.x * 0.12 + sin(vGrassWorld.z * 0.10) * 1.8)
-          * cos(vGrassWorld.z * 0.11 - vGrassWorld.x * 0.08);
-
-        // Linear-RGB palette calibrated to our SRGBColorSpace pastel farm ground:
-        vec3 tallRoot = vec3(0.076, 0.195, 0.027);   // #4e7a2e deep overgrown root
-        vec3 tallMid  = vec3(0.138, 0.319, 0.038);   // #689937 rich overgrown mid
-        vec3 tallTipA = vec3(0.479, 0.708, 0.070);   // #b8db4b bright sunlit yellow-green tip
-        vec3 tallTipB = vec3(0.687, 0.831, 0.136);   // #d8eb67 sparkling golden-chartreuse tip
-
-        vec3 shortRoot = vec3(0.202, 0.328, 0.048);  // #7c9b3e warm sunlit green-ochre root
-        vec3 shortMid  = vec3(0.295, 0.435, 0.056);  // #94ae42 warm trodden meadow mid
-        vec3 shortTipA = vec3(0.397, 0.509, 0.065);  // #a9bd48 sunlit green-ochre tip
-        vec3 shortTipB = vec3(0.562, 0.678, 0.095);  // #c5d656 warm sun-kissed tip
-
-        vec3 rootCol = mix(shortRoot, tallRoot, vHeightTier);
-        vec3 midCol  = mix(shortMid,  tallMid,  vHeightTier);
-        vec3 tipCol  = mix(
-          mix(shortTipA, shortTipB, sunPatch),
-          mix(tallTipA,  tallTipB,  sunPatch),
-          vHeightTier
-        );
-
-        vec3 grad = mix(rootCol, midCol, smoothstep(0.0, 0.48, vBladeH));
-        grad = mix(grad, tipCol, smoothstep(0.38, 1.0, vBladeH));
-
-        // Slight individual-fiber contrast so neighboring razor-thin strands separate cleanly in 2.5D pixel art
-        float fiberContrast = mix(1.0, vStrandShade, 0.35 + vBladeH * 0.65);
-        vec3 col = grad * mix(vec3(1.0), vInstTint, 0.52 + vBladeH * 0.48) * fiberContrast;
-
-        // Scorch color progression: sunlit green -> toasted dry brown-ochre (#6e5a30/#4a3724) -> charred charcoal-ash (#17121c/#241c2c)
-        if (vBurnChar > 0.03) {
-          vec3 toastedCol = mix(vec3(0.068, 0.038, 0.018), vec3(0.156, 0.102, 0.029), vBladeH) * fiberContrast;
-          vec3 ashCol = mix(vec3(0.0086, 0.0060, 0.0116), vec3(0.0176, 0.0116, 0.0252), vBladeH) * mix(0.85, 1.25, vStrandShade);
-          float toastT = smoothstep(0.08, 0.44, vBurnChar);
-          float ashT   = smoothstep(0.42, 0.88, vBurnChar);
-          col = mix(col, toastedCol, toastT);
-          col = mix(col, ashCol, ashT);
-        }
-
-        csm_DiffuseColor = vec4(col, 1.0);
+        csm_DiffuseColor = vec4(vGrassCol, 1.0);
 
         // Active burning glow along the flame front (blazing orange-gold #ff5a00->#ffd93b edged with dark violet-black #7c3aed/#0a0710)
         // Explicit csm_UnlitFac = 0.0 keeps healthy & dead charred grass 100% lit/shadowed by Three.js Lambert pipeline!
         csm_UnlitFac = 0.0;
         csm_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
         if (vBurnHeat > 0.05) {
-          float flick = 0.5 + 0.5 * sin(uTime * 16.5 + vGrassWorld.x * 4.3 + vGrassWorld.z * 3.7 + vStrandShade * 9.0)
-            * cos(uTime * 11.8 - vGrassWorld.x * 2.9 + vGrassWorld.z * 5.1);
+          float flick = 0.5 + 0.5 * sin(uTime * 16.5 + vHeatPhaseA) * cos(uTime * 11.8 + vHeatPhaseB);
           float burnFront = smoothstep(0.05, 0.65, vBurnHeat);
           float fireBand = clamp(burnFront * (0.48 + 0.82 * vBladeH) + flick * 0.30 * burnFront, 0.0, 1.0);
 
           vec3 blackFlame = vec3(0.005, 0.003, 0.009);   // #0a0710 abyss core
-          vec3 violetRim  = vec3(0.28,  0.06,  0.95);    // #8b5cf6 vivid violet flame edge
-          vec3 moltenOrg  = vec3(1.25,  0.16,  0.0);     // #ff6200 blazing orange blade
-          vec3 blazingGld = vec3(1.45,  0.92,  0.08);    // #ffd93b incandescent gold tip
+          vec3 violetRim  = vec3(0.32,  0.08,  1.05);    // #8b5cf6 vivid violet flame edge
+          vec3 moltenOrg  = vec3(1.62,  0.30,  0.02);    // HDR #ff6200 blazing orange blade
+          vec3 blazingGld = vec3(1.98,  1.38,  0.18);    // HDR #ffd93b incandescent gold tip (selective bloom!)
 
           vec3 fireCol = mix(blackFlame, violetRim, smoothstep(0.10, 0.32, fireBand));
           fireCol = mix(fireCol, moltenOrg, smoothstep(0.28, 0.56, fireBand));
@@ -3163,7 +3316,7 @@ export function createLushWildflowerMaterial(sharedUniforms: LushGrassUniforms):
         csm_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
         if (vBurnHeat > 0.08) {
           float flick = 0.55 + 0.45 * sin(uTime * 19.0 + vFlowerWorld.x * 5.2 + vFlowerWorld.z * 4.7);
-          vec3 emberFlash = mix(vec3(1.05, 0.13, 0.0), vec3(1.22, 0.78, 0.05), flick * step(0.5, vIsPetal));
+          vec3 emberFlash = mix(vec3(1.45, 0.24, 0.02), vec3(1.85, 1.24, 0.14), flick * step(0.5, vIsPetal));
           csm_FragColor = vec4(emberFlash, 1.0);
           csm_UnlitFac = smoothstep(0.08, 0.55, vBurnHeat) * (0.45 + 0.45 * vBladeH) * 0.9;
         }

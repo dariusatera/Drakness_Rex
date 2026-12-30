@@ -1,5 +1,9 @@
 import { PointerEvent as ReactPointerEvent, useRef, useState } from 'react';
-import { BEAST_SLAM_STAGE2_COOLDOWN, HudSnapshot } from '../game/types';
+import {
+  BEAST_SLAM_STAGE2_COOLDOWN,
+  BEAST_WING_DASH_COOLDOWN,
+  HudSnapshot,
+} from '../game/types';
 import { BlackFlameIcon, CometIcon, MeteorIcon, SlashIcon } from './GameHud';
 
 interface TouchControlsProps {
@@ -377,9 +381,15 @@ export function TouchControls({
     ? Math.min(100, (hud.cooldowns.slash / hud.maxCooldowns.slash) * 100)
     : 0;
 
-  const dashOnCd = hud.cooldowns.dash > 0.04;
+  const wingComboPrompt = hud.wingComboReady;
+  const wingDashActive = hud.action === 'wing_dash' || hud.action === 'wing_skid';
+  const dashOnCd = !wingComboPrompt && !wingDashActive && hud.cooldowns.dash > 0.04;
+  const dashMaxCd =
+    hud.dashStage === 2
+      ? Math.max(hud.maxCooldowns.dash, BEAST_WING_DASH_COOLDOWN)
+      : hud.maxCooldowns.dash;
   const dashCdPct = dashOnCd
-    ? Math.min(100, (hud.cooldowns.dash / hud.maxCooldowns.dash) * 100)
+    ? Math.min(100, (hud.cooldowns.dash / dashMaxCd) * 100)
     : 0;
 
   return (
@@ -606,11 +616,13 @@ export function TouchControls({
             onLostPointerCapture={() => finishDashDrag(false)}
             aria-label="Comet Dash (Tap or Hold and Drag to Aim)"
             className={`relative w-12 h-12 rounded-full overflow-hidden touch-none select-none flex flex-col items-center justify-center border-2 pixel-box cursor-pointer ${
-              dashDrag.active && !dashOnCd
-                ? 'bg-[#361b26] border-[#ff7a59] text-[#fff8d6]'
-                : dashOnCd
-                  ? 'bg-[#171224]/85 border-[#32274d] text-[#8d82a8]'
-                  : 'bg-[#1e1730]/90 border-[#ffd93b]/80 text-[#faf4e1]'
+              wingComboPrompt || wingDashActive
+                ? 'bg-[#3c1d10] border-[#ff6a00] text-[#fff8d6] animate-pulse shadow-[0_0_14px_rgba(255,106,0,0.85)]'
+                : dashDrag.active && !dashOnCd
+                  ? 'bg-[#361b26] border-[#ff7a59] text-[#fff8d6]'
+                  : dashOnCd
+                    ? 'bg-[#171224]/85 border-[#32274d] text-[#8d82a8]'
+                    : 'bg-[#1e1730]/90 border-[#ffd93b]/80 text-[#faf4e1]'
             }`}
           >
             {dashOnCd && (
@@ -629,8 +641,11 @@ export function TouchControls({
               )}
             </span>
             {!dashOnCd && (
-              <span className="relative z-10 font-pixel text-[7px] leading-none mt-0.5 text-[#ffd93b]">
-                {dashDrag.active ? 'AIM' : 'DASH'}
+              <span
+                className="relative z-10 font-pixel text-[7px] leading-none mt-0.5"
+                style={{ color: wingComboPrompt || wingDashActive ? '#fff3b0' : '#ffd93b' }}
+              >
+                {wingComboPrompt ? 'WING!' : wingDashActive ? 'STG 2' : dashDrag.active ? 'AIM' : 'DASH'}
               </span>
             )}
           </button>

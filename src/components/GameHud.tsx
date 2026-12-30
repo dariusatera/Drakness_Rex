@@ -1,17 +1,42 @@
 import { ReactNode } from 'react';
-import { BEAST_SLAM_STAGE2_COOLDOWN, HudSnapshot, SkillId } from '../game/types';
+import {
+  BEAST_SLAM_STAGE2_COOLDOWN,
+  BEAST_WING_DASH_COOLDOWN,
+  HudSnapshot,
+  SkillId,
+} from '../game/types';
 
 interface GameHudProps {
   hud: HudSnapshot;
   touchControlsEnabled: boolean;
   isFullscreen: boolean;
   fullscreenSupported: boolean;
+  showFps: boolean;
   onTriggerSkill: (skill: SkillId) => void;
   onResetFarm: () => void;
   onToggleMute: () => void;
   onTogglePause: () => void;
+  onOpenSettings: () => void;
   onToggleTouchControls: () => void;
   onToggleFullscreen: () => void;
+}
+
+export function GearIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.1"
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="3.4" />
+      <path d="M12 2.5v2.6M12 18.9v2.6M4.9 4.9l1.9 1.9M17.2 17.2l1.9 1.9M2.5 12h2.6M18.9 12h2.6M4.9 19.1l1.9-1.9M17.2 6.8l1.9-1.9" />
+    </svg>
+  );
 }
 
 export function FullscreenIcon({
@@ -142,10 +167,12 @@ export function GameHud({
   touchControlsEnabled,
   isFullscreen,
   fullscreenSupported,
+  showFps,
   onTriggerSkill,
   onResetFarm,
   onToggleMute,
   onTogglePause,
+  onOpenSettings,
   onToggleTouchControls,
   onToggleFullscreen,
 }: GameHudProps) {
@@ -216,42 +243,61 @@ export function GameHud({
         paddingRight: 'max(0.625rem, env(safe-area-inset-right))',
       }}
     >
-      {/* Top Perimeter Row: Destruction Counter (left) & Compact Utility Controls (right) */}
+      {/* Top Perimeter Row: Destruction Counter + Optional FPS Badge (left) & Compact Utility Controls (right) */}
       <div className="flex items-start justify-between gap-1.5 sm:gap-4">
-        {/* Destruction Counter */}
-        <div
-          className="bg-[#120e1c]/90 border-2 border-[#31264a] px-2.5 py-1.5 sm:px-3.5 sm:py-2 pixel-box"
-          data-testid="destruction-counter"
-        >
-          <div className="flex items-baseline gap-1.5 sm:gap-2">
-            <span className="font-pixel text-[8px] sm:text-[10px] uppercase tracking-wider text-[#b9add4]">
-              Destruction
-            </span>
-            <span
-              className="font-pixel tabular-nums text-lg sm:text-2xl leading-none text-[#ffd93b]"
-              style={{ textShadow: '0 2px 0 #09080e' }}
-              data-testid="destruction-total"
-            >
-              {Math.round(hud.destruction.total)}
-            </span>
-            {hud.combo >= 3 && (
-              <span className="font-pixel tabular-nums text-[10px] sm:text-[11px] text-[#c084fc]">
-                x{hud.combo}
+        <div className="flex flex-col items-start gap-1">
+          {/* Destruction Counter */}
+          <div
+            className="bg-[#120e1c]/90 border-2 border-[#31264a] px-2.5 py-1.5 sm:px-3.5 sm:py-2 pixel-box"
+            data-testid="destruction-counter"
+          >
+            <div className="flex items-baseline gap-1.5 sm:gap-2">
+              <span className="font-pixel text-[8px] sm:text-[10px] uppercase tracking-wider text-[#b9add4]">
+                Destruction
               </span>
-            )}
+              <span
+                className="font-pixel tabular-nums text-lg sm:text-2xl leading-none text-[#ffd93b]"
+                style={{ textShadow: '0 2px 0 #09080e' }}
+                data-testid="destruction-total"
+              >
+                {Math.round(hud.destruction.total)}
+              </span>
+              {hud.combo >= 3 && (
+                <span className="font-pixel tabular-nums text-[10px] sm:text-[11px] text-[#c084fc]">
+                  x{hud.combo}
+                </span>
+              )}
+            </div>
+            <div className="mt-0.5 flex items-center gap-1 sm:gap-1.5 text-[9px] sm:text-[10px] font-semibold text-[#c5badf] tabular-nums">
+              <span className="text-[#ffd93b]">
+                Structures {hud.destruction.buildings}
+                {hud.destruction.totalBuildings > 0 ? `/${hud.destruction.totalBuildings}` : ''}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>Poles {hud.destruction.poles}</span>
+              <span aria-hidden="true">·</span>
+              <span>Fences {hud.destruction.fences}</span>
+              <span aria-hidden="true">·</span>
+              <span>Crops {hud.destruction.crops}</span>
+            </div>
           </div>
-          <div className="mt-0.5 flex items-center gap-1 sm:gap-1.5 text-[9px] sm:text-[10px] font-semibold text-[#c5badf] tabular-nums">
-            <span className="text-[#ffd93b]">
-              Structures {hud.destruction.buildings}
-              {hud.destruction.totalBuildings > 0 ? `/${hud.destruction.totalBuildings}` : ''}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>Poles {hud.destruction.poles}</span>
-            <span aria-hidden="true">·</span>
-            <span>Fences {hud.destruction.fences}</span>
-            <span aria-hidden="true">·</span>
-            <span>Crops {hud.destruction.crops}</span>
-          </div>
+
+          {showFps && (
+            <div
+              data-testid="fps-badge"
+              className="bg-[#120e1c]/90 border-2 border-[#31264a] px-2 py-0.5 pixel-box flex items-center gap-1.5"
+            >
+              <span
+                className={`w-1.5 h-1.5 inline-block ${
+                  hud.fps >= 50 ? 'bg-[#6ee777]' : hud.fps >= 30 ? 'bg-[#ffd93b]' : 'bg-[#ff6b6b]'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="font-pixel tabular-nums text-[10px] text-[#f5efdc]">
+                {hud.fps} FPS
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Top-Right Compact Utility Actions */}
@@ -351,6 +397,23 @@ export function GameHud({
             )}
           </button>
 
+          {/* Graphics Settings Gear Button */}
+          <button
+            type="button"
+            tabIndex={-1}
+            data-testid="graphics-settings-button"
+            onClick={(e) => {
+              e.stopPropagation();
+              e.currentTarget.blur();
+              onOpenSettings();
+            }}
+            aria-label="Graphics Settings"
+            title="Graphics Settings"
+            className="pixel-btn bg-[#191427]/94 hover:bg-[#271f3d] text-[#ffd93b] w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center border-2 border-[#3a2d5a] cursor-pointer touch-manipulation"
+          >
+            <GearIcon className="w-4 h-4" />
+          </button>
+
           <button
             type="button"
             tabIndex={-1}
@@ -377,6 +440,7 @@ export function GameHud({
             {skills.map((skill) => {
               const isBreath = skill.id === 'breath';
               const isSlam = skill.id === 'slam';
+              const isDash = skill.id === 'dash';
               const breathCharging = isBreath && hud.breathCharging;
               const breathFiring = isBreath && hud.breathFiring;
               const slamCharging = isSlam && hud.slamCharging;
@@ -385,19 +449,24 @@ export function GameHud({
                 isSlam &&
                 hud.slamStage === 2 &&
                 (hud.action === 'leap_up' || hud.action === 'leap_slam');
+              const wingComboPrompt = isDash && hud.wingComboReady;
+              const wingDashActive =
+                isDash && (hud.action === 'wing_dash' || hud.action === 'wing_skid');
               const charging = breathCharging || slamCharging;
-              const firing = breathFiring || slamStage2Active;
+              const firing = breathFiring || slamStage2Active || wingDashActive;
               const fullCharge = (breathCharging && hud.breathCharge >= 0.95) || slamStage2Ready;
               const chargePct = isBreath
                 ? Math.round(Math.min(1, Math.max(0, hud.breathCharge)) * 100)
                 : isSlam
                   ? Math.round(Math.min(1, Math.max(0, hud.slamCharge)) * 100)
                   : 0;
-              const onCd = !charging && !firing && skill.remaining > 0.04;
+              const onCd = !charging && !firing && !wingComboPrompt && skill.remaining > 0.04;
               const effectiveMax =
                 isSlam && hud.slamStage === 2
                   ? Math.max(skill.max, BEAST_SLAM_STAGE2_COOLDOWN)
-                  : skill.max;
+                  : isDash && hud.dashStage === 2
+                    ? Math.max(skill.max, BEAST_WING_DASH_COOLDOWN)
+                    : skill.max;
               const pct = onCd ? Math.min(100, (skill.remaining / effectiveMax) * 100) : 0;
               return (
                 <button
@@ -410,7 +479,7 @@ export function GameHud({
                   }}
                   aria-label={`${skill.name} (${skill.keyLabel})`}
                   className={`relative overflow-hidden flex items-center gap-1.5 px-2 py-1 border-2 cursor-pointer transition-colors ${
-                    slamStage2Ready || slamStage2Active
+                    slamStage2Ready || slamStage2Active || wingComboPrompt || wingDashActive
                       ? 'bg-[#3c1d10] border-[#ff6a00] text-[#fff8d6] animate-pulse shadow-[0_0_12px_rgba(255,106,0,0.85)]'
                       : slamCharging
                         ? 'bg-[#2c1918] border-[#ffd93b] text-[#faf4e1]'
@@ -481,7 +550,7 @@ export function GameHud({
                       className="text-[8px] font-bold tracking-wider whitespace-nowrap"
                       style={{
                         color:
-                          slamStage2Ready || slamStage2Active
+                          slamStage2Ready || slamStage2Active || wingComboPrompt || wingDashActive
                             ? '#ffd93b'
                             : fullCharge || firing
                               ? '#fff3b0'
@@ -494,13 +563,19 @@ export function GameHud({
                           : slamCharging
                             ? `${chargePct}%`
                             : skill.keyLabel
-                        : firing
-                          ? 'FIRE!'
-                          : fullCharge
-                            ? 'MAX!'
-                            : charging
-                              ? `${chargePct}%`
-                              : skill.keyLabel}
+                        : isDash
+                          ? wingComboPrompt
+                            ? 'WING SKIM!'
+                            : wingDashActive
+                              ? 'STAGE 2'
+                              : skill.keyLabel
+                          : firing
+                            ? 'FIRE!'
+                            : fullCharge
+                              ? 'MAX!'
+                              : charging
+                                ? `${chargePct}%`
+                                : skill.keyLabel}
                     </span>
                   </span>
                 </button>

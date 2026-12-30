@@ -1,5 +1,5 @@
 import { DestructionStats, InputDevice } from '../game/types';
-import { FullscreenIcon } from './GameHud';
+import { FullscreenIcon, GearIcon } from './GameHud';
 
 interface PauseModalProps {
   destruction: DestructionStats;
@@ -7,6 +7,7 @@ interface PauseModalProps {
   isFullscreen: boolean;
   fullscreenSupported: boolean;
   onResume: () => void;
+  onOpenSettings: () => void;
   onReset: () => void;
   onTitle: () => void;
   onToggleFullscreen: () => void;
@@ -18,6 +19,7 @@ export function PauseModal({
   isFullscreen,
   fullscreenSupported,
   onResume,
+  onOpenSettings,
   onReset,
   onTitle,
   onToggleFullscreen,
@@ -91,6 +93,17 @@ export function PauseModal({
             className="font-pixel pixel-btn bg-[#ffd93b] hover:bg-[#ffe56e] text-[#110d1b] font-bold text-sm py-3 border-2 border-[#09080e] cursor-pointer"
           >
             RESUME{isXbox ? ' [A]' : ''}
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onOpenSettings();
+            }}
+            className="font-pixel pixel-btn bg-[#271e3f] hover:bg-[#362a57] text-[#ffd93b] text-xs py-2.5 border-2 border-[#4c3a75] cursor-pointer flex items-center justify-center gap-2"
+          >
+            <GearIcon className="w-3.5 h-3.5" />
+            <span>GRAPHICS SETTINGS</span>
           </button>
           <button
             type="button"

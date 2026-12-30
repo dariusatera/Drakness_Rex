@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { SoundEngine } from './audio';
 import { BuildingDamageEvent, FarmWorld } from './farmWorld';
 import {
@@ -8,6 +12,16 @@ import {
   XboxGamepadController,
 } from './gamepad';
 import {
+  BLOOM_RADII,
+  BLOOM_STRENGTHS,
+  GRASS_DENSITY_FACTORS,
+  GraphicsSettings,
+  loadGraphicsSettings,
+  saveGraphicsSettings,
+  SHADOW_MAP_SIZES,
+} from './graphicsSettings';
+import {
+  applyWingStructureHitPunch,
   clampWorldPos,
   createEmptyInput,
   createInitialBeastState,
@@ -15,10 +29,11 @@ import {
   resolveBeastBuildingCollisions,
   screenInputToIsoWorld,
   stepBeastSimulation,
+  triggerWingSkidStop,
 } from './rules';
-import { createPixelBlitMaterial } from './shaders';
 import { SmokeBeastRig } from './smokeBeast';
 import { SmokeMeteorForm } from './smokeMeteorForm';
+import { SmokeWingForm } from './smokeWingForm';
 import {
   BEAST_BREATH_MAX_LENGTH,
   BEAST_BREATH_MIN_CHARGE,
@@ -28,6 +43,9 @@ import {
   BEAST_SLAM_HOLD_THRESHOLD,
   BEAST_SLAM_MAX_AIM_RANGE,
   BEAST_SLAM_STAGE2_CANCEL_TIME,
+  BEAST_WING_COMBO_HOLD_MIN,
+  BEAST_WING_HALF_WIDTH,
+  BEAST_WING_SKID_CANCEL_TIME,
   BeastState,
   DestructionStats,
   GamePhase,
@@ -40,9 +58,15 @@ import {
 } from './types';
 import { VfxSystem } from './vfxSystem';
 
-const LOW_RES_HEIGHT = 384; // Crisp 2.5D indie pixel art vertical resolution (360–420px target)
 const ISO_FRUSTUM_HEIGHT = 24.5; // Shows crossroads, beast, barn/tractor, utility poles, and crops cleanly
 const ISO_CAMERA_DIST = 42; // (+D, +D, +D) gives exact 35.264 deg pitch, 45 deg yaw
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+const SUN_OFFSET = new THREE.Vector3(28, 42, 19); // Golden-afternoon diagonal isometric sun angle
+const SUN_DIR = SUN_OFFSET.clone().normalize();
+const SUN_RIGHT = new THREE.Vector3().crossVectors(WORLD_UP, SUN_DIR).normalize();
+const SUN_UP = new THREE.Vector3().crossVectors(SUN_DIR, SUN_RIGHT).normalize();
+const BASE_SHADOW_HALF_EXTENT = 24;
+const SELECTIVE_BLOOM_THRESHOLD = 1.05; // Strictly above 1.0 HDR so sunlit pastel surfaces NEVER bloom!
 
 const _raycaster = new THREE.Raycaster();
 const _ndc = new THREE.Vector2();
@@ -53,19 +77,33 @@ const _meteorCorePos = new THREE.Vector3();
 const _meteorVelDir = new THREE.Vector3();
 const _meteorColBottom = new THREE.Vector3();
 const _meteorColTop = new THREE.Vector3();
+const _wingCorePos = new THREE.Vector3();
+const _wingTipL = new THREE.Vector3();
+const _wingTipR = new THREE.Vector3();
+const _shadowCenter = new THREE.Vector3();
+const _shadowSnapped = new THREE.Vector3();
 
-function detectSoftwareGl(): boolean {
+function detectGpuInfo(): { isSoftwareGl: boolean; gpuLabel: string } {
   try {
     const canvas = document.createElement('canvas');
     const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-    if (!gl) return true;
+    if (!gl) return { isSoftwareGl: true, gpuLabel: 'WebGL Unavailable' };
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-    const gpu = String(gl.getParameter(param) || '');
+    const raw = String(gl.getParameter(param) || '').trim();
     gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    const isSoftwareGl = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(raw);
+    // Clean up verbose Chrome ANGLE strings like "ANGLE (Intel, Intel(R) UHD Graphics (0x...), Direct3D11...)"
+    let gpuLabel = raw;
+    const angleMatch = raw.match(/ANGLE\s*\([^,]+,\s*([^,(]+)/i);
+    if (angleMatch && angleMatch[1]) {
+      gpuLabel = angleMatch[1].trim();
+    } else if (gpuLabel.length > 42) {
+      gpuLabel = `${gpuLabel.slice(0, 39)}...`;
+    }
+    return { isSoftwareGl, gpuLabel: gpuLabel || 'WebGL GPU' };
   } catch {
-    return false;
+    return { isSoftwareGl: false, gpuLabel: 'WebGL GPU' };
   }
 }
 
@@ -73,24 +111,49 @@ export class SmokeBeastEngine {
   private readonly container: HTMLElement;
   private readonly onHudUpdate: (snapshot: HudSnapshot) => void;
   private readonly isSoftwareGl: boolean;
+  private readonly gpuLabel: string;
 
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.OrthographicCamera;
   private readonly dirLight: THREE.DirectionalLight;
+  private readonly hemiLight: THREE.HemisphereLight;
+  private readonly rimLight: THREE.DirectionalLight;
+  private readonly fireLightA: THREE.PointLight;
+  private readonly fireLightB: THREE.PointLight;
 
-  // Low-res offscreen pixel-art pipeline
-  private renderTarget: THREE.WebGLRenderTarget;
-  private readonly blitScene: THREE.Scene;
-  private readonly blitCamera: THREE.OrthographicCamera;
-  private readonly blitMaterial: THREE.ShaderMaterial;
+  // Selective HDR Bloom post-processing pipeline (HalfFloatType + NearestFilter pixel-art safe)
+  private readonly composer: EffectComposer;
+  private readonly renderPass: RenderPass;
+  private readonly bloomPass: UnrealBloomPass;
+  private readonly outputPass: OutputPass;
+  private graphicsSettings: GraphicsSettings;
+  private lastShadowHalfSize = BASE_SHADOW_HALF_EXTENT;
+
+  // Pooled dynamic combat fire light animation state
+  private craterLightX = 0;
+  private craterLightZ = 0;
+  private craterLightPower = 0;
+  private craterLightAge = 0;
+  private craterLightDuration = 3.6;
+
+  // Smoothed live FPS tracker
+  private fpsFrames = 0;
+  private fpsAccum = 0;
+  private currentFps = 60;
 
   private readonly farm: FarmWorld;
   private readonly beastRig: SmokeBeastRig;
   private readonly meteorForm: SmokeMeteorForm;
+  private readonly wingForm: SmokeWingForm;
   private readonly vfx: VfxSystem;
   private readonly sound: SoundEngine;
   private readonly gamepad = new XboxGamepadController();
+  private readonly hitCallbacks: ReturnType<SmokeBeastEngine['makeHitCallbacks']>;
+  private readonly breathHitCallbacks: ReturnType<SmokeBeastEngine['makeHitCallbacks']>;
+  private readonly wingHitCallbacks: ReturnType<SmokeBeastEngine['makeHitCallbacks']> & {
+    onWingSideBurst: (x: number, z: number, color: number, sideDirX: number, sideDirZ: number) => void;
+  };
 
   private beastState: BeastState;
   private input: InputState;
@@ -105,6 +168,7 @@ export class SmokeBeastEngine {
   private spacePressing = false;
   private spaceHoldTime = 0;
   private spaceHeld = false;
+  private spaceConsumedByCombo = false;
   private gpBreathHeld = false;
   private touchMoveX = 0;
   private touchMoveY = 0;
@@ -117,8 +181,10 @@ export class SmokeBeastEngine {
   private touchSlamPressing = false;
   private touchSlamHoldTime = 0;
   private touchSlamHeld = false;
+  private touchSlamConsumedByCombo = false;
   private touchSlamAimX = 0;
   private touchSlamAimY = 0;
+  private prevWingComboReady = false;
   private hasCursorWorld = false;
   private cursorWorldX = 0;
   private cursorWorldZ = 0;
@@ -143,13 +209,17 @@ export class SmokeBeastEngine {
     container: HTMLElement,
     onHudUpdate: (snapshot: HudSnapshot) => void,
     initialPhase: GamePhase = 'title',
+    initialSettings?: GraphicsSettings,
   ) {
     this.container = container;
     this.onHudUpdate = onHudUpdate;
     this.phase = initialPhase;
-    this.isSoftwareGl = detectSoftwareGl();
+    const gpuInfo = detectGpuInfo();
+    this.isSoftwareGl = gpuInfo.isSoftwareGl;
+    this.gpuLabel = gpuInfo.gpuLabel;
+    this.graphicsSettings = initialSettings ? { ...initialSettings } : loadGraphicsSettings();
 
-    // 1. Pixel-crisp WebGLRenderer (antialias: false!)
+    // 1. Pixel-crisp WebGLRenderer with ACESFilmic Tone Mapping & SRGB Color Space
     this.renderer = new THREE.WebGLRenderer({
       antialias: false,
       powerPreference: 'high-performance',
@@ -157,9 +227,10 @@ export class SmokeBeastEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.94;
+    this.renderer.toneMappingExposure = 1.06;
     this.renderer.setPixelRatio(1);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    const initialShadowSize = SHADOW_MAP_SIZES[this.graphicsSettings.shadowQuality];
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && initialShadowSize > 0;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     const canvas = this.renderer.domElement;
@@ -171,41 +242,62 @@ export class SmokeBeastEngine {
     canvas.dataset.testid = 'smoke-beast-canvas';
     this.container.appendChild(canvas);
 
-    // 2. Bright sunlit pastel countryside scene & environment map
+    // 2. Golden-Afternoon Pastel Countryside Scene & Restrained Environment Map
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#77a645');
-    this.scene.fog = new THREE.Fog('#9ec173', 84, 142);
+    this.scene.background = new THREE.Color('#7aa647');
+    this.scene.fog = new THREE.Fog('#b4cd92', 92, 165);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.24; // Keeps matte .glb buildings pastel & strictly < 1.05 bloom threshold
     pmrem.dispose();
 
-    // Balanced warm daylight sun + cool sky/meadow hemisphere fill (rich painterly contrast)
-    const hemi = new THREE.HemisphereLight(0xfff7dc, 0x4f6d31, 0.56);
-    hemi.position.set(0, 40, 0);
-    this.scene.add(hemi);
+    // 3-Layer Golden-Afternoon vs. Cool Pastel-Shadow Lighting Rig:
+    // Layer 2: Cool sky-blue-lavender top light + warm grassy meadow bounce
+    this.hemiLight = new THREE.HemisphereLight(0xb8d8ff, 0x889e5a, 0.98);
+    this.hemiLight.position.set(0, 42, 0);
+    this.scene.add(this.hemiLight);
 
-    this.dirLight = new THREE.DirectionalLight(0xffedc4, 1.05);
-    this.dirLight.position.set(26, 44, 18);
-    this.dirLight.castShadow = !this.isSoftwareGl;
-    this.dirLight.shadow.mapSize.width = 1024;
-    this.dirLight.shadow.mapSize.height = 1024;
-    this.dirLight.shadow.camera.near = 5;
-    this.dirLight.shadow.camera.far = 125;
-    const sd = 34;
+    // Layer 1: Primary warm golden-afternoon sunlight with tight camera-following texel-snapped shadows
+    this.dirLight = new THREE.DirectionalLight(0xfff0d4, 2.18);
+    this.dirLight.position.copy(SUN_OFFSET);
+    this.dirLight.castShadow = !this.isSoftwareGl && initialShadowSize > 0;
+    const initMapDim = Math.max(512, initialShadowSize || 1024);
+    this.dirLight.shadow.mapSize.set(initMapDim, initMapDim);
+    this.dirLight.shadow.camera.near = 6;
+    this.dirLight.shadow.camera.far = 132;
+    const sd = BASE_SHADOW_HALF_EXTENT;
     this.dirLight.shadow.camera.left = -sd;
     this.dirLight.shadow.camera.right = sd;
     this.dirLight.shadow.camera.top = sd;
     this.dirLight.shadow.camera.bottom = -sd;
-    this.dirLight.shadow.bias = -0.0005;
-    this.dirLight.shadow.normalBias = 0.025;
+    this.dirLight.shadow.bias = -0.0004;
+    this.dirLight.shadow.normalBias = 0.04;
+    this.dirLight.shadow.radius = this.graphicsSettings.softShadows
+      ? initMapDim >= 2048
+        ? 3.2
+        : 2.5
+      : 1.0;
     this.scene.add(this.dirLight);
     this.scene.add(this.dirLight.target);
 
-    // Subtle cool rim fill from opposite side for crisp rural color contrast
-    const fillLight = new THREE.DirectionalLight(0xc2dcff, 0.22);
-    fillLight.position.set(-22, 16, -24);
-    this.scene.add(fillLight);
+    // Layer 3: Subtle cool-violet back-rim fill separating dark T-Rex & tree canopies from scorched ground
+    this.rimLight = new THREE.DirectionalLight(
+      0xc4b5fd,
+      this.graphicsSettings.dynamicLights ? 0.38 : 0,
+    );
+    this.rimLight.position.set(-24, 18, -26);
+    this.rimLight.castShadow = false;
+    this.scene.add(this.rimLight);
+
+    // Pooled Dynamic Combat Fire PointLights (zero shadows, disabled cleanly when dynamicLights = false)
+    this.fireLightA = new THREE.PointLight(0xff731a, 0, 17, 1.55);
+    this.fireLightA.castShadow = false;
+    this.scene.add(this.fireLightA);
+
+    this.fireLightB = new THREE.PointLight(0xff6a00, 0, 19, 1.45);
+    this.fireLightB.castShadow = false;
+    this.scene.add(this.fireLightB);
 
     // 3. Classic 2.5D Isometric Orthographic Camera (~35.264 deg pitch, 45 deg yaw)
     const width = Math.max(1, this.container.clientWidth);
@@ -220,36 +312,61 @@ export class SmokeBeastEngine {
       200,
     );
 
-    // 4. Low-resolution WebGLRenderTarget with THREE.NearestFilter
-    const lowW = Math.max(160, Math.round(LOW_RES_HEIGHT * aspect));
-    const lowH = LOW_RES_HEIGHT;
-    this.renderTarget = new THREE.WebGLRenderTarget(lowW, lowH, {
+    // 4. Selective HDR Bloom Post-Processing Pipeline (HalfFloatType + NearestFilter pixel-art safe)
+    const { renderW, renderH } = this.computeRenderDimensions(width, height);
+    const supportsHalfFloat =
+      !this.isSoftwareGl &&
+      (this.renderer.capabilities.isWebGL2 ||
+        this.renderer.extensions.has('EXT_color_buffer_half_float'));
+    const composerTarget = new THREE.WebGLRenderTarget(renderW, renderH, {
+      type: supportsHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
       minFilter: THREE.NearestFilter,
       magFilter: THREE.NearestFilter,
       format: THREE.RGBAFormat,
       generateMipmaps: false,
       depthBuffer: true,
     });
-    this.renderer.setSize(lowW, lowH, false);
+    this.renderer.setSize(renderW, renderH, false);
 
-    // Fullscreen blit scene
-    this.blitScene = new THREE.Scene();
-    this.blitCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    this.blitMaterial = createPixelBlitMaterial(this.renderTarget.texture);
-    const blitQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.blitMaterial);
-    this.blitScene.add(blitQuad);
+    this.composer = new EffectComposer(this.renderer, composerTarget);
+    this.composer.setPixelRatio(1);
+    this.composer.setSize(renderW, renderH);
+
+    this.renderPass = new RenderPass(this.scene, this.camera);
+    const { bloomW, bloomH } = this.computeBloomDimensions(renderW, renderH);
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(bloomW, bloomH),
+      BLOOM_STRENGTHS[this.graphicsSettings.bloom],
+      BLOOM_RADII[this.graphicsSettings.bloom],
+      SELECTIVE_BLOOM_THRESHOLD,
+    );
+    this.bloomPass.enabled = !this.isSoftwareGl && this.graphicsSettings.bloom !== 'off';
+    this.outputPass = new OutputPass();
+
+    this.composer.addPass(this.renderPass);
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(this.outputPass);
+    // Keep bloom blur pyramid at its capped performance resolution after composer.setSize()
+    this.bloomPass.setSize(bloomW, bloomH);
 
     // 5. Build world, Smoke Beast, VFX, and Sound
     this.farm = new FarmWorld();
+    this.farm.setGrassDensity(GRASS_DENSITY_FACTORS[this.graphicsSettings.grassDensity]);
+    this.farm.setRealShadowsEnabled(this.renderer.shadowMap.enabled);
     this.scene.add(this.farm.root);
 
     this.beastRig = new SmokeBeastRig();
+    this.beastRig.setRealShadowsEnabled(this.renderer.shadowMap.enabled);
     this.scene.add(this.beastRig.root);
 
     this.meteorForm = new SmokeMeteorForm();
     this.scene.add(this.meteorForm.smokeMeteorGroup);
 
+    this.wingForm = new SmokeWingForm();
+    this.scene.add(this.wingForm.smokeWingGroup);
+
     this.vfx = new VfxSystem();
+    this.vfx.setParticleQuality(this.graphicsSettings.vfxParticles);
     this.vfx.setGroundBurnCallback(
       (x, z, r, heat, charAmt, incremental) => {
         if (incremental) {
@@ -263,6 +380,31 @@ export class SmokeBeastEngine {
     this.scene.add(this.vfx.root);
 
     this.sound = new SoundEngine();
+    this.hitCallbacks = this.makeHitCallbacks();
+    this.breathHitCallbacks = {
+      ...this.hitCallbacks,
+      onPoleSnap: (px: number, py: number, pz: number) => {
+        this.hitCallbacks.onPoleSnap(px, py, pz);
+        this.vfx.spawnBlackFlameBurnBurst(px, pz, this.beastState.breathDirX, this.beastState.breathDirZ);
+      },
+      onWoodBreak: (wx: number, wz: number, color: number) => {
+        this.hitCallbacks.onWoodBreak(wx, wz, color);
+        this.vfx.spawnBlackFlameBurnBurst(wx, wz, this.beastState.breathDirX, this.beastState.breathDirZ);
+      },
+      onCropFlatten: (cx: number, cz: number) => {
+        this.hitCallbacks.onCropFlatten(cx, cz);
+        this.vfx.spawnBlackFlameCropChar(cx, cz, this.beastState.breathDirX, this.beastState.breathDirZ);
+      },
+    };
+    this.wingHitCallbacks = {
+      ...this.hitCallbacks,
+      onWingSideBurst: (wx: number, wz: number, color: number, sideDirX: number, sideDirZ: number) => {
+        this.sound.playWoodBreak();
+        this.rumble('wood');
+        this.vfx.spawnWingSideWoodBurst(wx, wz, color, sideDirX, sideDirZ);
+        this.bumpCombo(1);
+      },
+    };
 
     this.beastState = createInitialBeastState();
     this.input = createEmptyInput();
@@ -329,6 +471,40 @@ export class SmokeBeastEngine {
     window.setTimeout(() => this.handleResize(), 120);
   };
 
+  private computeRenderDimensions(clientWidth: number, clientHeight: number): {
+    renderW: number;
+    renderH: number;
+  } {
+    const aspect = Math.max(0.25, clientWidth / Math.max(1, clientHeight));
+    let renderH: number;
+    if (this.graphicsSettings.renderScale === 50) {
+      renderH = 300; // Retro chunky pixel art
+    } else if (this.graphicsSettings.renderScale === 75) {
+      renderH = 420; // Crisp indie 2.5D pixel art
+    } else {
+      // Crisp HD pixel art capped at 680p (avoids accidental Windows 125-150% DPI supersampling to 900p!)
+      renderH = Math.max(540, Math.min(680, Math.round(clientHeight)));
+    }
+    const renderW = Math.max(160, Math.round(renderH * aspect));
+    return { renderW, renderH };
+  }
+
+  private computeBloomDimensions(renderW: number, renderH: number): {
+    bloomW: number;
+    bloomH: number;
+  } {
+    // Cap UnrealBloomPass internal Gaussian pyramid to <= 480px wide (~4-8x faster fill-rate on High/Ultra with identical soft glow!)
+    const maxW = 480;
+    if (renderW <= maxW) {
+      return { bloomW: renderW, bloomH: renderH };
+    }
+    const scale = maxW / renderW;
+    return {
+      bloomW: maxW,
+      bloomH: Math.max(90, Math.round(renderH * scale)),
+    };
+  }
+
   private handleResize(): void {
     if (this.disposed) return;
     const width = Math.max(1, this.container.clientWidth);
@@ -341,10 +517,103 @@ export class SmokeBeastEngine {
     this.camera.bottom = -ISO_FRUSTUM_HEIGHT / 2;
     this.camera.updateProjectionMatrix();
 
-    const lowW = Math.max(160, Math.round(LOW_RES_HEIGHT * aspect));
-    const lowH = LOW_RES_HEIGHT;
-    this.renderTarget.setSize(lowW, lowH);
-    this.renderer.setSize(lowW, lowH, false);
+    const { renderW, renderH } = this.computeRenderDimensions(width, height);
+    this.renderer.setSize(renderW, renderH, false);
+    this.composer.setSize(renderW, renderH);
+    const { bloomW, bloomH } = this.computeBloomDimensions(renderW, renderH);
+    this.bloomPass.setSize(bloomW, bloomH);
+  }
+
+  public getGraphicsSettings(): GraphicsSettings {
+    return { ...this.graphicsSettings };
+  }
+
+  public getGpuRendererName(): string {
+    return this.gpuLabel;
+  }
+
+  /**
+   * Live-applies all Graphics Settings without restarting the match and cleanly disposes
+   * replaced GPU shadow maps so toggling presets repeatedly leaks zero WebGL memory.
+   */
+  public applyGraphicsSettings(next: GraphicsSettings): void {
+    if (this.disposed) return;
+    const prev = this.graphicsSettings;
+    this.graphicsSettings = { ...next };
+    saveGraphicsSettings(this.graphicsSettings);
+
+    // 1. Render Scale (preserves orthographic framing & y=0 mouse raycasting accuracy)
+    if (prev.renderScale !== next.renderScale) {
+      this.handleResize();
+    }
+
+    // 2. Shadow Quality & Softness (disposes old shadow map before recreating!)
+    const prevShadowSize = SHADOW_MAP_SIZES[prev.shadowQuality];
+    const nextShadowSize = SHADOW_MAP_SIZES[next.shadowQuality];
+    const prevShadowEnabled = this.renderer.shadowMap.enabled;
+    const nextShadowEnabled = !this.isSoftwareGl && nextShadowSize > 0;
+
+    this.renderer.shadowMap.enabled = nextShadowEnabled;
+    this.dirLight.castShadow = nextShadowEnabled;
+    this.farm.setRealShadowsEnabled(nextShadowEnabled);
+    this.beastRig.setRealShadowsEnabled(nextShadowEnabled);
+
+    if (nextShadowEnabled && (prevShadowSize !== nextShadowSize || !this.dirLight.shadow.map)) {
+      this.dirLight.shadow.mapSize.set(nextShadowSize, nextShadowSize);
+      this.dirLight.shadow.map?.dispose();
+      this.dirLight.shadow.map = null;
+      this.dirLight.shadow.mapPass?.dispose();
+      this.dirLight.shadow.mapPass = null;
+      this.dirLight.shadow.needsUpdate = true;
+    } else if (!nextShadowEnabled && this.dirLight.shadow.map) {
+      this.dirLight.shadow.map.dispose();
+      this.dirLight.shadow.map = null;
+      this.dirLight.shadow.mapPass?.dispose();
+      this.dirLight.shadow.mapPass = null;
+    }
+
+    this.dirLight.shadow.radius = next.softShadows
+      ? nextShadowSize >= 2048
+        ? 3.2
+        : 2.5
+      : 1.0;
+
+    // Recompile shadow-receiving materials ONLY when shadowMap.enabled toggles Off <-> On
+    if (prevShadowEnabled !== nextShadowEnabled) {
+      this.scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.isMesh || !mesh.material) return;
+        if (Array.isArray(mesh.material)) {
+          for (const m of mesh.material) m.needsUpdate = true;
+        } else {
+          mesh.material.needsUpdate = true;
+        }
+      });
+    }
+
+    // 3. Selective HDR Bloom (completely bypassed when Off for max mobile FPS)
+    this.bloomPass.strength = BLOOM_STRENGTHS[next.bloom];
+    this.bloomPass.radius = BLOOM_RADII[next.bloom];
+    this.bloomPass.threshold = SELECTIVE_BLOOM_THRESHOLD;
+    this.bloomPass.enabled = !this.isSoftwareGl && next.bloom !== 'off';
+
+    // 4. Dynamic Combat Fire PointLights + Cool Back-Rim Fill
+    this.rimLight.intensity = next.dynamicLights ? 0.38 : 0;
+    if (!next.dynamicLights) {
+      this.fireLightA.intensity = 0;
+      this.fireLightB.intensity = 0;
+    }
+
+    // 5. Grass & Wildflower Density (O(1) InstancedMesh.count update, ZERO reallocation!)
+    this.farm.setGrassDensity(GRASS_DENSITY_FACTORS[next.grassDensity]);
+
+    // 6. VFX Particle Quality
+    this.vfx.setParticleQuality(next.vfxParticles);
+
+    // Ensure at least 1 shadow update runs immediately while paused so live preview reflects new settings
+    if (this.renderer.shadowMap.enabled) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
   }
 
   private handleBlur = (): void => {
@@ -406,6 +675,7 @@ export class SmokeBeastEngine {
     this.spacePressing = false;
     this.spaceHoldTime = 0;
     this.spaceHeld = false;
+    this.spaceConsumedByCombo = false;
     this.gpBreathHeld = false;
     this.touchMoveX = 0;
     this.touchMoveY = 0;
@@ -418,15 +688,61 @@ export class SmokeBeastEngine {
     this.touchSlamPressing = false;
     this.touchSlamHoldTime = 0;
     this.touchSlamHeld = false;
+    this.touchSlamConsumedByCombo = false;
     this.touchSlamAimX = 0;
     this.touchSlamAimY = 0;
+    this.prevWingComboReady = false;
     this.input.breathHeld = false;
     this.input.breathReleased = false;
     this.input.slamHeld = false;
     this.input.slamReleased = false;
+    this.input.wingDashBuffered = 0;
     this.sound.stopBreathAudio();
     this.sound.stopSlamCharge();
+    this.sound.stopWingSkimJet();
     this.gamepad.clearSprintToggle();
+  }
+
+  /**
+   * Returns true while holding SPACE / Touch SLAM long enough to branch into Wing Skim Stage 2.
+   */
+  private isWingComboWindowActive(): boolean {
+    if (this.beastState.cooldowns.dash > 0) return false;
+    return (
+      this.beastState.action === 'leap_charge' ||
+      (this.spacePressing &&
+        !this.spaceConsumedByCombo &&
+        this.spaceHoldTime >= BEAST_WING_COMBO_HOLD_MIN) ||
+      (this.touchSlamPressing &&
+        !this.touchSlamConsumedByCombo &&
+        this.touchSlamHoldTime >= BEAST_WING_COMBO_HOLD_MIN)
+    );
+  }
+
+  /**
+   * Meteor Charge Cancel Combo: cancels Meteor Charge cleanly without consuming `cooldowns.slam`
+   * and arms `spaceConsumedByCombo` so later releasing SPACE never fires an accidental Meteor Slam!
+   */
+  private tryTriggerWingSkimCombo(aimDirX: number | null, aimDirZ: number | null): boolean {
+    if (!this.isWingComboWindowActive()) return false;
+
+    if (this.spacePressing) {
+      this.spaceConsumedByCombo = true;
+      this.spaceHeld = false;
+    }
+    if (this.touchSlamPressing) {
+      this.touchSlamConsumedByCombo = true;
+      this.touchSlamHeld = false;
+    }
+    this.input.slamHeld = false;
+    this.input.slamReleased = false;
+    this.input.slamBuffered = 0;
+    this.sound.stopSlamCharge();
+
+    this.input.aimDirX = aimDirX;
+    this.input.aimDirZ = aimDirZ;
+    this.input.wingDashBuffered = INPUT_BUFFER_WINDOW;
+    return true;
   }
 
   /**
@@ -559,7 +875,7 @@ export class SmokeBeastEngine {
 
     if (skill === 'slash') {
       this.input.slashBuffered = INPUT_BUFFER_WINDOW;
-    } else {
+    } else if (!this.tryTriggerWingSkimCombo(this.input.aimDirX, this.input.aimDirZ)) {
       this.input.dashBuffered = INPUT_BUFFER_WINDOW;
     }
   }
@@ -589,24 +905,35 @@ export class SmokeBeastEngine {
         (this.beastState.slamStage === 2
           ? this.beastState.actionTimer >= BEAST_SLAM_STAGE2_CANCEL_TIME
           : this.beastState.actionTimer >= this.beastState.actionDuration * 0.55);
+      const wingSkidCancelReady =
+        this.beastState.action === 'wing_skid' &&
+        this.beastState.actionTimer >= BEAST_WING_SKID_CANCEL_TIME;
       const canStartSlam =
         this.beastState.cooldowns.slam <= 0 &&
         (this.beastState.action === 'idle' ||
           this.beastState.action === 'walk' ||
           this.beastState.action === 'run' ||
-          recoverCancelReady);
+          recoverCancelReady ||
+          wingSkidCancelReady);
       if (canStartSlam) {
         this.touchSlamPressing = true;
         this.touchSlamHoldTime = 0;
         this.touchSlamHeld = false;
+        this.touchSlamConsumedByCombo = false;
         this.touchSlamAimX = 0;
         this.touchSlamAimY = 0;
       }
     } else if (this.touchSlamPressing) {
+      const wasConsumed = this.touchSlamConsumedByCombo;
       const wasCharging = this.touchSlamHeld;
       this.touchSlamPressing = false;
       this.touchSlamHoldTime = 0;
       this.touchSlamHeld = false;
+      this.touchSlamConsumedByCombo = false;
+      if (wasConsumed) {
+        // Ignore release after Wing Skim combo cancel (never fire accidental Meteor Slam!)
+        return;
+      }
       if (!wasCharging) {
         // Quick tap (< 0.25s) -> Stage 1 Dark Smoke Slam immediately!
         this.input.slamBuffered = INPUT_BUFFER_WINDOW;
@@ -689,25 +1016,42 @@ export class SmokeBeastEngine {
           (this.beastState.slamStage === 2
             ? this.beastState.actionTimer >= BEAST_SLAM_STAGE2_CANCEL_TIME
             : this.beastState.actionTimer >= this.beastState.actionDuration * 0.55);
+        const wingSkidCancelReady =
+          this.beastState.action === 'wing_skid' &&
+          this.beastState.actionTimer >= BEAST_WING_SKID_CANCEL_TIME;
         const canStartSlam =
           this.beastState.cooldowns.slam <= 0 &&
           (this.beastState.action === 'idle' ||
             this.beastState.action === 'walk' ||
             this.beastState.action === 'run' ||
-            recoverCancelReady);
+            recoverCancelReady ||
+            wingSkidCancelReady);
         if (canStartSlam) {
           this.spacePressing = true;
           this.spaceHoldTime = 0;
           this.spaceHeld = false;
+          this.spaceConsumedByCombo = false;
         }
       } else if (code === 'KeyE') {
         this.input.aimDirX = null;
         this.input.aimDirZ = null;
         this.input.slashBuffered = INPUT_BUFFER_WINDOW;
       } else if (code === 'KeyK') {
-        this.input.aimDirX = null;
-        this.input.aimDirZ = null;
-        this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+        let aimX: number | null = null;
+        let aimZ: number | null = null;
+        if (this.hasCursorWorld) {
+          const dx = this.cursorWorldX - this.beastState.x;
+          const dz = this.cursorWorldZ - this.beastState.z;
+          if (Math.hypot(dx, dz) > 0.3) {
+            aimX = dx;
+            aimZ = dz;
+          }
+        }
+        if (!this.tryTriggerWingSkimCombo(aimX, aimZ)) {
+          this.input.aimDirX = null;
+          this.input.aimDirZ = null;
+          this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+        }
       }
     }
   };
@@ -723,10 +1067,16 @@ export class SmokeBeastEngine {
       this.input.sprint = false;
     }
     if (code === 'Space' && this.spacePressing) {
+      const wasConsumed = this.spaceConsumedByCombo;
       const wasCharging = this.spaceHeld;
       this.spacePressing = false;
       this.spaceHoldTime = 0;
       this.spaceHeld = false;
+      this.spaceConsumedByCombo = false;
+      if (wasConsumed) {
+        // CRITICAL Anti-Accidental Slam guard: ignore SPACE release after triggering Wing Skim combo!
+        return;
+      }
       if (!wasCharging) {
         // Quick Tap (< 0.25s) -> Stage 1 Dark Smoke Slam immediately!
         this.input.slamBuffered = INPUT_BUFFER_WINDOW;
@@ -773,16 +1123,22 @@ export class SmokeBeastEngine {
       this.lmbHoldTime = 0;
       this.lmbHeld = false;
     } else {
-      // Right Click aims & triggers Comet Dash toward cursor
+      // Right Click aims & triggers Wing Skim Stage 2 (if holding SPACE) or normal Comet Dash Stage 1!
+      let aimX: number | null = null;
+      let aimZ: number | null = null;
       if (hit) {
         const dx = this.cursorWorldX - this.beastState.x;
         const dz = this.cursorWorldZ - this.beastState.z;
         if (Math.hypot(dx, dz) > 0.3) {
-          this.input.aimDirX = dx;
-          this.input.aimDirZ = dz;
+          aimX = dx;
+          aimZ = dz;
         }
       }
-      this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+      if (!this.tryTriggerWingSkimCombo(aimX, aimZ)) {
+        this.input.aimDirX = aimX;
+        this.input.aimDirZ = aimZ;
+        this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+      }
     }
   };
 
@@ -830,11 +1186,18 @@ export class SmokeBeastEngine {
     this.sound.unlock();
     this.clearHeldInputs();
     this.phase = 'playing';
+    this.renderer.shadowMap.autoUpdate = true;
+    this.renderer.shadowMap.needsUpdate = true;
     this.emitHud();
   }
 
   public setPhase(next: GamePhase): void {
     this.phase = next;
+    // Freeze shadow-map re-renders while paused to eliminate unnecessary 2K/4K depth passes behind modals
+    this.renderer.shadowMap.autoUpdate = next !== 'paused';
+    if (next !== 'paused' && this.renderer.shadowMap.enabled) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     this.clearHeldInputs();
     this.emitHud();
   }
@@ -849,7 +1212,9 @@ export class SmokeBeastEngine {
       this.input.aimDirZ = null;
       this.input.slashBuffered = INPUT_BUFFER_WINDOW;
     } else if (skill === 'dash') {
-      this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+      if (!this.tryTriggerWingSkimCombo(null, null)) {
+        this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+      }
     } else if (skill === 'bite') {
       this.input.biteBuffered = INPUT_BUFFER_WINDOW;
     } else if (skill === 'breath') {
@@ -866,6 +1231,8 @@ export class SmokeBeastEngine {
     this.farm.reset();
     this.vfx.reset();
     this.meteorForm.reset();
+    this.wingForm.reset();
+    this.farm.setGrassPartingRadius(2.45);
     this.beastState = createInitialBeastState();
     this.beastRig.resetGait(this.beastState);
     this.destruction = createInitialDestructionStats(this.farm.getTotalBuildingCount());
@@ -875,6 +1242,10 @@ export class SmokeBeastEngine {
     this.stompCamDip = 0;
     this.stompCamVel = 0;
     this.breathBurnFront = 1.2;
+    this.craterLightPower = 0;
+    this.craterLightAge = 0;
+    this.fireLightA.intensity = 0;
+    this.fireLightB.intensity = 0;
     this.camZoomFactor = 1.0;
     this.camera.zoom = 1.0;
     this.camera.updateProjectionMatrix();
@@ -969,10 +1340,79 @@ export class SmokeBeastEngine {
           0.95,
           0.95,
         );
+        this.triggerCraterFireLight(ev.x, ev.z, ev.tier === 3 ? 6.8 : 4.6, 2.8);
         this.beastState.trauma = Math.min(1, this.beastState.trauma + (ev.tier === 3 ? 0.82 : 0.55));
         this.bumpCombo(ev.tier === 3 ? 8 : 4);
       },
     };
+  }
+
+  private triggerCraterFireLight(x: number, z: number, power: number, duration: number): void {
+    this.craterLightX = x;
+    this.craterLightZ = z;
+    this.craterLightPower = Math.max(this.craterLightPower * 0.5, power);
+    this.craterLightAge = 0;
+    this.craterLightDuration = duration;
+  }
+
+  private updateDynamicFireLights(dt: number, meteorTel: ReturnType<SmokeMeteorForm['getFlightTelemetry']>): void {
+    if (!this.graphicsSettings.dynamicLights) {
+      this.fireLightA.intensity = 0;
+      this.fireLightB.intensity = 0;
+      return;
+    }
+
+    const flickerA = 0.88 + 0.12 * Math.sin(this.elapsed * 34.0) * Math.cos(this.elapsed * 19.3);
+    const flickerB = 0.9 + 0.1 * Math.sin(this.elapsed * 14.5 + 1.3);
+
+    // Pooled Light A: Black Flame Breath mouth glow OR Meteor Slam Stage 2 airborne/apex blaze
+    let targetA = 0;
+    if (this.beastState.action === 'breath_fire') {
+      const p = Math.min(
+        1,
+        this.beastState.actionTimer / Math.max(0.01, this.beastState.actionDuration),
+      );
+      const env = p > 0.78 ? Math.max(0, 1 - (p - 0.78) / 0.22) : 1;
+      const reach = Math.min(3.5, this.breathBurnFront * 0.35);
+      this.fireLightA.position.set(
+        _mouthPos.x + this.beastState.breathDirX * reach,
+        Math.max(1.5, _mouthPos.y - 0.4),
+        _mouthPos.z + this.beastState.breathDirZ * reach,
+      );
+      targetA = (4.8 + this.beastState.breathPower * 3.4) * env * flickerA;
+    } else if (this.beastState.action === 'breath_charge') {
+      this.fireLightA.position.set(_mouthPos.x, _mouthPos.y + 0.2, _mouthPos.z);
+      targetA = (0.6 + this.beastState.breathCharge * 2.4) * flickerA;
+    } else if (meteorTel.active && meteorTel.stage2) {
+      this.fireLightA.position.set(_meteorCorePos.x, Math.max(1.6, _meteorCorePos.y), _meteorCorePos.z);
+      targetA = (meteorTel.apex ? 8.6 : meteorTel.diving ? 7.4 : meteorTel.melt ? 3.8 : 4.6) * flickerA;
+    } else if (this.beastState.action === 'wing_dash') {
+      this.fireLightA.position.set(this.beastState.x, Math.max(1.6, this.beastState.y + 0.6), this.beastState.z);
+      targetA = 7.4 * flickerA;
+    } else if (this.beastState.action === 'wing_skid') {
+      this.fireLightA.position.set(this.beastState.x, 1.5, this.beastState.z);
+      targetA = 4.2 * flickerA;
+    } else if (this.beastState.action === 'leap_charge') {
+      this.fireLightA.position.set(this.beastState.x, 1.4, this.beastState.z);
+      targetA = (0.8 + this.beastState.slamCharge * 3.0) * flickerA;
+    }
+    this.fireLightA.intensity += (targetA - this.fireLightA.intensity) * (1 - Math.exp(-18 * dt));
+
+    // Pooled Light B: Impact flash & cooling molten crater pulse
+    if (this.craterLightPower > 0.02) {
+      this.craterLightAge += dt;
+      const lifeT = this.craterLightAge / Math.max(0.1, this.craterLightDuration);
+      if (lifeT >= 1) {
+        this.craterLightPower = 0;
+        this.fireLightB.intensity = 0;
+      } else {
+        const decay = Math.pow(1 - lifeT, 1.65);
+        this.fireLightB.position.set(this.craterLightX, 1.85, this.craterLightZ);
+        this.fireLightB.intensity = this.craterLightPower * decay * flickerB;
+      }
+    } else {
+      this.fireLightB.intensity = 0;
+    }
   }
 
   private applyCameraTransform(shakeX: number, shakeY: number): void {
@@ -983,9 +1423,34 @@ export class SmokeBeastEngine {
     );
     this.camera.lookAt(this.camTargetX + shakeX * 0.35, 0, this.camTargetZ - shakeX * 0.25);
 
-    // Keep tight directional shadow frustum centered near the beast
-    this.dirLight.position.set(this.camTargetX + 26, 44, this.camTargetZ + 18);
-    this.dirLight.target.position.set(this.camTargetX, 0, this.camTargetZ);
+    // Tight camera-following directional shadow frustum with exact light-space texel snapping
+    // (eliminates swimming / shimmering / crawling shadow edges when moving the camera!)
+    const shadowHalf = BASE_SHADOW_HALF_EXTENT * Math.max(1.0, this.camZoomFactor * 0.96);
+    if (Math.abs(shadowHalf - this.lastShadowHalfSize) > 0.15) {
+      this.lastShadowHalfSize = shadowHalf;
+      this.dirLight.shadow.camera.left = -shadowHalf;
+      this.dirLight.shadow.camera.right = shadowHalf;
+      this.dirLight.shadow.camera.top = shadowHalf;
+      this.dirLight.shadow.camera.bottom = -shadowHalf;
+      this.dirLight.shadow.camera.updateProjectionMatrix();
+    }
+
+    const mapSize = Math.max(256, this.dirLight.shadow.mapSize.width || 1024);
+    const texelSize = (this.lastShadowHalfSize * 2) / mapSize;
+    _shadowCenter.set(this.camTargetX, 0, this.camTargetZ);
+    const u = Math.round(_shadowCenter.dot(SUN_RIGHT) / texelSize) * texelSize;
+    const v = Math.round(_shadowCenter.dot(SUN_UP) / texelSize) * texelSize;
+    const w = _shadowCenter.dot(SUN_DIR);
+
+    _shadowSnapped
+      .copy(SUN_RIGHT)
+      .multiplyScalar(u)
+      .addScaledVector(SUN_UP, v)
+      .addScaledVector(SUN_DIR, w);
+
+    this.dirLight.target.position.copy(_shadowSnapped);
+    this.dirLight.position.copy(_shadowSnapped).add(SUN_OFFSET);
+    this.dirLight.target.updateMatrixWorld();
   }
 
   private pollGamepad(): void {
@@ -1067,7 +1532,9 @@ export class SmokeBeastEngine {
     }
     if (gp.dash) {
       applyAim();
-      this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+      if (!this.tryTriggerWingSkimCombo(this.input.aimDirX, this.input.aimDirZ)) {
+        this.input.dashBuffered = INPUT_BUFFER_WINDOW;
+      }
     }
 
     // Xbox R3 hold charges Black Flame Breath; release fires
@@ -1107,7 +1574,7 @@ export class SmokeBeastEngine {
       if (this.comboTimer === 0) this.combo = 0;
     }
 
-    const hitCallbacks = this.makeHitCallbacks();
+    const hitCallbacks = this.hitCallbacks;
 
     if (this.phase === 'playing') {
       // Promote LMB hold >= 0.20s into Black Flame Breath Charge seamlessly
@@ -1129,7 +1596,7 @@ export class SmokeBeastEngine {
       }
 
       // Promote Space / Touch SLAM hold >= 0.25s into Meteor Charge State seamlessly
-      if (this.spacePressing && !this.spaceHeld) {
+      if (this.spacePressing && !this.spaceHeld && !this.spaceConsumedByCombo) {
         this.spaceHoldTime += dt;
         if (this.spaceHoldTime >= BEAST_SLAM_HOLD_THRESHOLD) {
           this.spaceHeld = true;
@@ -1137,13 +1604,20 @@ export class SmokeBeastEngine {
           this.input.slamReleased = false;
         }
       }
-      if (this.touchSlamPressing && !this.touchSlamHeld) {
+      if (this.touchSlamPressing && !this.touchSlamHeld && !this.touchSlamConsumedByCombo) {
         this.touchSlamHoldTime += dt;
         if (this.touchSlamHoldTime >= BEAST_SLAM_HOLD_THRESHOLD) {
           this.touchSlamHeld = true;
           this.input.slamHeld = true;
           this.input.slamReleased = false;
         }
+      }
+
+      // Immediately cue HUD when Wing Skim combo window opens (>= 0.12s hold!) or closes
+      const curWingCombo = this.isWingComboWindowActive();
+      if (curWingCombo !== this.prevWingComboReady) {
+        this.prevWingComboReady = curWingCombo;
+        this.emitHud();
       }
 
       // Keep cursor / Android drag-pad aiming synced for Bite, Black Flame sweep, & Meteor Charge ground reticle
@@ -1295,12 +1769,14 @@ export class SmokeBeastEngine {
           // Stage 2 Wave 1 — Blazing Core Starburst (radius 1.15x Stage 1, 5+ dmg instant demolition!)
           this.sound.playStage2ImpactWave1();
           this.vfx.spawnMeteorCrater(x, z, 2);
+          this.triggerCraterFireLight(x, z, 11.2, 4.8);
           this.farm.burnMask.stampBurn(x, z, 7.2, 1.0, 1.0);
           this.farm.applyDestructionArea(x, z, 6.2 * 1.15, 0, 0, this.destruction, hitCallbacks, 5, 0);
         } else {
           // Stage 1 — Crisp Dark Smoke Slam (radius 6.2, 3 dmg = instant Tier 2 demolition!)
           this.sound.playMeteorSlam();
           this.vfx.spawnMeteorCrater(x, z, 1);
+          this.triggerCraterFireLight(x, z, 5.4, 2.2);
           this.farm.burnMask.stampBurn(x, z, 5.5, 0.65, 0.9);
           this.farm.applyDestructionArea(x, z, 6.2, 0, 0, this.destruction, hitCallbacks, 3, 0);
         }
@@ -1326,6 +1802,7 @@ export class SmokeBeastEngine {
         this.rumble('slam');
         this.meteorForm.onSlamAftershock(x, z);
         this.vfx.spawnMeteorAftershock(x, z);
+        this.triggerCraterFireLight(x, z, 11.8, 5.0);
         this.farm.burnMask.stampBurn(x, z, 10.6, 0.85, 0.85);
         this.farm.applyDestructionArea(x, z, 6.2 * 1.7, 0, 0, this.destruction, hitCallbacks, 5, 0);
       }
@@ -1366,6 +1843,88 @@ export class SmokeBeastEngine {
       if (events.dashStarted) {
         this.sound.playCometDash();
         this.rumble('dash');
+      }
+
+      if (events.wingDashStarted) {
+        const { x, z, dirX, dirZ } = events.wingDashStarted;
+        this.sound.stopSlamCharge();
+        this.sound.playWingUnfurlLaunch();
+        this.rumble('dash');
+        this.wingForm.onWingDashStart(this.beastState);
+        this.vfx.spawnWingUnfurlBurst(x, z, dirX, dirZ);
+        this.farm.burnMask.stampBurn(x, z, 2.8, 0.9, 0.85);
+        this.emitHud();
+      }
+
+      if (events.wingSkimPulse) {
+        const { x, z, dirX, dirZ } = events.wingSkimPulse;
+        const perpX = -dirZ;
+        const perpZ = dirX;
+        // Wide blazing grass scorch swath across the sweeping 7.0u wingspan (progressive along flight!)
+        this.farm.burnMask.addBurnBrush(x, z, 3.4, 0.95, 0.9, 1.0, 0.96);
+        this.farm.burnMask.addBurnBrush(x + perpX * 1.9, z + perpZ * 1.9, 2.0, 0.78, 0.74, 1.0, 0.94);
+        this.farm.burnMask.addBurnBrush(x - perpX * 1.9, z - perpZ * 1.9, 2.0, 0.78, 0.74, 1.0, 0.94);
+
+        this.vfx.spawnWingSkimWake(x, z, dirX, dirZ);
+
+        const swath = this.farm.applyWingSkimSwath(
+          x,
+          z,
+          dirX,
+          dirZ,
+          BEAST_WING_HALF_WIDTH,
+          this.destruction,
+          this.wingHitCallbacks,
+        );
+
+        // Tier 1 prop/pole/fence smoky blast pulse (throttled cleanly in VFX + Audio!)
+        if (swath.tier1BlastPoints.length > 0 && swath.structureBlastPoints.length === 0) {
+          const pt = swath.tier1BlastPoints[0];
+          this.vfx.spawnWingImpactExplosion(pt.x, pt.z, 1, dirX, dirZ);
+          this.sound.playWingSmashBlast(1);
+        }
+
+        // Tier 2 / Tier 3 building smash: massive billowing dark-smoke detonation + micro hit-stop + boom!
+        for (const sHit of swath.structureBlastPoints) {
+          this.vfx.spawnWingImpactExplosion(sHit.x, sHit.z, sHit.tier, dirX, dirZ);
+          this.sound.playWingSmashBlast(sHit.tier);
+          applyWingStructureHitPunch(this.beastState, sHit.tier);
+          this.rumble('slam');
+          this.triggerCraterFireLight(sHit.x, sHit.z, sHit.tier === 3 ? 9.5 : 7.8, 2.8);
+        }
+
+        if (swath.blockedByTier3) {
+          // Massive Tier 3 landmark survived the wing slam -> dramatic wing-scrape braking stop!
+          triggerWingSkidStop(this.beastState);
+          const resolved = resolveBeastBuildingCollisions(
+            this.beastState.x,
+            this.beastState.z,
+            BEAST_COLLISION_RADIUS + 0.3,
+            this.farm.buildings,
+          );
+          if (resolved.hitId !== null) {
+            const clamped = clampWorldPos(resolved.x, resolved.z);
+            this.beastState.x = clamped.x;
+            this.beastState.z = clamped.z;
+          }
+          this.wingForm.onWingSkidStart();
+          this.sound.playWingBrakingSkid(true);
+          this.rumble('slam');
+          this.vfx.spawnWingBrakingSkidFan(this.beastState.x, this.beastState.z, dirX, dirZ, true);
+          this.triggerCraterFireLight(this.beastState.x, this.beastState.z, 8.5, 2.4);
+          this.emitHud();
+        }
+      }
+
+      if (events.wingSkidStarted) {
+        const { x, z, dirX, dirZ, blocked } = events.wingSkidStarted;
+        this.wingForm.onWingSkidStart();
+        this.sound.playWingBrakingSkid(blocked);
+        this.rumble('step_run');
+        this.vfx.spawnWingBrakingSkidFan(x, z, dirX, dirZ, blocked);
+        this.farm.burnMask.stampBurn(x + dirX * 1.4, z + dirZ * 1.4, 3.6, 0.9, 0.85);
+        this.triggerCraterFireLight(x + dirX * 1.2, z + dirZ * 1.2, 6.5, 2.0);
+        this.emitHud();
       }
 
       if (events.dashTrenchPoint) {
@@ -1415,9 +1974,16 @@ export class SmokeBeastEngine {
     });
     this.beastRig.root.updateMatrixWorld(true);
     this.meteorForm.update(this.beastState, this.elapsed, dt);
+    this.wingForm.update(this.beastState, this.elapsed, dt);
     const meteorTel = this.meteorForm.getFlightTelemetry(_meteorCorePos, _meteorVelDir);
+    const wingTel = this.wingForm.getTelemetry(this.beastState, _wingCorePos, _wingTipL, _wingTipR);
     const hasCol = this.meteorForm.getDissolvingColumnSegment(_meteorColBottom, _meteorColTop);
-    this.vfx.syncBeastAura(this.beastState, this.beastRig, dt, meteorTel.active ? _meteorCorePos : null);
+    const activeFlightCore = meteorTel.active
+      ? _meteorCorePos
+      : wingTel.active
+        ? _wingCorePos
+        : null;
+    this.vfx.syncBeastAura(this.beastState, this.beastRig, dt, activeFlightCore);
     this.vfx.syncMeteorChargeVfx(this.beastState, dt);
     this.vfx.syncMeteorFlightVfx(
       meteorTel,
@@ -1427,6 +1993,7 @@ export class SmokeBeastEngine {
       hasCol ? _meteorColTop : null,
       dt,
     );
+    this.vfx.syncWingSkimVfx(wingTel, _wingCorePos, _wingTipL, _wingTipR);
 
     // Sync Black Flame Breath VFX (mouth orb, torrent mesh, stream/sparks, sequential rolling scorching wake)
     if (!this.beastRig.getMouthWorldPosition(_mouthPos)) {
@@ -1455,6 +2022,7 @@ export class SmokeBeastEngine {
     }
 
     this.vfx.syncBlackFlame(this.beastState, _mouthPos, dt, this.breathBurnFront);
+    this.updateDynamicFireLights(dt, meteorTel);
 
     // Sweeping Black Flame cone destruction hitbox & sequential rolling brush burn while firing
     if (isFiringBreath) {
@@ -1465,21 +2033,6 @@ export class SmokeBeastEngine {
       const dirZ = this.beastState.breathDirZ;
       const perpX = -dirZ;
       const perpZ = dirX;
-      const breathHitCallbacks = {
-        ...hitCallbacks,
-        onPoleSnap: (px: number, py: number, pz: number) => {
-          hitCallbacks.onPoleSnap(px, py, pz);
-          this.vfx.spawnBlackFlameBurnBurst(px, pz, dirX, dirZ);
-        },
-        onWoodBreak: (wx: number, wz: number, color: number) => {
-          hitCallbacks.onWoodBreak(wx, wz, color);
-          this.vfx.spawnBlackFlameBurnBurst(wx, wz, dirX, dirZ);
-        },
-        onCropFlatten: (cx: number, cz: number) => {
-          hitCallbacks.onCropFlatten(cx, cz);
-          this.vfx.spawnBlackFlameCropChar(cx, cz, dirX, dirZ);
-        },
-      };
       this.farm.applyDestructionCone(
         _mouthPos.x,
         _mouthPos.z,
@@ -1488,7 +2041,7 @@ export class SmokeBeastEngine {
         beamLen,
         halfAngle,
         this.destruction,
-        breathHitCallbacks,
+        this.breathHitCallbacks,
         1,
         power >= 0.85 ? 0.24 : 0.32,
       );
@@ -1543,10 +2096,12 @@ export class SmokeBeastEngine {
     const auraIntensity =
       this.beastState.action === 'breath_fire' ||
       this.beastState.action === 'dash' ||
+      this.beastState.action === 'wing_dash' ||
       this.beastState.action === 'leap_up' ||
       this.beastState.action === 'leap_slam'
         ? 0.28
         : this.beastState.action === 'run' ||
+            this.beastState.action === 'wing_skid' ||
             this.beastState.action === 'breath_charge' ||
             this.beastState.action === 'leap_charge'
           ? 0.21
@@ -1554,6 +2109,11 @@ export class SmokeBeastEngine {
             ? 0.15
             : 0.09;
     this.sound.updateSmokeAura(this.phase === 'playing', auraIntensity);
+
+    // Expand GPU grass parting radius across the sweeping wingspan during Shadow-Wing Skim!
+    const isWingSkimming = this.beastState.action === 'wing_dash';
+    this.farm.setGrassPartingRadius(isWingSkimming ? 4.25 : 2.45);
+    const grassPartY = isWingSkimming ? 0.2 : this.beastState.y;
 
     this.farm.update(
       dt,
@@ -1581,7 +2141,7 @@ export class SmokeBeastEngine {
         this.beastState.trauma = Math.min(1, this.beastState.trauma + 0.45);
       },
       this.beastState.x,
-      this.beastState.y,
+      grassPartY,
       this.beastState.z,
       (gx, gz) => {
         this.vfx.emitGrassIgniteWisp(gx, gz);
@@ -1615,6 +2175,10 @@ export class SmokeBeastEngine {
       this.beastState.action === 'leap_up' || this.beastState.action === 'leap_slam';
     if (isAirborneMeteor) {
       targetZoomFactor = this.beastState.slamStage === 2 ? 1.21 : 1.1;
+    } else if (this.beastState.action === 'wing_dash') {
+      targetZoomFactor = 1.16;
+    } else if (this.beastState.action === 'wing_skid') {
+      targetZoomFactor = 1.07;
     } else if (this.beastState.action === 'leap_charge') {
       targetZoomFactor = 1.0 + this.beastState.slamCharge * 0.09;
     } else if (
@@ -1654,13 +2218,14 @@ export class SmokeBeastEngine {
   }
 
   private renderScene(): void {
-    // Pass 1: Render 3D farm + Smoke Beast into crisp low-res WebGLRenderTarget (NearestFilter)
-    this.renderer.setRenderTarget(this.renderTarget);
-    this.renderer.render(this.scene, this.camera);
-
-    // Pass 2: Blit low-res target sharply to screen canvas with tone mapping & sRGB encoding
-    this.renderer.setRenderTarget(null);
-    this.renderer.render(this.blitScene, this.blitCamera);
+    if (this.bloomPass.enabled) {
+      // Selective HDR Bloom pipeline: RenderPass (HalfFloat) -> capped-res UnrealBloomPass -> OutputPass (ACES + sRGB)
+      this.composer.render();
+    } else {
+      // Zero-overhead direct pixel-art render when Bloom is Off (skips 64-bit HalfFloat RT & blit for max mobile FPS!)
+      this.renderer.setRenderTarget(null);
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 
   private afterDraw(cb: () => void): void {
@@ -1693,6 +2258,20 @@ export class SmokeBeastEngine {
     const rawDt = (now - this.lastTime) / 1000;
     this.lastTime = now;
 
+    // Rolling smoothed FPS tracker (~3 Hz updates, zero overhead)
+    if (rawDt > 0 && rawDt < 0.5) {
+      this.fpsFrames++;
+      this.fpsAccum += rawDt;
+      if (this.fpsAccum >= 0.35) {
+        this.currentFps = Math.round(this.fpsFrames / this.fpsAccum);
+        this.fpsFrames = 0;
+        this.fpsAccum = 0;
+        if (this.phase === 'paused') {
+          this.emitHud();
+        }
+      }
+    }
+
     this.stepFrame(rawDt);
     this.renderScene();
 
@@ -1720,6 +2299,9 @@ export class SmokeBeastEngine {
       slamCharge: this.beastState.slamCharge,
       slamCharging: this.beastState.action === 'leap_charge',
       slamStage: this.beastState.slamStage,
+      wingComboReady: this.isWingComboWindowActive(),
+      dashStage: this.beastState.dashStage,
+      fps: this.currentFps,
     });
   }
 
@@ -1749,9 +2331,15 @@ export class SmokeBeastEngine {
     this.farm.dispose();
     this.beastRig.dispose();
     this.meteorForm.dispose();
+    this.wingForm.dispose();
     this.vfx.dispose();
     this.sound.dispose();
-    this.renderTarget.dispose();
+    this.dirLight.shadow.map?.dispose();
+    this.dirLight.shadow.mapPass?.dispose();
+    this.bloomPass.dispose();
+    this.outputPass.dispose();
+    this.renderPass.dispose();
+    this.composer.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement === this.container) {
       this.container.removeChild(this.renderer.domElement);

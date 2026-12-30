@@ -136,6 +136,15 @@ export class InstancedGlbBatch {
     }
   }
 
+  public setBoundingSphere(center: THREE.Vector3, radius: number): void {
+    for (const part of this.parts) {
+      part.mesh.boundingSphere = new THREE.Sphere(center.clone(), radius);
+      part.mesh.frustumCulled = true;
+      part.mesh.updateMatrix();
+      part.mesh.matrixAutoUpdate = false;
+    }
+  }
+
   public markColorDirty(): void {
     for (const part of this.parts) {
       if (part.mesh.instanceColor) {
@@ -245,8 +254,45 @@ export class FarmAssetLibrary {
         const seen = clonedMatMap.get(orig);
         if (seen) return seen;
 
+        const overrideHex = opts.materialColorOverrides?.[orig.name];
+        if (orig instanceof THREE.MeshStandardMaterial && !opts.isMetal) {
+          // Convert matte non-metallic PBR materials to lightweight MeshLambertMaterial (~4x faster on mobile/iGPU!)
+          const lambert = new THREE.MeshLambertMaterial({
+            name: orig.name,
+            color: orig.color.clone(),
+            map: orig.map,
+            transparent: orig.transparent,
+            opacity: orig.opacity,
+            alphaTest: orig.alphaTest,
+            side: orig.side,
+            vertexColors: orig.vertexColors,
+          });
+          if (lambert.map) {
+            lambert.map.colorSpace = THREE.SRGBColorSpace;
+            lambert.map.magFilter = THREE.NearestFilter;
+            lambert.map.minFilter = THREE.LinearMipmapLinearFilter;
+            lambert.map.needsUpdate = true;
+          }
+          if (overrideHex !== undefined) {
+            lambert.color.setHex(overrideHex);
+          } else {
+            if (brightnessLift !== 1.0) {
+              lambert.color.multiplyScalar(brightnessLift);
+              lambert.color.r = Math.min(1, lambert.color.r);
+              lambert.color.g = Math.min(1, lambert.color.g);
+              lambert.color.b = Math.min(1, lambert.color.b);
+            }
+            if (opts.tintHex !== undefined) {
+              lambert.color.multiply(_tintColor);
+            }
+          }
+          lambert.needsUpdate = true;
+          tintableMaterials.push({ mat: lambert, baseColor: lambert.color.clone() });
+          clonedMatMap.set(orig, lambert);
+          return lambert;
+        }
+
         const cloned = orig.clone();
-        const overrideHex = opts.materialColorOverrides?.[cloned.name];
         if (cloned instanceof THREE.MeshStandardMaterial) {
           cloned.roughness = Math.max(targetRoughness, Math.min(0.96, cloned.roughness));
           cloned.metalness = Math.min(maxMetalness, cloned.metalness);

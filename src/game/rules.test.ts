@@ -2,6 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WorldBurnMask } from './burnMask';
 import {
+  applyPresetToSettings,
+  getDefaultGraphicsSettings,
+  GRASS_DENSITY_FACTORS,
+  patchGraphicsSettings,
+  SHADOW_MAP_SIZES,
+} from './graphicsSettings';
+import {
+  applyWingStructureHitPunch,
   circleIntersectsCollider,
   circleOverlap,
   clampWorldPos,
@@ -10,10 +18,12 @@ import {
   createInitialDestructionStats,
   findSpansToSnap,
   pointInBreathCone,
+  pointInWingSwath,
   registerDestruction,
   resolveBeastBuildingCollisions,
   screenInputToIsoWorld,
   stepBeastSimulation,
+  triggerWingSkidStop,
 } from './rules';
 import {
   BEAST_BITE_DURATION,
@@ -36,6 +46,11 @@ import {
   BEAST_SLAM_STAGE2_COOLDOWN,
   BEAST_SLASH_DURATION,
   BEAST_WALK_SPEED,
+  BEAST_WING_DASH_COOLDOWN,
+  BEAST_WING_DASH_DURATION,
+  BEAST_WING_HALF_WIDTH,
+  BEAST_WING_SKID_CANCEL_TIME,
+  BEAST_WING_SKID_DURATION,
   INPUT_BUFFER_WINDOW,
   SKILL_COOLDOWNS,
   StructureCollider,
@@ -596,4 +611,133 @@ test('WorldBurnMask stamps radial/cone burns, spreads strictly bounded embers, s
   assert.ok(mask.sampleAt(0, 0).fuel > 0.9, 'reset must preserve baked grass fuel channel');
   assert.equal(mask.sampleAt(6, 0).fuel, 0, 'reset must preserve zero-fuel road mask');
   mask.dispose();
+});
+
+test('GraphicsSettings presets, custom overrides, shadow sizes, and grass density factors stay consistent', () => {
+  const def = getDefaultGraphicsSettings();
+  assert.equal(def.preset, 'high', 'desktop/non-DOM default should resolve to high preset');
+  assert.equal(SHADOW_MAP_SIZES[def.shadowQuality], 2048);
+  assert.equal(GRASS_DENSITY_FACTORS[def.grassDensity], 1.0);
+
+  const low = applyPresetToSettings({ ...def, showFps: true }, 'low');
+  assert.equal(low.preset, 'low');
+  assert.equal(low.bloom, 'off');
+  assert.equal(low.dynamicLights, false);
+  assert.equal(low.renderScale, 50);
+  assert.equal(low.showFps, true, 'applying a preset must preserve showFps preference');
+
+  const custom = patchGraphicsSettings(low, { bloom: 'high' });
+  assert.equal(custom.preset, 'custom', 'modifying an individual option should mark preset as custom');
+  assert.equal(custom.bloom, 'high');
+
+  const backToUltra = applyPresetToSettings(custom, 'ultra');
+  assert.equal(backToUltra.preset, 'ultra');
+  assert.equal(SHADOW_MAP_SIZES[backToUltra.shadowQuality], 4096);
+  assert.equal(backToUltra.renderScale, 100);
+});
+
+test('Comet Dash Stage 2 (Wing Skim) cancels leap_charge without Meteor cooldown, ignores later SPACE release, covers ~22-26u, and early-cancels skid after 0.20s', () => {
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+
+  // 1. Start charging Meteor Slam (Hold SPACE)
+  input.slamHeld = true;
+  const chargeEv = stepBeastSimulation(state, input, 0.02);
+  assert.equal(chargeEv.slamChargeStarted, true);
+  assert.equal(state.action, 'leap_charge');
+  for (let i = 0; i < 12; i++) {
+    stepBeastSimulation(state, input, 0.02);
+  }
+  assert.ok(state.slamCharge > 0.2);
+
+  // 2. Press RMB / K while holding SPACE -> Meteor Charge Cancel Combo into Wing Skim!
+  input.aimDirX = 1;
+  input.aimDirZ = 0;
+  input.wingDashBuffered = INPUT_BUFFER_WINDOW;
+  const startX = state.x;
+  const startZ = state.z;
+  const comboEv = stepBeastSimulation(state, input, 0.02);
+  assert.ok(comboEv.wingDashStarted, 'should emit wingDashStarted event');
+  assert.equal(comboEv.leapStarted, false, 'must NOT trigger Meteor Slam launch');
+  assert.equal(state.action, 'wing_dash');
+  assert.equal(state.dashStage, 2);
+  assert.equal(state.slamCharge, 0, 'Meteor charge must reset cleanly');
+  assert.equal(state.cooldowns.slam, 0, 'must NOT consume Meteor Slam cooldown');
+  assert.ok(
+    Math.abs(state.cooldowns.dash - BEAST_WING_DASH_COOLDOWN) < 0.03,
+    `expected Stage 2 dash cooldown ~${BEAST_WING_DASH_COOLDOWN}s, got ${state.cooldowns.dash}`,
+  );
+
+  // 3. Releasing SPACE mid-flight must NOT accidentally trigger Meteor Slam
+  input.slamHeld = false;
+  input.slamReleased = true;
+  let skimPulses = 0;
+  let skidStarted = false;
+  let maxHoverY = 0;
+  for (let t = 0; t < BEAST_WING_DASH_DURATION + 0.08; t += 0.02) {
+    const ev = stepBeastSimulation(state, input, 0.02);
+    assert.equal(ev.leapStarted, false, 'releasing SPACE during wing_dash must never fire Meteor Slam');
+    if (ev.wingSkimPulse) skimPulses++;
+    if (state.action === 'wing_dash') maxHoverY = Math.max(maxHoverY, state.y);
+    if (ev.wingSkidStarted) {
+      skidStarted = true;
+      break;
+    }
+  }
+
+  const distTraveled = Math.hypot(state.x - startX, state.z - startZ);
+  assert.equal(skidStarted, true, 'wing_dash must transition cleanly into Phase 3 wing_skid');
+  assert.equal(state.action, 'wing_skid');
+  assert.ok(skimPulses >= 8, `expected continuous wingSkimPulse ticks, got ${skimPulses}`);
+  assert.ok(maxHoverY >= 1.0 && maxHoverY <= 1.4, `expected low-altitude skim height ~1.05-1.35, got ${maxHoverY.toFixed(2)}`);
+  assert.ok(
+    distTraveled >= 20 && distTraveled <= 27,
+    `expected ~22-26u horizontal skim distance, got ${distTraveled.toFixed(2)}`,
+  );
+
+  // 4. Phase 3 Braking Skid early-cancels smoothly into movement after 0.20s
+  assert.equal(BEAST_WING_SKID_CANCEL_TIME, 0.2);
+  assert.equal(BEAST_WING_SKID_DURATION, 0.34);
+  input.right = true;
+  for (let t = 0; t < 0.16; t += 0.02) {
+    stepBeastSimulation(state, input, 0.02);
+  }
+  assert.equal(state.action, 'wing_skid', 'must stay in braking skid before 0.20s cancel window');
+  for (let t = 0; t < 0.08; t += 0.02) {
+    stepBeastSimulation(state, input, 0.02);
+  }
+  assert.equal(state.action, 'walk', 'should early-cancel cleanly into walk once >= 0.20s');
+});
+
+test('Wide wingspan swath hitbox covers ~7.0u width with left/right fling sides and Tier 3 skid stop works', () => {
+  // Flight heading along +X (dirX=1, dirZ=0), perpendicular axis is (0, +1)
+  const centerHit = pointInWingSwath(0, 0, 1, 0, 1.5, 0, 0.5, BEAST_WING_HALF_WIDTH);
+  assert.equal(centerHit.hit, true);
+
+  const leftWingHit = pointInWingSwath(0, 0, 1, 0, 1.0, 3.2, 0.4, BEAST_WING_HALF_WIDTH);
+  assert.equal(leftWingHit.hit, true);
+  assert.equal(leftWingHit.perpSide, 1);
+
+  const rightWingHit = pointInWingSwath(0, 0, 1, 0, 1.0, -3.2, 0.4, BEAST_WING_HALF_WIDTH);
+  assert.equal(rightWingHit.hit, true);
+  assert.equal(rightWingHit.perpSide, -1);
+
+  const outsideWing = pointInWingSwath(0, 0, 1, 0, 1.0, 5.2, 0.4, BEAST_WING_HALF_WIDTH);
+  assert.equal(outsideWing.hit, false);
+
+  const behindTail = pointInWingSwath(0, 0, 1, 0, -4.0, 0, 0.4, BEAST_WING_HALF_WIDTH);
+  assert.equal(behindTail.hit, false);
+
+  // Tier 3 wing-scrape skid stop helper transitions cleanly with recoil
+  const blockedState = createInitialBeastState();
+  blockedState.action = 'wing_dash';
+  blockedState.y = 1.2;
+  assert.equal(applyWingStructureHitPunch(blockedState, 2), true);
+  assert.ok(blockedState.hitstop >= 0.025 && blockedState.hitstop <= 0.035);
+  assert.equal(applyWingStructureHitPunch(blockedState, 3), false, 'rapid second building smash must rate-limit hitstop');
+  triggerWingSkidStop(blockedState);
+  assert.equal(blockedState.action, 'wing_skid');
+  assert.equal(blockedState.y, 0);
+  assert.equal(blockedState.wingSkidBlocked, true);
+  assert.ok(blockedState.wingSkidSpeed < 0);
 });

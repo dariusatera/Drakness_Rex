@@ -188,6 +188,7 @@ export class SoundEngine {
     crackleGain: GainNode;
   } | null = null;
   private slamChargePulseVoices: ActiveVoice[] = [];
+  private wingJetVoices: ActiveVoice[] = [];
   private slamPulseStage = 0;
   private slamFullChimePlayed = false;
 
@@ -1211,6 +1212,229 @@ export class SoundEngine {
     });
   }
 
+  /**
+   * Comet Dash Stage 2 ("Blazing Shadow-Wing Skim") — Phase 1 Wing Unfurl Ignition:
+   * Sharp fiery SNAP-WHOOSH + high-energy winged predator shriek-rush + sweeping low-pass jet!
+   */
+  public playWingUnfurlLaunch(): void {
+    const ctx = this.ready();
+    if (!ctx) return;
+    this.stopWingSkimJet();
+    this.duckAmbient(0.75, 0.25);
+
+    // t=0.000s: Blazing fiery wing-snap ignition + sleek anime combo branch burst
+    this.playSample('kagutsuchi_fire_cut', {
+      gain: 0.72,
+      playbackRate: jitter(1.16, 0.04),
+      durationSec: 0.45,
+      fadeOutSec: 0.16,
+    });
+    this.playSample('aaa_dash_blink', {
+      gain: 0.78,
+      playbackRate: jitter(1.18, 0.04),
+    });
+    this.playSample('aaa_apex_flare', {
+      gain: 0.56,
+      playbackRate: jitter(1.12, 0.04),
+      durationSec: 0.42,
+      fadeOutSec: 0.16,
+    });
+
+    // t=0.018s: Guttural winged predator shriek-rush + punchy sub ignition kick
+    this.playSample('dash_roar', {
+      gain: 0.76,
+      playbackRate: jitter(1.16, 0.04),
+      delaySec: 0.018,
+      lowpassHz: 3400,
+    });
+    this.playSample('aaa_sub_boom', {
+      gain: 0.66,
+      playbackRate: jitter(1.15, 0.04),
+      delaySec: 0.016,
+      durationSec: 0.36,
+      fadeOutSec: 0.16,
+    });
+    this.playSample('kagutsuchi_blaze', {
+      gain: 0.58,
+      playbackRate: jitter(1.06, 0.04),
+      delaySec: 0.025,
+      durationSec: 0.55,
+      fadeOutSec: 0.2,
+    });
+
+    // Phase 2 Sweeping Low-Altitude Skim Jet with Doppler-style pitch glide (0.08s -> 0.62s)
+    const now = ctx.currentTime;
+    const jetWhoosh = this.playSample('dash_whoosh', {
+      gain: 0.84,
+      playbackRate: 1.24,
+      delaySec: 0.06,
+      durationSec: 0.64,
+      fadeOutSec: 0.22,
+    });
+    if (jetWhoosh) {
+      jetWhoosh.src.playbackRate.linearRampToValueAtTime(0.84, now + 0.66);
+      this.wingJetVoices.push(jetWhoosh);
+    }
+
+    const jetFlame = this.playSample('breath_flamethrower', {
+      gain: 0.54,
+      playbackRate: 1.18,
+      delaySec: 0.08,
+      durationSec: 0.58,
+      fadeOutSec: 0.22,
+      lowpassHz: 3200,
+    });
+    if (jetFlame) {
+      jetFlame.src.playbackRate.linearRampToValueAtTime(0.82, now + 0.64);
+      this.wingJetVoices.push(jetFlame);
+    }
+
+    const jetAura = this.playSample('kagutsuchi_dark_aura', {
+      gain: 0.44,
+      playbackRate: 1.12,
+      delaySec: 0.07,
+      durationSec: 0.56,
+      fadeOutSec: 0.2,
+      lowpassHz: 2600,
+    });
+    if (jetAura) {
+      jetAura.src.playbackRate.linearRampToValueAtTime(0.76, now + 0.62);
+      this.wingJetVoices.push(jetAura);
+    }
+  }
+
+  public stopWingSkimJet(): void {
+    const ctx = this.ctx;
+    const now = ctx ? ctx.currentTime : 0;
+    if (this.wingJetVoices.length > 0) {
+      const voices = this.wingJetVoices;
+      this.wingJetVoices = [];
+      for (const v of voices) {
+        try {
+          v.gain.gain.cancelScheduledValues(now);
+          v.gain.gain.setValueAtTime(Math.max(0.001, v.gain.gain.value), now);
+          v.gain.gain.linearRampToValueAtTime(0.001, now + 0.05);
+          v.src.stop(now + 0.06);
+        } catch {
+          // Already stopped
+        }
+      }
+    }
+  }
+
+  /**
+   * Phase 3 Blazing Braking Skid:
+   * Gritty gravel/earth sliding scrape + planted claw thud + sizzling fire-burst puff
+   * (+ heavy slamming scrape crunch if interrupted by a Tier 3 building!).
+   */
+  public playWingBrakingSkid(blocked = false): void {
+    if (!this.ready()) return;
+    this.stopWingSkimJet();
+    this.duckAmbient(0.45, 0.35);
+
+    this.playSample('stomp_run_1', {
+      gain: blocked ? 0.82 : 0.68,
+      playbackRate: jitter(0.86, 0.04),
+    });
+    this.playSample('building_collapse', {
+      gain: blocked ? 0.74 : 0.48,
+      playbackRate: jitter(1.26, 0.05),
+      durationSec: 0.36,
+      fadeOutSec: 0.16,
+      highpassHz: 320,
+      lowpassHz: 3400,
+    });
+    this.playSample('crop_rustle', {
+      gain: 0.52,
+      playbackRate: jitter(0.62, 0.05),
+      delaySec: 0.015,
+      durationSec: 0.34,
+      fadeOutSec: 0.15,
+      lowpassHz: 2400,
+    });
+    this.playSample('smoke_bomb', {
+      gain: 0.48,
+      playbackRate: jitter(1.08, 0.05),
+      delaySec: 0.02,
+      durationSec: 0.42,
+      fadeOutSec: 0.18,
+      lowpassHz: 2800,
+    });
+    this.playSample('breath_crackle', {
+      gain: 0.52,
+      playbackRate: jitter(1.14, 0.06),
+      delaySec: 0.03,
+      durationSec: 0.52,
+      fadeOutSec: 0.24,
+      highpassHz: 950,
+    });
+    if (blocked) {
+      this.playSample('aaa_impact_snap', {
+        gain: 0.68,
+        playbackRate: jitter(0.92, 0.04),
+      });
+      this.playSample('aaa_sub_boom', {
+        gain: 0.7,
+        playbackRate: jitter(0.94, 0.04),
+        delaySec: 0.016,
+        durationSec: 0.42,
+        fadeOutSec: 0.18,
+      });
+    }
+  }
+
+  /**
+   * Rate-limited smoky impact detonation boom when Shadow-Wing Skim smashes through props (Tier 1)
+   * or plows straight through buildings/structures (Tier 2 / Tier 3).
+   */
+  public playWingSmashBlast(tier: 1 | 2 | 3): void {
+    const cdMs = tier === 1 ? 85 : 110;
+    if (!this.ready() || !this.passCooldown(`wing_blast_${tier === 1 ? 't1' : 't23'}`, cdMs)) return;
+
+    if (tier === 1) {
+      this.playSample('smoke_poof', {
+        gain: 0.46,
+        playbackRate: jitter(0.84, 0.06),
+        lowpassHz: 2400,
+      });
+      this.playSample('aaa_impact_snap', {
+        gain: 0.36,
+        playbackRate: jitter(1.06, 0.05),
+      });
+      return;
+    }
+
+    const scale = tier === 3 ? 1.0 : 0.86;
+    this.duckAmbient(0.55, 0.28);
+
+    this.playSample('aaa_impact_snap', {
+      gain: 0.68 * scale,
+      playbackRate: jitter(0.9, 0.04),
+    });
+    this.playSample('aaa_sub_boom', {
+      gain: 0.82 * scale,
+      playbackRate: jitter(tier === 3 ? 0.86 : 0.96, 0.04),
+      delaySec: 0.016,
+      durationSec: 0.56,
+      fadeOutSec: 0.22,
+    });
+    this.playSample('smoke_bomb', {
+      gain: 0.68 * scale,
+      playbackRate: jitter(0.88, 0.05),
+      delaySec: 0.022,
+      durationSec: 0.82,
+      fadeOutSec: 0.28,
+      lowpassHz: 2600,
+    });
+    this.playSample('kagutsuchi_blaze', {
+      gain: 0.54 * scale,
+      playbackRate: jitter(1.02, 0.05),
+      delaySec: 0.03,
+      durationSec: 0.52,
+      fadeOutSec: 0.2,
+    });
+  }
+
   public playPoleSnap(): void {
     if (!this.ready() || !this.passCooldown('pole', 75)) return;
     this.playSample('pole_snap', {
@@ -1810,6 +2034,7 @@ export class SoundEngine {
   public dispose(): void {
     this.stopBreathAudio();
     this.stopSlamCharge();
+    this.stopWingSkimJet();
     try {
       this.ambientSource?.stop();
     } catch {

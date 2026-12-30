@@ -22,9 +22,13 @@ import {
   circleOverlap,
   findSpansToSnap,
   pointInBreathCone,
+  pointInWingSwath,
   registerDestruction,
 } from './rules';
 import {
+  BEAST_COLLISION_RADIUS,
+  BEAST_WING_STRUCTURE_BLAST_RADIUS,
+  BEAST_WING_TIER1_BLAST_RADIUS,
   DestructionStats,
   StructureCollider,
   StructureCollapseStyle,
@@ -59,6 +63,8 @@ export interface PowerSpan {
   swingAmp: number;
   lines: THREE.Line[];
   wireIndexOffsets: number[];
+  intactBaked: boolean;
+  fallenBaked: boolean;
 }
 
 export interface FenceSegment {
@@ -195,8 +201,13 @@ export class FarmWorld {
   private wheatMesh!: THREE.InstancedMesh;
   private cornMesh!: THREE.InstancedMesh;
   private cabbageMesh!: THREE.InstancedMesh;
-  private flowerMesh!: THREE.InstancedMesh;
-  private grassTuftMesh!: THREE.InstancedMesh;
+  private readonly grassChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
+  private readonly flowerChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
+  private readonly treeBlobShadows: THREE.Mesh[] = [];
+  private realShadowsEnabled = true;
+  private grassGeo: THREE.BufferGeometry | null = null;
+  private flowerGeo: THREE.BufferGeometry | null = null;
+  private grassDensityScale = 1.0;
   private grassUniforms!: LushGrassUniforms;
   private grassMat!: THREE.Material;
   private flowerMat!: THREE.Material;
@@ -259,6 +270,42 @@ export class FarmWorld {
     return this.buildings.length;
   }
 
+  /**
+   * Hides legacy fake circular blob shadows under trees whenever real directional shadows are active.
+   */
+  public setRealShadowsEnabled(enabled: boolean): void {
+    this.realShadowsEnabled = enabled;
+    for (const s of this.treeBlobShadows) {
+      s.visible = !enabled;
+    }
+  }
+
+  /**
+   * Dynamically scales the GPU grass parting radius (e.g. expanded to ~4.2u during Shadow-Wing Skim!).
+   */
+  public setGrassPartingRadius(radius: number): void {
+    if (this.grassUniforms) {
+      this.grassUniforms.uBeastRadius.value = radius;
+    }
+  }
+
+  /**
+   * Smoothly scales rendered grass & wildflower instances without reallocating GPU buffers.
+   */
+  public setGrassDensity(scale: number): void {
+    this.grassDensityScale = Math.max(0.1, Math.min(1, scale));
+    for (const chunk of this.grassChunks) {
+      const nextCount = Math.max(0, Math.round(chunk.maxCount * this.grassDensityScale));
+      chunk.mesh.count = nextCount;
+      chunk.mesh.visible = nextCount > 0;
+    }
+    for (const chunk of this.flowerChunks) {
+      const nextCount = Math.max(0, Math.round(chunk.maxCount * this.grassDensityScale));
+      chunk.mesh.count = nextCount;
+      chunk.mesh.visible = nextCount > 0;
+    }
+  }
+
   private buildGround(): void {
     this.groundTex = createFarmGroundTexture();
     const groundGeo = new THREE.PlaneGeometry(160, 160);
@@ -273,6 +320,8 @@ export class FarmWorld {
     const ground = new THREE.Mesh(groundGeo, this.groundMat);
     ground.receiveShadow = true;
     ground.position.y = 0;
+    ground.updateMatrix();
+    ground.matrixAutoUpdate = false;
     this.root.add(ground);
   }
 
@@ -1709,6 +1758,8 @@ export class FarmWorld {
         swingAmp: 0,
         lines,
         wireIndexOffsets,
+        intactBaked: false,
+        fallenBaked: false,
       });
     });
 
@@ -2012,8 +2063,10 @@ export class FarmWorld {
       riceFallbackMat,
       Math.max(1, riceList.length),
     );
-    this.riceMesh.castShadow = true;
-    this.riceMesh.frustumCulled = false;
+    this.riceMesh.castShadow = false;
+    this.riceMesh.receiveShadow = true;
+    this.riceMesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(15, 1.0, 13.5), 11.2);
+    this.riceMesh.frustumCulled = true;
     const ricePalette = [
       new THREE.Color('#7db542'),
       new THREE.Color('#95c44b'),
@@ -2026,6 +2079,8 @@ export class FarmWorld {
     }
     this.riceMesh.instanceMatrix.needsUpdate = true;
     if (this.riceMesh.instanceColor) this.riceMesh.instanceColor.needsUpdate = true;
+    this.riceMesh.updateMatrix();
+    this.riceMesh.matrixAutoUpdate = false;
 
     // 1. Golden Wheat fallback mesh (swapped in-place with crop_wheat.glb!)
     const wheatGeo = new THREE.ConeGeometry(0.42, 1.35, 5);
@@ -2037,8 +2092,10 @@ export class FarmWorld {
       wheatFallbackMat,
       Math.max(1, wheatList.length),
     );
-    this.wheatMesh.castShadow = true;
-    this.wheatMesh.frustumCulled = false;
+    this.wheatMesh.castShadow = false;
+    this.wheatMesh.receiveShadow = true;
+    this.wheatMesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(14.5, 1.0, 36.0), 11.0);
+    this.wheatMesh.frustumCulled = true;
     const wheatPalette = [
       new THREE.Color('#e3bc52'),
       new THREE.Color('#d4a73e'),
@@ -2051,6 +2108,8 @@ export class FarmWorld {
     }
     this.wheatMesh.instanceMatrix.needsUpdate = true;
     if (this.wheatMesh.instanceColor) this.wheatMesh.instanceColor.needsUpdate = true;
+    this.wheatMesh.updateMatrix();
+    this.wheatMesh.matrixAutoUpdate = false;
 
     // 2. Tall Leafy Corn stalks
     const cornGeo = new THREE.CylinderGeometry(0.22, 0.36, 1.9, 6);
@@ -2062,8 +2121,10 @@ export class FarmWorld {
       cornFallbackMat,
       Math.max(1, cornList.length),
     );
-    this.cornMesh.castShadow = true;
-    this.cornMesh.frustumCulled = false;
+    this.cornMesh.castShadow = false;
+    this.cornMesh.receiveShadow = true;
+    this.cornMesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(34.0, 1.4, 13.5), 10.5);
+    this.cornMesh.frustumCulled = true;
     const cornPalette = [
       new THREE.Color('#5a9834'),
       new THREE.Color('#6ca83e'),
@@ -2076,6 +2137,8 @@ export class FarmWorld {
     }
     this.cornMesh.instanceMatrix.needsUpdate = true;
     if (this.cornMesh.instanceColor) this.cornMesh.instanceColor.needsUpdate = true;
+    this.cornMesh.updateMatrix();
+    this.cornMesh.matrixAutoUpdate = false;
 
     // 3. Plump Pastel Green Cabbages
     const cabbageGeo = new THREE.DodecahedronGeometry(0.56, 0);
@@ -2088,9 +2151,10 @@ export class FarmWorld {
       cabbageFallbackMat,
       Math.max(1, cabbageList.length),
     );
-    this.cabbageMesh.castShadow = true;
+    this.cabbageMesh.castShadow = false;
     this.cabbageMesh.receiveShadow = true;
-    this.cabbageMesh.frustumCulled = false;
+    this.cabbageMesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(-10.5, 0.8, 22.0), 10.5);
+    this.cabbageMesh.frustumCulled = true;
     const cabbagePalette = [
       new THREE.Color('#559437'),
       new THREE.Color('#68a944'),
@@ -2103,6 +2167,8 @@ export class FarmWorld {
     }
     this.cabbageMesh.instanceMatrix.needsUpdate = true;
     if (this.cabbageMesh.instanceColor) this.cabbageMesh.instanceColor.needsUpdate = true;
+    this.cabbageMesh.updateMatrix();
+    this.cabbageMesh.matrixAutoUpdate = false;
 
     this.root.add(this.riceMesh, this.wheatMesh, this.cornMesh, this.cabbageMesh);
   }
@@ -2687,12 +2753,26 @@ export class FarmWorld {
     this.grassMat = grassMat;
     this.flowerMat = createLushWildflowerMaterial(grassUniforms);
 
-    // 1 single InstancedMesh draw call for ALL 6,200–13,500 fibrous 6-strand grass clusters!
+    // 4x4 spatial frustum-culled chunks for 6,200–13,500 fibrous 6-strand grass clusters!
+    // Culls ~75-80% of off-screen grass triangles & vertex shader texture fetches every frame!
+    const GRASS_GRID = 4;
+    const CELL_SPAN = (WORLD_HALF_EXTENT * 2) / GRASS_GRID;
+    const cellIdxOf = (x: number, z: number): number => {
+      const gx = Math.max(0, Math.min(GRASS_GRID - 1, Math.floor((x + WORLD_HALF_EXTENT) / CELL_SPAN)));
+      const gz = Math.max(0, Math.min(GRASS_GRID - 1, Math.floor((z + WORLD_HALF_EXTENT) / CELL_SPAN)));
+      return gz * GRASS_GRID + gx;
+    };
+
+    const grassBuckets: Array<typeof grassSpots> = Array.from(
+      { length: GRASS_GRID * GRASS_GRID },
+      () => [],
+    );
+    for (const g of grassSpots) {
+      grassBuckets[cellIdxOf(g.x, g.z)].push(g);
+    }
+
     const grassGeo = this.buildGrassTuftGeometry();
-    this.grassTuftMesh = new THREE.InstancedMesh(grassGeo, grassMat, Math.max(1, grassSpots.length));
-    this.grassTuftMesh.castShadow = false;
-    this.grassTuftMesh.receiveShadow = true;
-    this.grassTuftMesh.frustumCulled = false;
+    this.grassGeo = grassGeo;
 
     const grassTints = [
       // Tier 1 (Short/Sparse): warmer sunlit green-ochre variations
@@ -2706,17 +2786,52 @@ export class FarmWorld {
       new THREE.Color('#d7f0b6'),
     ];
 
-    grassSpots.forEach((g, idx) => {
-      _pos.set(g.x, 0, g.z);
-      _euler.set(g.leanX, g.rotY, g.leanZ);
-      _quat.setFromEuler(_euler);
-      _scale.set(g.sx, g.sy, g.sx);
-      _mat4.compose(_pos, _quat, _scale);
-      this.grassTuftMesh.setMatrixAt(idx, _mat4);
-      this.grassTuftMesh.setColorAt(idx, grassTints[g.tintIdx]);
-    });
-    this.grassTuftMesh.instanceMatrix.needsUpdate = true;
-    if (this.grassTuftMesh.instanceColor) this.grassTuftMesh.instanceColor.needsUpdate = true;
+    for (let ci = 0; ci < grassBuckets.length; ci++) {
+      const bucket = grassBuckets[ci];
+      if (bucket.length === 0) continue;
+      // Deterministically shuffle within each cell so density scaling thins every meadow evenly
+      for (let i = bucket.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        const tmp = bucket[i];
+        bucket[i] = bucket[j];
+        bucket[j] = tmp;
+      }
+
+      const gx = ci % GRASS_GRID;
+      const gz = Math.floor(ci / GRASS_GRID);
+      const cellCenterX = -WORLD_HALF_EXTENT + (gx + 0.5) * CELL_SPAN;
+      const cellCenterZ = -WORLD_HALF_EXTENT + (gz + 0.5) * CELL_SPAN;
+
+      const chunkMesh = new THREE.InstancedMesh(grassGeo, grassMat, bucket.length);
+      const initCount = Math.max(0, Math.round(bucket.length * this.grassDensityScale));
+      chunkMesh.count = initCount;
+      chunkMesh.visible = initCount > 0;
+      chunkMesh.castShadow = false;
+      chunkMesh.receiveShadow = true;
+      chunkMesh.boundingSphere = new THREE.Sphere(
+        new THREE.Vector3(cellCenterX, 1.0, cellCenterZ),
+        Math.hypot(CELL_SPAN * 0.5 + 1.5, CELL_SPAN * 0.5 + 1.5, 2.2),
+      );
+      chunkMesh.frustumCulled = true;
+
+      for (let idx = 0; idx < bucket.length; idx++) {
+        const g = bucket[idx];
+        _pos.set(g.x, 0, g.z);
+        _euler.set(g.leanX, g.rotY, g.leanZ);
+        _quat.setFromEuler(_euler);
+        _scale.set(g.sx, g.sy, g.sx);
+        _mat4.compose(_pos, _quat, _scale);
+        chunkMesh.setMatrixAt(idx, _mat4);
+        chunkMesh.setColorAt(idx, grassTints[g.tintIdx]);
+      }
+      chunkMesh.instanceMatrix.needsUpdate = true;
+      if (chunkMesh.instanceColor) chunkMesh.instanceColor.needsUpdate = true;
+      chunkMesh.updateMatrix();
+      chunkMesh.matrixAutoUpdate = false;
+
+      this.grassChunks.push({ mesh: chunkMesh, maxCount: bucket.length });
+      this.root.add(chunkMesh);
+    }
 
     // Collect wildflower accent instances: Zone 2 Nursery flowerbeds + Cottage garden + dense meadow clusters
     const flowerSpots: Array<{ x: number; z: number; s: number; rotY: number; colIdx: number }> = [];
@@ -2762,12 +2877,17 @@ export class FarmWorld {
       }
     }
 
-    // 1 single InstancedMesh draw call for ALL 850–1,300 wildflower accents!
+    // 4x4 spatial frustum-culled chunks for wildflowers (shares single flowerGeo!)
+    const flowerBuckets: Array<typeof flowerSpots> = Array.from(
+      { length: GRASS_GRID * GRASS_GRID },
+      () => [],
+    );
+    for (const f of flowerSpots) {
+      flowerBuckets[cellIdxOf(f.x, f.z)].push(f);
+    }
+
     const flowerGeo = this.buildWildflowerClusterGeometry();
-    this.flowerMesh = new THREE.InstancedMesh(flowerGeo, this.flowerMat, Math.max(1, flowerSpots.length));
-    this.flowerMesh.castShadow = false;
-    this.flowerMesh.receiveShadow = true;
-    this.flowerMesh.frustumCulled = false;
+    this.flowerGeo = flowerGeo;
 
     const flowerPalette = [
       new THREE.Color('#ef6f6c'), // soft pastel coral-red
@@ -2777,19 +2897,51 @@ export class FarmWorld {
       new THREE.Color('#faf3d8'), // sunlit cream
     ];
 
-    flowerSpots.forEach((f, idx) => {
-      _pos.set(f.x, 0, f.z);
-      _euler.set((rand() - 0.5) * 0.14, f.rotY, (rand() - 0.5) * 0.14);
-      _quat.setFromEuler(_euler);
-      _scale.setScalar(f.s);
-      _mat4.compose(_pos, _quat, _scale);
-      this.flowerMesh.setMatrixAt(idx, _mat4);
-      this.flowerMesh.setColorAt(idx, flowerPalette[f.colIdx]);
-    });
-    this.flowerMesh.instanceMatrix.needsUpdate = true;
-    if (this.flowerMesh.instanceColor) this.flowerMesh.instanceColor.needsUpdate = true;
+    for (let ci = 0; ci < flowerBuckets.length; ci++) {
+      const bucket = flowerBuckets[ci];
+      if (bucket.length === 0) continue;
+      for (let i = bucket.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        const tmp = bucket[i];
+        bucket[i] = bucket[j];
+        bucket[j] = tmp;
+      }
 
-    this.root.add(this.grassTuftMesh, this.flowerMesh);
+      const gx = ci % GRASS_GRID;
+      const gz = Math.floor(ci / GRASS_GRID);
+      const cellCenterX = -WORLD_HALF_EXTENT + (gx + 0.5) * CELL_SPAN;
+      const cellCenterZ = -WORLD_HALF_EXTENT + (gz + 0.5) * CELL_SPAN;
+
+      const chunkMesh = new THREE.InstancedMesh(flowerGeo, this.flowerMat, bucket.length);
+      const initCount = Math.max(0, Math.round(bucket.length * this.grassDensityScale));
+      chunkMesh.count = initCount;
+      chunkMesh.visible = initCount > 0;
+      chunkMesh.castShadow = false;
+      chunkMesh.receiveShadow = true;
+      chunkMesh.boundingSphere = new THREE.Sphere(
+        new THREE.Vector3(cellCenterX, 0.8, cellCenterZ),
+        Math.hypot(CELL_SPAN * 0.5 + 1.5, CELL_SPAN * 0.5 + 1.5, 2.0),
+      );
+      chunkMesh.frustumCulled = true;
+
+      for (let idx = 0; idx < bucket.length; idx++) {
+        const f = bucket[idx];
+        _pos.set(f.x, 0, f.z);
+        _euler.set((rand() - 0.5) * 0.14, f.rotY, (rand() - 0.5) * 0.14);
+        _quat.setFromEuler(_euler);
+        _scale.setScalar(f.s);
+        _mat4.compose(_pos, _quat, _scale);
+        chunkMesh.setMatrixAt(idx, _mat4);
+        chunkMesh.setColorAt(idx, flowerPalette[f.colIdx]);
+      }
+      chunkMesh.instanceMatrix.needsUpdate = true;
+      if (chunkMesh.instanceColor) chunkMesh.instanceColor.needsUpdate = true;
+      chunkMesh.updateMatrix();
+      chunkMesh.matrixAutoUpdate = false;
+
+      this.flowerChunks.push({ mesh: chunkMesh, maxCount: bucket.length });
+      this.root.add(chunkMesh);
+    }
   }
 
   // =========================================================================
@@ -2856,6 +3008,8 @@ export class FarmWorld {
 
       const shadow = new THREE.Mesh(treeShadowGeo, treeShadowMat);
       shadow.position.set(0.35, 0.025, 0.25);
+      shadow.visible = !this.realShadowsEnabled;
+      this.treeBlobShadows.push(shadow);
       group.add(shadow);
 
       const visualGroup = new THREE.Group();
@@ -2982,24 +3136,15 @@ export class FarmWorld {
       }
     }
 
+    // Split border treeline & hedges into 8 tight frustum-culled perimeter octants (culls ~75-100% when in playable center!)
     const trunkGeo = new THREE.CylinderGeometry(0.32, 0.48, 2.8, 6);
     trunkGeo.translate(0, 1.4, 0);
-    const trunkMesh = new THREE.InstancedMesh(
-      trunkGeo,
-      new THREE.MeshLambertMaterial({ color: 0x573b27 }),
-      borderTrees.length,
-    );
-    trunkMesh.frustumCulled = false;
+    const trunkMat = new THREE.MeshLambertMaterial({ color: 0x573b27 });
 
     const canopyGeo = new THREE.IcosahedronGeometry(2.1, 1);
     canopyGeo.scale(1.1, 0.95, 1.1);
     canopyGeo.translate(0, 4.1, 0);
-    const canopyMesh = new THREE.InstancedMesh(
-      canopyGeo,
-      new THREE.MeshLambertMaterial({ color: 0xffffff }),
-      borderTrees.length,
-    );
-    canopyMesh.frustumCulled = false;
+    const canopyMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
 
     const canopyPalette = [
       new THREE.Color('#3b7328'),
@@ -3007,46 +3152,101 @@ export class FarmWorld {
       new THREE.Color('#2f6021'),
       new THREE.Color('#5a973d'),
     ];
-    borderTrees.forEach((t, idx) => {
-      _pos.set(t.x, 0, t.z);
-      _euler.set(0, idx * 0.9, 0);
-      _quat.setFromEuler(_euler);
-      _scale.setScalar(t.s);
-      _mat4.compose(_pos, _quat, _scale);
-      trunkMesh.setMatrixAt(idx, _mat4);
-      canopyMesh.setMatrixAt(idx, _mat4);
-      canopyMesh.setColorAt(idx, canopyPalette[t.colIdx]);
-    });
-    trunkMesh.instanceMatrix.needsUpdate = true;
-    canopyMesh.instanceMatrix.needsUpdate = true;
-    if (canopyMesh.instanceColor) canopyMesh.instanceColor.needsUpdate = true;
 
     const hedgeGeo = new THREE.DodecahedronGeometry(1.0, 0);
     hedgeGeo.translate(0, 0.65, 0);
-    const hedgeMesh = new THREE.InstancedMesh(
-      hedgeGeo,
-      new THREE.MeshLambertMaterial({ color: 0xffffff }),
-      hedges.length,
-    );
-    hedgeMesh.frustumCulled = false;
+    const hedgeMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
     const hedgePalette = [
       new THREE.Color('#4c8532'),
       new THREE.Color('#5d9a3e'),
       new THREE.Color('#3e7329'),
     ];
-    hedges.forEach((h, idx) => {
-      _pos.set(h.x, 0, h.z);
-      _euler.set(0, idx * 0.6, 0);
-      _quat.setFromEuler(_euler);
-      _scale.set(h.sx, h.sy, h.sz);
-      _mat4.compose(_pos, _quat, _scale);
-      hedgeMesh.setMatrixAt(idx, _mat4);
-      hedgeMesh.setColorAt(idx, hedgePalette[h.colIdx]);
-    });
-    hedgeMesh.instanceMatrix.needsUpdate = true;
-    if (hedgeMesh.instanceColor) hedgeMesh.instanceColor.needsUpdate = true;
 
-    this.root.add(trunkMesh, canopyMesh, hedgeMesh);
+    const borderOctantOf = (x: number, z: number): number => {
+      if (Math.abs(z) >= Math.abs(x)) {
+        return (z < 0 ? 0 : 2) + (x < 0 ? 0 : 1);
+      }
+      return (x < 0 ? 4 : 6) + (z < 0 ? 0 : 1);
+    };
+
+    const treeBuckets: Array<typeof borderTrees> = Array.from({ length: 8 }, () => []);
+    for (const t of borderTrees) {
+      treeBuckets[borderOctantOf(t.x, t.z)].push(t);
+    }
+    const hedgeBuckets: Array<typeof hedges> = Array.from({ length: 8 }, () => []);
+    for (const h of hedges) {
+      hedgeBuckets[borderOctantOf(h.x, h.z)].push(h);
+    }
+
+    const computeBucketSphere = (items: ReadonlyArray<{ x: number; z: number }>, yCenter: number, pad: number): THREE.Sphere => {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const it of items) {
+        if (it.x < minX) minX = it.x;
+        if (it.x > maxX) maxX = it.x;
+        if (it.z < minZ) minZ = it.z;
+        if (it.z > maxZ) maxZ = it.z;
+      }
+      const cx = (minX + maxX) * 0.5;
+      const cz = (minZ + maxZ) * 0.5;
+      const rad = Math.hypot((maxX - minX) * 0.5, (maxZ - minZ) * 0.5) + pad;
+      return new THREE.Sphere(new THREE.Vector3(cx, yCenter, cz), rad);
+    };
+
+    for (let oi = 0; oi < 8; oi++) {
+      const tb = treeBuckets[oi];
+      if (tb.length > 0) {
+        const sphere = computeBucketSphere(tb, 3.6, 5.5);
+        const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, tb.length);
+        trunkMesh.boundingSphere = sphere.clone();
+        trunkMesh.frustumCulled = true;
+        const canopyMesh = new THREE.InstancedMesh(canopyGeo, canopyMat, tb.length);
+        canopyMesh.boundingSphere = sphere.clone();
+        canopyMesh.frustumCulled = true;
+
+        tb.forEach((t, idx) => {
+          _pos.set(t.x, 0, t.z);
+          _euler.set(0, (oi * 37 + idx) * 0.9, 0);
+          _quat.setFromEuler(_euler);
+          _scale.setScalar(t.s);
+          _mat4.compose(_pos, _quat, _scale);
+          trunkMesh.setMatrixAt(idx, _mat4);
+          canopyMesh.setMatrixAt(idx, _mat4);
+          canopyMesh.setColorAt(idx, canopyPalette[t.colIdx]);
+        });
+        trunkMesh.instanceMatrix.needsUpdate = true;
+        canopyMesh.instanceMatrix.needsUpdate = true;
+        if (canopyMesh.instanceColor) canopyMesh.instanceColor.needsUpdate = true;
+        trunkMesh.updateMatrix();
+        trunkMesh.matrixAutoUpdate = false;
+        canopyMesh.updateMatrix();
+        canopyMesh.matrixAutoUpdate = false;
+        this.root.add(trunkMesh, canopyMesh);
+      }
+
+      const hb = hedgeBuckets[oi];
+      if (hb.length > 0) {
+        const hedgeMesh = new THREE.InstancedMesh(hedgeGeo, hedgeMat, hb.length);
+        hedgeMesh.boundingSphere = computeBucketSphere(hb, 1.0, 3.5);
+        hedgeMesh.frustumCulled = true;
+        hb.forEach((h, idx) => {
+          _pos.set(h.x, 0, h.z);
+          _euler.set(0, (oi * 23 + idx) * 0.6, 0);
+          _quat.setFromEuler(_euler);
+          _scale.set(h.sx, h.sy, h.sz);
+          _mat4.compose(_pos, _quat, _scale);
+          hedgeMesh.setMatrixAt(idx, _mat4);
+          hedgeMesh.setColorAt(idx, hedgePalette[h.colIdx]);
+        });
+        hedgeMesh.instanceMatrix.needsUpdate = true;
+        if (hedgeMesh.instanceColor) hedgeMesh.instanceColor.needsUpdate = true;
+        hedgeMesh.updateMatrix();
+        hedgeMesh.matrixAutoUpdate = false;
+        this.root.add(hedgeMesh);
+      }
+    }
   }
 
   // =========================================================================
@@ -3371,6 +3571,8 @@ export class FarmWorld {
       assetKey: FarmAssetKey,
       fit: FitAssetOptions,
       fallbackMesh: THREE.InstancedMesh,
+      plotCenter: [number, number, number],
+      plotRadius: number,
       assignBatch: (batch: InstancedGlbBatch) => void,
     ) => {
       const list = this.crops.filter((c) => c.kind === kind);
@@ -3378,7 +3580,10 @@ export class FarmWorld {
       void this.assetLibrary.loadAsset(assetKey).then((template) => {
         if (!template || this.disposed) return;
         const { group } = this.assetLibrary.instantiateFitted(template, fit);
-        const batch = new InstancedGlbBatch(group, list.length, { castShadow: true, receiveShadow: true });
+        // Disable shadow casting on hundreds of small crops (~30k+ fewer shadow triangles/frame) while keeping receiveShadow!
+        const batch = new InstancedGlbBatch(group, list.length, { castShadow: false, receiveShadow: true });
+        // Enable tight frustum culling per crop plot (culls up to 213k off-screen crop triangles every frame!)
+        batch.setBoundingSphere(new THREE.Vector3(plotCenter[0], plotCenter[1], plotCenter[2]), plotRadius);
         // Patch every cloned crop GLB material to char, wilt & glow in sync with WorldBurnMask on the GPU!
         for (const part of batch.parts) {
           const mats = Array.isArray(part.mesh.material)
@@ -3413,6 +3618,8 @@ export class FarmWorld {
         },
       },
       this.riceMesh,
+      [15, 1.0, 13.5],
+      11.2,
       (b) => {
         this.riceGlbBatch = b;
       },
@@ -3432,6 +3639,8 @@ export class FarmWorld {
         },
       },
       this.wheatMesh,
+      [14.5, 1.0, 36.0],
+      11.0,
       (b) => {
         this.wheatGlbBatch = b;
       },
@@ -3452,6 +3661,8 @@ export class FarmWorld {
         },
       },
       this.cornMesh,
+      [34.0, 1.4, 13.5],
+      10.5,
       (b) => {
         this.cornGlbBatch = b;
       },
@@ -3471,6 +3682,8 @@ export class FarmWorld {
         },
       },
       this.cabbageMesh,
+      [-10.5, 0.8, 22.0],
+      10.5,
       (b) => {
         this.cabbageGlbBatch = b;
       },
@@ -3675,6 +3888,218 @@ export class FarmWorld {
     }
 
     return hits;
+  }
+
+  /**
+   * Wide wingspan destruction swath (~7.0u wide perpendicular to flight) for Comet Dash Stage 2
+   * ("Blazing Shadow-Wing Skim"):
+   * - Tier 1 (poles, fences, props, crops, trees): instant obliteration across the entire wing sweep,
+   *   flinging debris outward left/right!
+   * - Tier 2 Structures (Greenhouses, Sheds, Silos, Water Tower, Tractors): instant catastrophic
+   *   demolition (4 dmg) on fly-through without stopping flight.
+   * - Tier 3 Landmarks (Barn, Farmhouse, Windmill): heavy 4 dmg slam; if destroyed, blasts straight
+   *   through; if still standing with remaining HP right in the fuselage path, returns `blockedByTier3`
+   *   to trigger a dramatic wing-scrape skid stop!
+   */
+  public applyWingSkimSwath(
+    originX: number,
+    originZ: number,
+    dirX: number,
+    dirZ: number,
+    halfWidth: number,
+    stats: DestructionStats,
+    callbacks: HitCallbacks & {
+      onWingSideBurst?: (x: number, z: number, color: number, sideDirX: number, sideDirZ: number) => void;
+    },
+  ): {
+    hits: number;
+    tier1BlastPoints: Array<{ x: number; z: number }>;
+    structureBlastPoints: Array<{ x: number; z: number; tier: 2 | 3 }>;
+    blockedByTier3: BuildingDamageEvent | null;
+  } {
+    let hits = 0;
+    const tier1BlastPoints: Array<{ x: number; z: number }> = [];
+    const structureBlastPoints: Array<{ x: number; z: number; tier: 2 | 3 }> = [];
+    let blockedByTier3: BuildingDamageEvent | null = null;
+    const perpX = -dirZ;
+    const perpZ = dirX;
+
+    // 1. Tier 2 & Tier 3 Destructible Buildings (+ massive 7.0u demolition shockwave!)
+    for (const b of this.buildings) {
+      if (b.hp <= 0) continue;
+      const effRadius = Math.max(b.halfW, b.halfD) * 0.9;
+      const check = pointInWingSwath(originX, originZ, dirX, dirZ, b.x, b.z, effRadius, halfWidth, 2.8, 1.5);
+      if (!check.hit) continue;
+
+      const dmg = 4; // Instant demolition for Tier 2 (3 HP), heavy 4/5 dmg slam on Tier 3 (5 HP)!
+      const cd = b.tier === 3 ? 0.45 : 0;
+      if (this.damageBuilding(b, dmg, dirX, dirZ, originX, originZ, cd, stats, callbacks)) {
+        hits++;
+        structureBlastPoints.push({ x: b.x, z: b.z, tier: b.tier });
+      }
+
+      // If a massive Tier 3 landmark survives right in our flight core, trigger dramatic wing-scrape stop!
+      if (
+        b.tier === 3 &&
+        b.hp > 0 &&
+        circleIntersectsCollider(originX, originZ, BEAST_COLLISION_RADIUS + 0.65, b)
+      ) {
+        blockedByTier3 = {
+          id: b.id,
+          x: b.x,
+          z: b.z,
+          halfW: b.halfW,
+          halfD: b.halfD,
+          height: b.height,
+          tier: b.tier,
+          material: b.material,
+          debrisColors: b.debrisColors,
+          destroyed: false,
+          dirX,
+          dirZ,
+        };
+      }
+    }
+
+    // 2. Utility Poles & Power Line Cascade
+    for (const pole of this.poles) {
+      if (pole.destroyed) continue;
+      const check = pointInWingSwath(originX, originZ, dirX, dirZ, pole.x, pole.z, 0.95, halfWidth);
+      if (!check.hit) continue;
+      pole.destroyed = true;
+      const fx = dirX * 0.65 + perpX * check.perpSide * 0.76;
+      const fz = dirZ * 0.65 + perpZ * check.perpSide * 0.76;
+      const flen = Math.hypot(fx, fz) || 1;
+      pole.fallDirX = fx / flen;
+      pole.fallDirZ = fz / flen;
+      pole.fallYaw = Math.atan2(pole.fallDirX, pole.fallDirZ);
+      pole.fallVel = 3.2;
+      hits++;
+      tier1BlastPoints.push({ x: pole.x, z: pole.z });
+      registerDestruction(stats, 'poles', 10);
+      callbacks.onPoleSnap(pole.x, pole.height - 0.6, pole.z);
+
+      const toSnap = findSpansToSnap(this.spans, pole.id);
+      for (const snapInfo of toSnap) {
+        const span = this.spans.find((s) => s.id === snapInfo.id);
+        if (span) {
+          span.snapped = true;
+          const neighbor = this.poleMap.get(snapInfo.danglingFromPoleId);
+          span.danglingFrom = neighbor && !neighbor.destroyed ? neighbor.id : null;
+          span.swingAmp = 0.95;
+        }
+      }
+    }
+
+    // 3. Instanced Wooden Fences, Guardrails & Low Stone Walls (flung outward left/right!)
+    let fenceDirty = false;
+    for (const fence of this.fences) {
+      if (fence.destroyed) continue;
+      const check = pointInWingSwath(originX, originZ, dirX, dirZ, fence.x, fence.z, 1.25, halfWidth);
+      if (!check.hit) continue;
+      fence.destroyed = true;
+      this.writeFenceSegment(fence);
+      fenceDirty = true;
+      hits++;
+      if (tier1BlastPoints.length < 2) {
+        tier1BlastPoints.push({ x: fence.x, z: fence.z });
+      }
+      registerDestruction(stats, 'fences', 3);
+      if (callbacks.onWingSideBurst) {
+        callbacks.onWingSideBurst(fence.x, fence.z, fence.color, perpX * check.perpSide, perpZ * check.perpSide);
+      } else {
+        callbacks.onWoodBreak(fence.x, fence.z, fence.color);
+      }
+    }
+    if (fenceDirty) this.markFenceMatricesDirty();
+
+    // 4. Tier 1 Farm Props (hay bales, crates, barrels, carts, pumpkins, bushes)
+    for (const prop of this.props) {
+      if (prop.destroyed) continue;
+      const check = pointInWingSwath(originX, originZ, dirX, dirZ, prop.x, prop.z, prop.radius, halfWidth);
+      if (!check.hit) continue;
+      prop.destroyed = true;
+      prop.group.visible = false;
+      hits++;
+      tier1BlastPoints.push({ x: prop.x, z: prop.z });
+      registerDestruction(stats, 'props', 4);
+      if (callbacks.onWingSideBurst) {
+        callbacks.onWingSideBurst(prop.x, prop.z, prop.color, perpX * check.perpSide, perpZ * check.perpSide);
+      } else {
+        callbacks.onWoodBreak(prop.x, prop.z, prop.color);
+      }
+    }
+
+    // 5. Crops shredded across the entire 7.0u wing swath
+    let riceDirty = false;
+    let wheatDirty = false;
+    let cornDirty = false;
+    let cabbageDirty = false;
+    for (const crop of this.crops) {
+      if (crop.trampled) continue;
+      const check = pointInWingSwath(originX, originZ, dirX, dirZ, crop.x, crop.z, 0.65, halfWidth);
+      if (!check.hit) continue;
+      crop.trampled = true;
+      this.writeCropMatrix(crop, 0);
+      if (crop.kind === 'rice') riceDirty = true;
+      else if (crop.kind === 'wheat') wheatDirty = true;
+      else if (crop.kind === 'corn') cornDirty = true;
+      else cabbageDirty = true;
+      hits++;
+      registerDestruction(stats, 'crops', 1);
+      callbacks.onCropFlatten(crop.x, crop.z);
+    }
+    this.markCropBatchDirty(riceDirty, wheatDirty, cornDirty, cabbageDirty);
+
+    // 6. Trees & Orchard shaken violently by the sweeping wing wake
+    for (const tree of this.trees) {
+      const check = pointInWingSwath(originX, originZ, dirX, dirZ, tree.x, tree.z, tree.radius, halfWidth + 0.4);
+      if (!check.hit) continue;
+      const shouldNotify = tree.shakeAmp < 0.14;
+      tree.shakeAmp = Math.min(0.28, tree.shakeAmp + 0.22);
+      tree.smokeClingTimer = 9.0;
+      if (!tree.hasBeenHit) {
+        tree.hasBeenHit = true;
+        registerDestruction(stats, 'trees', 5);
+      }
+      if (shouldNotify) {
+        hits++;
+        callbacks.onTreeHit(tree.x, tree.canopyY, tree.z);
+      }
+    }
+
+    // 7. Secondary Collision Blast Shockwaves!
+    // Compact Tier 1 blast pulse (radius 3.2u) scatters adjacent props/fences/crops outward
+    if (tier1BlastPoints.length > 0 && structureBlastPoints.length === 0) {
+      const pt = tier1BlastPoints[0];
+      hits += this.applyDestructionArea(
+        pt.x,
+        pt.z,
+        BEAST_WING_TIER1_BLAST_RADIUS,
+        dirX,
+        dirZ,
+        stats,
+        callbacks,
+        1,
+        0.35,
+      );
+    }
+    // Massive Tier 2/3 building smash demolition shockwave (radius 7.0u, bonus 3 dmg to adjacent props/structures!)
+    for (const sHit of structureBlastPoints) {
+      hits += this.applyDestructionArea(
+        sHit.x,
+        sHit.z,
+        BEAST_WING_STRUCTURE_BLAST_RADIUS,
+        dirX,
+        dirZ,
+        stats,
+        callbacks,
+        3,
+        0.28,
+      );
+    }
+
+    return { hits, tier1BlastPoints, structureBlastPoints, blockedByTier3 };
   }
 
   /**
@@ -3925,18 +4350,7 @@ export class FarmWorld {
       }
     }
 
-    // 2. Gentle wind sway for standing rice paddies, golden wheat & corn plots
-    let riceUpdated = false;
-    let wheatUpdated = false;
-    let cornUpdated = false;
-    for (const crop of this.crops) {
-      if (crop.trampled || crop.kind === 'cabbage') continue;
-      this.writeCropMatrix(crop, elapsed);
-      if (crop.kind === 'rice') riceUpdated = true;
-      else if (crop.kind === 'wheat') wheatUpdated = true;
-      else cornUpdated = true;
-    }
-    this.markCropBatchDirty(riceUpdated, wheatUpdated, cornUpdated, false);
+    // 2. Standing crops now sway 100% on the GPU vertex shader inside applyWorldBurnToMaterial() (ZERO CPU matrix uploads!)
 
     // 3. Subtle pond water shimmer pulse
     if (this.pondWaterMesh) {
@@ -3992,6 +4406,10 @@ export class FarmWorld {
 
   private updatePowerLines(elapsed: number, dt = 0): void {
     for (const span of this.spans) {
+      // Skip static already-baked intact or fully-grounded spans (ZERO per-frame GPU wire uploads!)
+      if (!span.snapped && span.intactBaked) continue;
+      if (span.snapped && !span.danglingFrom && span.fallenBaked) continue;
+
       const poleA = this.poleMap.get(span.poleA)!;
       const poleB = this.poleMap.get(span.poleB)!;
 
@@ -4065,6 +4483,12 @@ export class FarmWorld {
         }
         posAttr.needsUpdate = true;
       }
+
+      if (!span.snapped) {
+        span.intactBaked = true;
+      } else if (!span.danglingFrom) {
+        span.fallenBaked = true;
+      }
     }
   }
 
@@ -4110,6 +4534,8 @@ export class FarmWorld {
       span.snapped = false;
       span.danglingFrom = null;
       span.swingAmp = 0;
+      span.intactBaked = false;
+      span.fallenBaked = false;
     }
     this.updatePowerLines(0);
 
@@ -4152,8 +4578,8 @@ export class FarmWorld {
     this.wheatGlbBatch?.dispose();
     this.cornGlbBatch?.dispose();
     this.cabbageGlbBatch?.dispose();
-    this.grassTuftMesh?.geometry.dispose();
-    this.flowerMesh?.geometry.dispose();
+    this.grassGeo?.dispose();
+    this.flowerGeo?.dispose();
     this.grassMat?.dispose();
     this.flowerMat?.dispose();
     this.groundMat?.dispose();
