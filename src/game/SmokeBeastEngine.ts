@@ -107,6 +107,9 @@ function detectGpuInfo(): { isSoftwareGl: boolean; gpuLabel: string } {
   }
 }
 
+/** Lama (detik) charge Meteor Slam hape ditahan setelah dilepas, buat gantian tekan Comet Dash. */
+const TOUCH_SLAM_COMBO_GRACE = 0.6;
+
 export class SmokeBeastEngine {
   private readonly container: HTMLElement;
   private readonly onHudUpdate: (snapshot: HudSnapshot) => void;
@@ -182,6 +185,8 @@ export class SmokeBeastEngine {
   private touchSlamHoldTime = 0;
   private touchSlamHeld = false;
   private touchSlamConsumedByCombo = false;
+  /** Sisa waktu (detik) charge ditahan setelah jari dilepas di hape, supaya Dash bisa ditekan gantian. */
+  private touchSlamGrace = 0;
   private touchSlamAimX = 0;
   private touchSlamAimY = 0;
   private prevWingComboReady = false;
@@ -689,6 +694,7 @@ export class SmokeBeastEngine {
     this.touchSlamHoldTime = 0;
     this.touchSlamHeld = false;
     this.touchSlamConsumedByCombo = false;
+    this.touchSlamGrace = 0;
     this.touchSlamAimX = 0;
     this.touchSlamAimY = 0;
     this.prevWingComboReady = false;
@@ -726,6 +732,10 @@ export class SmokeBeastEngine {
   private tryTriggerWingSkimCombo(aimDirX: number | null, aimDirZ: number | null): boolean {
     if (!this.isWingComboWindowActive()) return false;
 
+    if (this.touchSlamGrace > 0) {
+      // Jari sudah dilepas dari SLAM (hape) -> batalkan pelepasan slam yang tertunda, jangan meluncur!
+      this.touchSlamGrace = 0;
+    }
     if (this.spacePressing) {
       this.spaceConsumedByCombo = true;
       this.spaceHeld = false;
@@ -900,6 +910,7 @@ export class SmokeBeastEngine {
     }
 
     if (held) {
+      if (this.touchSlamGrace > 0) return; // masih nunggu Dash gantian, abaikan tekan ulang
       const recoverCancelReady =
         this.beastState.action === 'leap_recover' &&
         (this.beastState.slamStage === 2
@@ -937,6 +948,14 @@ export class SmokeBeastEngine {
       if (!wasCharging) {
         // Quick tap (< 0.25s) -> Stage 1 Dark Smoke Slam immediately!
         this.input.slamBuffered = INPUT_BUFFER_WINDOW;
+      } else if (
+        this.beastState.action === 'leap_charge' &&
+        this.beastState.cooldowns.dash <= 0 &&
+        !this.spaceHeld
+      ) {
+        // Hape: tahan charge sebentar setelah jari dilepas -> bisa tekan Comet Dash gantian (Wing Skim)!
+        // Kalau gak ada yang ditekan sampai waktunya habis, slam dilepas seperti biasa.
+        this.touchSlamGrace = TOUCH_SLAM_COMBO_GRACE;
       } else {
         this.input.slamHeld = this.spaceHeld;
         if (!this.input.slamHeld) {
@@ -951,6 +970,7 @@ export class SmokeBeastEngine {
    * axisX / axisY are screen-space normalized [-1..1] (right = +X, up = +Y).
    */
   public setTouchSlamAim(axisX: number, axisY: number): void {
+    if (this.touchSlamGrace > 0) return; // kunci arah bidik selama masa tunggu
     this.touchSlamAimX = axisX;
     this.touchSlamAimY = axisY;
   }
@@ -1610,6 +1630,20 @@ export class SmokeBeastEngine {
           this.touchSlamHeld = true;
           this.input.slamHeld = true;
           this.input.slamReleased = false;
+        }
+      }
+
+      // Masa tunggu hape: kalau habis tanpa Dash, lepaskan Meteor Slam seperti biasa
+      if (this.touchSlamGrace > 0) {
+        if (this.beastState.action !== 'leap_charge') {
+          this.touchSlamGrace = 0;
+        } else {
+          this.touchSlamGrace -= dt;
+          if (this.touchSlamGrace <= 0) {
+            this.touchSlamGrace = 0;
+            this.input.slamHeld = this.spaceHeld;
+            if (!this.input.slamHeld) this.input.slamReleased = true;
+          }
         }
       }
 
