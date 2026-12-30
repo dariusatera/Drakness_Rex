@@ -34,6 +34,7 @@ import {
   createGroundFlameTongueMaterial,
   createPixelBlackFlameSheetTexture,
   createPixelBurstTexture,
+  createPixelEmberDotTexture,
   createPixelFootprintTexture,
   createPixelMistTexture,
   createPixelScorchTexture,
@@ -290,6 +291,8 @@ export class VfxSystem {
   // Black Flame Breath VFX resources
   private readonly blackFlameSheetTex: THREE.CanvasTexture;
   private readonly blackFlameSpriteMat: THREE.MeshBasicMaterial;
+  private readonly breathEmberDotTex: THREE.CanvasTexture;
+  private readonly breathEmberMat: THREE.MeshBasicMaterial;
   private readonly sparkSpriteMat: THREE.MeshBasicMaterial;
   private readonly breathChargeOrb: THREE.Mesh;
   private readonly breathOrbUniforms: BlackFlameOrbUniforms;
@@ -691,6 +694,14 @@ export class VfxSystem {
       depthWrite: true,
       side: THREE.DoubleSide,
     });
+    this.breathEmberDotTex = createPixelEmberDotTexture();
+    this.breathEmberMat = new THREE.MeshBasicMaterial({
+      map: this.breathEmberDotTex,
+      alphaTest: 0.4,
+      transparent: false,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
     this.sparkSpriteMat = new THREE.MeshBasicMaterial({
       map: this.burstTex,
       alphaTest: 0.35,
@@ -790,68 +801,68 @@ export class VfxSystem {
     jawShape.closePath();
     this.biteJawArcGeo = new THREE.ShapeGeometry(jawShape);
 
-    // Layer 2 — Main Rolling Flame-to-Smoke Flamethrower Billows (strong air drag + upward buoyancy)
+    // Layer 2 — Main Rolling Billowing 3-Tone Dark Smoke Plumes (6x6 = 36-frame FBM boil, tight mouth fire -> towering dark smoke -> ink shreds)
     this.breathStreamSystem = new ParticleSystem({
       duration: 5,
       looping: true,
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
-      shape: new ConeEmitter({ radius: 0.24, angle: 0.28, thickness: 0.85 }),
-      startLife: new IntervalValue(0.62, 0.88),
+      shape: new ConeEmitter({ radius: 0.24, angle: 0.26, thickness: 0.85 }),
+      startLife: new IntervalValue(0.62, 0.90),
       startSpeed: new IntervalValue(18, 26),
-      startSize: new IntervalValue(1.55, 2.65),
+      startSize: new IntervalValue(1.60, 2.75),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1, 1, 1, 1)),
-      uTileCount: 4,
-      vTileCount: 4,
+      uTileCount: 6,
+      vTileCount: 6,
       renderMode: RenderMode.BillBoard,
       material: this.blackFlameSpriteMat,
       behaviors: [
         new SizeOverLife(
           new PiecewiseBezier([
-            [new Bezier(0.42, 1.08, 1.48, 1.58), 0],
-            [new Bezier(1.58, 1.46, 1.24, 0.85), 0.55],
+            [new Bezier(0.38, 1.02, 1.56, 1.82), 0],
+            [new Bezier(1.82, 1.88, 1.72, 1.32), 0.55],
           ]),
         ),
-        new FrameOverLife(makeLinearCurve(0, 15.9)),
-        new RotationOverLife(new IntervalValue(-3.2, 3.2)),
-        new LimitSpeedOverLife(makeLinearCurve(4.5, 1.2), 0.13),
-        new Noise(new ConstantValue(0.55), new ConstantValue(1.8), new ConstantValue(0.85)),
+        new FrameOverLife(makeLinearCurve(0, 35.9)),
+        new RotationOverLife(new IntervalValue(-2.6, 2.6)),
+        new LimitSpeedOverLife(makeLinearCurve(4.4, 1.0), 0.14),
+        new Noise(new ConstantValue(0.55), new ConstantValue(1.9), new ConstantValue(0.9)),
         new TurbulenceField(
-          new QVec3(1.3, 1.3, 1.3),
+          new QVec3(1.35, 1.35, 1.35),
           2,
-          new QVec3(0.85, 1.05, 0.85),
-          new QVec3(0.45, 0.55, 0.45),
+          new QVec3(0.9, 1.15, 0.9),
+          new QVec3(0.45, 0.6, 0.45),
         ),
-        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(6.2)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(7.2)),
       ],
     });
     this.root.add(this.breathStreamSystem.emitter);
     this.batchRenderer.addSystem(this.breathStreamSystem);
 
-    // Layer 4a — Rising crisp pixel sparks (#ffd93b / #a855f7 / #7c3aed) floating up out of rolling smoke plumes
+    // Layer 4a — Subtle understated fiery ember specks (1-3px, #ffb82e -> #ff6a00) drifting inside lower/inner smoke crevices
     this.breathSparkSystem = new ParticleSystem({
       duration: 5,
       looping: true,
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
-      shape: new ConeEmitter({ radius: 0.24, angle: 0.3, thickness: 0.9 }),
-      startLife: new IntervalValue(0.45, 0.82),
-      startSpeed: new IntervalValue(16, 28),
-      startSize: new IntervalValue(0.24, 0.5),
-      startColor: new ConstantColor(new QVec4(0.95, 0.88, 1.0, 1)),
+      shape: new ConeEmitter({ radius: 0.22, angle: 0.24, thickness: 0.85 }),
+      startLife: new IntervalValue(0.38, 0.72),
+      startSpeed: new IntervalValue(14, 24),
+      startSize: new IntervalValue(0.11, 0.22),
+      startColor: new ConstantColor(new QVec4(1.0, 0.76, 0.22, 1)),
       renderMode: RenderMode.BillBoard,
-      material: this.sparkSpriteMat,
+      material: this.breathEmberMat,
       behaviors: [
-        new SizeOverLife(makeLinearCurve(1.0, 0.14)),
-        new LimitSpeedOverLife(makeLinearCurve(3.0, 1.2), 0.13),
+        new SizeOverLife(makeLinearCurve(1.0, 0.22)),
+        new LimitSpeedOverLife(makeLinearCurve(3.2, 1.0), 0.14),
         new ColorOverLife(
           new Gradient(
             [
-              [new QVec3(1.0, 0.92, 0.52), 0],
-              [new QVec3(0.75, 0.52, 0.99), 0.35],
-              [new QVec3(0.66, 0.33, 0.97), 0.72],
-              [new QVec3(0.35, 0.29, 0.44), 1],
+              [new QVec3(1.0, 0.722, 0.180), 0],     // #ffb82e warm amber ember
+              [new QVec3(1.0, 0.416, 0.0), 0.45],    // #ff6a00 glowing orange ember
+              [new QVec3(0.72, 0.20, 0.04), 0.80],   // cooling red-amber coal
+              [new QVec3(0.16, 0.12, 0.24), 1],      // #28203d dark ash
             ],
             [
               [1, 0],
@@ -859,67 +870,72 @@ export class VfxSystem {
             ],
           ),
         ),
-        new Noise(new ConstantValue(0.4), new ConstantValue(1.4), new ConstantValue(0.7)),
-        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(4.8)),
+        new Noise(new ConstantValue(0.38), new ConstantValue(1.4), new ConstantValue(0.7)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.2)),
       ],
     });
     this.root.add(this.breathSparkSystem.emitter);
     this.batchRenderer.addSystem(this.breathSparkSystem);
 
-    // Layer 4b — Dark ash flecks drifting upward out of the rolling dark smoke clouds
+    // Layer 4b — Tiny dark charcoal ink flecks (#140f1d / #28203d) drifting upward around outer plumes
     this.breathAshSystem = new ParticleSystem({
       duration: 5,
       looping: true,
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
-      shape: new ConeEmitter({ radius: 0.32, angle: 0.36, thickness: 0.9 }),
+      shape: new ConeEmitter({ radius: 0.34, angle: 0.34, thickness: 0.9 }),
       startLife: new IntervalValue(0.55, 0.95),
-      startSpeed: new IntervalValue(12, 22),
-      startSize: new IntervalValue(0.18, 0.38),
+      startSpeed: new IntervalValue(11, 21),
+      startSize: new IntervalValue(0.11, 0.24),
       startRotation: new IntervalValue(0, Math.PI * 2),
-      startColor: new ConstantColor(new QVec4(0.14, 0.11, 0.2, 1)),
+      startColor: new ConstantColor(new QVec4(0.11, 0.09, 0.17, 1)),
       renderMode: RenderMode.BillBoard,
-      material: this.sparkSpriteMat,
+      material: this.breathEmberMat,
       behaviors: [
-        new SizeOverLife(makeLinearCurve(1.0, 0.2)),
-        new LimitSpeedOverLife(makeLinearCurve(2.5, 0.8), 0.14),
+        new SizeOverLife(makeLinearCurve(1.0, 0.25)),
+        new LimitSpeedOverLife(makeLinearCurve(2.4, 0.7), 0.15),
         new RotationOverLife(new IntervalValue(-4.5, 4.5)),
         new Noise(new ConstantValue(0.45), new ConstantValue(1.5), new ConstantValue(0.8)),
-        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.6)),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(4.2)),
       ],
     });
     this.root.add(this.breathAshSystem.emitter);
     this.batchRenderer.addSystem(this.breathAshSystem);
 
-    // Secondary outer cel-shaded dark smoke curl wrapping the main flame-to-smoke billows
+    // Secondary outer billowing 3-tone dark smoke clouds (starts at frame 8 -> 100% pure lush cel-shaded dark smoke!)
     this.breathSmokeSystem = new ParticleSystem({
       duration: 5,
       looping: true,
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
-      shape: new ConeEmitter({ radius: 0.38, angle: 0.34, thickness: 0.88 }),
-      startLife: new IntervalValue(0.55, 0.9),
-      startSpeed: new IntervalValue(12, 22),
-      startSize: new IntervalValue(1.9, 3.25),
+      shape: new ConeEmitter({ radius: 0.42, angle: 0.34, thickness: 0.88 }),
+      startLife: new IntervalValue(0.58, 0.95),
+      startSpeed: new IntervalValue(11, 21),
+      startSize: new IntervalValue(2.0, 3.45),
       startRotation: new IntervalValue(0, Math.PI * 2),
-      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
-      uTileCount: 4,
-      vTileCount: 4,
+      startColor: new ConstantColor(new QVec4(1.0, 1.0, 1.0, 1)),
+      uTileCount: 6,
+      vTileCount: 6,
       renderMode: RenderMode.BillBoard,
-      material: this.smokeSpriteMat,
+      material: this.blackFlameSpriteMat,
       behaviors: [
-        new SizeOverLife(makeSmokeSizeCurve()),
-        new FrameOverLife(makeLinearCurve(0, 15.9)),
-        new RotationOverLife(new IntervalValue(-2.8, 2.8)),
-        new LimitSpeedOverLife(makeLinearCurve(3.8, 1.1), 0.15),
-        new Noise(new ConstantValue(0.6), new ConstantValue(2.0), new ConstantValue(0.9)),
-        new TurbulenceField(
-          new QVec3(1.4, 1.4, 1.4),
-          2,
-          new QVec3(0.9, 1.1, 0.9),
-          new QVec3(0.5, 0.6, 0.5),
+        new SizeOverLife(
+          new PiecewiseBezier([
+            [new Bezier(0.48, 1.12, 1.54, 1.72), 0],
+            [new Bezier(1.72, 1.78, 1.58, 1.12), 0.55],
+          ]),
         ),
-        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(6.6)),
+        new FrameOverLife(makeLinearCurve(8, 35.9)),
+        new RotationOverLife(new IntervalValue(-2.4, 2.4)),
+        new LimitSpeedOverLife(makeLinearCurve(3.6, 0.9), 0.16),
+        new Noise(new ConstantValue(0.6), new ConstantValue(2.0), new ConstantValue(0.95)),
+        new TurbulenceField(
+          new QVec3(1.45, 1.45, 1.45),
+          2,
+          new QVec3(0.95, 1.2, 0.95),
+          new QVec3(0.5, 0.65, 0.5),
+        ),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(7.6)),
       ],
     });
     this.root.add(this.breathSmokeSystem.emitter);
@@ -1086,13 +1102,13 @@ export class VfxSystem {
       startSize: new IntervalValue(1.35, 2.35),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 0.82, 0.46, 1)),
-      uTileCount: 4,
-      vTileCount: 4,
+      uTileCount: 6,
+      vTileCount: 6,
       renderMode: RenderMode.BillBoard,
       material: this.blackFlameSpriteMat,
       behaviors: [
         new SizeOverLife(makeLinearCurve(0.85, 1.35)),
-        new FrameOverLife(makeLinearCurve(0, 11.5)),
+        new FrameOverLife(makeLinearCurve(0, 25.5)),
         new ColorOverLife(
           new Gradient(
             [
@@ -1647,9 +1663,9 @@ export class VfxSystem {
         : BEAST_BREATH_MIN_LENGTH + power * (BEAST_BREATH_MAX_LENGTH - BEAST_BREATH_MIN_LENGTH);
       const growT = Math.min(1, state.actionTimer / 0.065);
       const beamLen = Math.max(0.8, targetLen * growT);
-      // Layer 1 nozzle stays strictly compact (30-35% of total range) so there is NO rigid laser cone
-      const nozzleLen = Math.max(0.75, beamLen * (0.3 + power * 0.05));
-      const widthScale = isQuick ? 0.55 : 0.68 + power * 0.52;
+      // Layer 1 fiery ignition nozzle stays strictly anchored at the jaws (first 19-24% of range ONLY)
+      const nozzleLen = Math.max(0.68, beamLen * (0.19 + power * 0.05));
+      const widthScale = isQuick ? 0.5 : 0.62 + power * 0.44;
       const fade = p > 0.72 ? Math.max(0, 1 - (p - 0.72) / 0.28) : 1.0;
 
       this.breathBeamGroup.visible = true;
@@ -1676,10 +1692,11 @@ export class VfxSystem {
       streamLife.a = isQuick ? 0.48 : 0.55 + power * 0.2;
       streamLife.b = isQuick ? 0.64 : 0.72 + power * 0.23;
 
-      const streamRate = fade > 0.14 ? 68 + power * 48 : 0;
-      const sparkRate = fade > 0.15 ? 42 + power * 36 : 0;
-      const ashRate = fade > 0.15 ? 30 + power * 28 : 0;
-      const smokeRate = fade > 0.12 ? 32 + power * 26 : 0;
+      const streamRate = fade > 0.14 ? 74 + power * 52 : 0;
+      // Subtle understated fiery embers inside lower/inner crevices of dark smoke (no oversized star bursts!)
+      const sparkRate = fade > 0.16 ? 18 + power * 18 : 0;
+      const ashRate = fade > 0.15 ? 24 + power * 22 : 0;
+      const smokeRate = fade > 0.12 ? 38 + power * 30 : 0;
       const mistRate = fade > 0.12 ? 14 + power * 12 : 0;
       (this.breathStreamSystem.emissionOverTime as ConstantValue).value = streamRate;
       (this.breathSparkSystem.emissionOverTime as ConstantValue).value = sparkRate;
@@ -1692,8 +1709,8 @@ export class VfxSystem {
       const aimZ = mouthPos.z + state.breathDirZ * 10;
       this.breathStreamSystem.emitter.position.copy(mouthPos);
       this.breathStreamSystem.emitter.lookAt(aimX, aimY, aimZ);
-      this.breathSparkSystem.emitter.position.copy(mouthPos);
-      this.breathSparkSystem.emitter.lookAt(aimX, aimY, aimZ);
+      this.breathSparkSystem.emitter.position.set(mouthPos.x, mouthPos.y - 0.18, mouthPos.z);
+      this.breathSparkSystem.emitter.lookAt(aimX, mouthPos.y - 1.55, aimZ);
       this.breathAshSystem.emitter.position.copy(mouthPos);
       this.breathAshSystem.emitter.lookAt(aimX, aimY, aimZ);
       this.breathSmokeSystem.emitter.position.copy(mouthPos);
@@ -1763,8 +1780,8 @@ export class VfxSystem {
         (Math.random() - 0.5) * 1.1,
         2.0 + Math.random() * 1.7,
         (Math.random() - 0.5) * 1.1,
-        Math.random() < 0.55 ? 0xff6a00 : Math.random() < 0.5 ? 0xffd93b : 0xa855f7,
-        0.32,
+        Math.random() < 0.55 ? 0xff6a00 : 0xffb82e,
+        0.24,
         0.38,
         3.2,
         false,
@@ -1899,43 +1916,59 @@ export class VfxSystem {
         mouthPos.y,
         mouthPos.z,
         vx,
-        (Math.random() - 0.3) * 5.0,
+        (Math.random() - 0.3) * 4.2,
         vz,
-        i % 3 === 0 ? 0xfff3b0 : i % 3 === 1 ? 0xffd93b : 0x584a70,
-        fullCharge ? 0.85 : 0.62,
-        0.36,
+        i % 3 === 0 ? 0xffb82e : i % 3 === 1 ? 0xff6a00 : 0x140f1d,
+        fullCharge ? 0.42 : 0.32,
+        0.34,
         9.0,
       );
     }
 
+    // Compact molten orange-gold muzzle ignition flash strictly at the jaws (zero washed-out white puff!)
     const flash = new ParticleSystem({
       autoDestroy: true,
       looping: false,
-      duration: 0.16,
+      duration: 0.14,
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(fullCharge ? 5 : 3),
+          count: new ConstantValue(fullCharge ? 4 : 2),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
-      shape: new SphereEmitter({ radius: 0.35, thickness: 0.6 }),
-      startLife: new IntervalValue(0.12, 0.2),
-      startSpeed: new IntervalValue(1.5, 4.5),
-      startSize: new IntervalValue(fullCharge ? 2.8 : 1.8, fullCharge ? 4.2 : 2.6),
-      startColor: new ConstantColor(new QVec4(1.0, 0.9, 0.38, 1)),
+      shape: new SphereEmitter({ radius: 0.25, thickness: 0.5 }),
+      startLife: new IntervalValue(0.09, 0.15),
+      startSpeed: new IntervalValue(1.2, 3.2),
+      startSize: new IntervalValue(fullCharge ? 1.5 : 1.0, fullCharge ? 2.3 : 1.6),
+      startColor: new ConstantColor(new QVec4(1.0, 0.56, 0.12, 1)),
       renderMode: RenderMode.BillBoard,
-      material: this.sparkSpriteMat,
-      behaviors: [new SizeOverLife(makeLinearCurve(1.0, 0.1))],
+      material: this.breathEmberMat,
+      behaviors: [
+        new SizeOverLife(makeLinearCurve(1.0, 0.15)),
+        new ColorOverLife(
+          new Gradient(
+            [
+              [new QVec3(1.0, 0.85, 0.23), 0],
+              [new QVec3(1.0, 0.45, 0.06), 0.55],
+              [new QVec3(0.42, 0.16, 0.58), 1],
+            ],
+            [
+              [1, 0],
+              [1, 1],
+            ],
+          ),
+        ),
+      ],
     });
     flash.emitter.position.copy(mouthPos);
     this.registerTransient(flash);
 
-    // Billowing smoky ignition burst shooting forward from the muzzle
+    // Billowing smoky ignition burst shooting forward from the muzzle using lush 36-frame dark smoke sheet
     const smokeBlast = new ParticleSystem({
       autoDestroy: true,
       looping: false,
@@ -1945,28 +1978,33 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(fullCharge ? 20 : 12),
+          count: new ConstantValue(fullCharge ? 18 : 11),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
-      shape: new ConeEmitter({ radius: 0.42, angle: 0.5, thickness: 0.85 }),
-      startLife: new IntervalValue(0.45, 0.82),
+      shape: new ConeEmitter({ radius: 0.4, angle: 0.46, thickness: 0.85 }),
+      startLife: new IntervalValue(0.48, 0.85),
       startSpeed: new IntervalValue(fullCharge ? 9 : 6, fullCharge ? 18 : 13),
       startSize: new IntervalValue(fullCharge ? 2.2 : 1.7, fullCharge ? 3.5 : 2.6),
       startRotation: new IntervalValue(0, Math.PI * 2),
-      startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
-      uTileCount: 4,
-      vTileCount: 4,
+      startColor: new ConstantColor(new QVec4(1.0, 1.0, 1.0, 1)),
+      uTileCount: 6,
+      vTileCount: 6,
       renderMode: RenderMode.BillBoard,
-      material: this.smokeSpriteMat,
+      material: this.blackFlameSpriteMat,
       behaviors: [
-        new SizeOverLife(makeSmokeSizeCurve()),
-        new FrameOverLife(makeLinearCurve(0, 15.9)),
-        new RotationOverLife(new IntervalValue(-2.8, 2.8)),
-        new LimitSpeedOverLife(makeLinearCurve(2.2, 2.2), 0.14),
-        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(4.2)),
+        new SizeOverLife(
+          new PiecewiseBezier([
+            [new Bezier(0.45, 1.15, 1.55, 1.7), 0],
+            [new Bezier(1.7, 1.65, 1.45, 1.05), 0.55],
+          ]),
+        ),
+        new FrameOverLife(makeLinearCurve(4, 35.9)),
+        new RotationOverLife(new IntervalValue(-2.4, 2.4)),
+        new LimitSpeedOverLife(makeLinearCurve(2.2, 1.1), 0.14),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(5.2)),
       ],
     });
     smokeBlast.emitter.position.copy(mouthPos);
@@ -1984,9 +2022,9 @@ export class VfxSystem {
     dirX: number,
     dirZ: number,
   ): void {
-    // 4 charred flying debris chunks trailing dark smoke wisps + 4 bright purple-gold embers
-    const charredColors = [0x140f1d, 0x251e38, 0x140f1d, 0x2f2542];
-    const emberColors = [0xa855f7, 0x7c3aed, 0xffd93b, 0xc084fc];
+    // 4 charred flying debris chunks trailing dark smoke wisps + 4 subtle warm fiery ember specks
+    const charredColors = [0x140f1d, 0x28203d, 0x140f1d, 0x28203d];
+    const emberColors = [0xffb82e, 0xff6a00, 0xd9480f, 0x4c1d95];
     for (let i = 0; i < 4; i++) {
       const spread = (Math.random() - 0.5) * 1.1;
       const spd = 4.8 + Math.random() * 6.5;
@@ -2015,8 +2053,8 @@ export class VfxSystem {
         4.2 + Math.random() * 4.8,
         (dirZ + dirX * spread) * spd,
         emberColors[i],
-        0.58 + Math.random() * 0.3,
-        0.52,
+        0.34 + Math.random() * 0.16,
+        0.48,
         11,
         false,
       );
@@ -2053,8 +2091,8 @@ export class VfxSystem {
         (dirX - dirZ * spread) * spd,
         3.2 + Math.random() * 2.5,
         (dirZ + dirX * spread) * spd,
-        i === 0 ? 0x140f1d : 0xa855f7,
-        0.58,
+        i === 0 ? 0x140f1d : 0xff6a00,
+        i === 0 ? 0.54 : 0.30,
         0.48,
         12,
         i === 0,
@@ -3821,8 +3859,8 @@ export class VfxSystem {
               (Math.random() - 0.5) * 1.1,
               2.1 + Math.random() * 1.8,
               (Math.random() - 0.5) * 1.1,
-              Math.random() < 0.35 ? 0xffd93b : 0xa855f7,
-              0.38,
+              Math.random() < 0.55 ? 0xffb82e : 0xff6a00,
+              0.24,
               0.42,
               2.5,
               false,
@@ -4052,6 +4090,8 @@ export class VfxSystem {
     this.breathMistSystem.dispose();
     this.breathChargeSmokeSystem.dispose();
     this.blackFlameSpriteMat.dispose();
+    this.breathEmberMat.dispose();
+    this.breathEmberDotTex.dispose();
     this.sparkSpriteMat.dispose();
     this.blackFlameSheetTex.dispose();
     this.breathChargeOrb.geometry.dispose();

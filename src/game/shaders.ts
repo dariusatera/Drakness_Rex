@@ -1238,26 +1238,30 @@ export function createBlackFlameOrbMaterial(): {
         float viewDot = abs(dot(normalize(vObjNormal), V));
         float fullFlash = step(0.95, uCharge) * (0.5 + 0.5 * sin(uTime * 32.0));
 
-        vec3 abyss = vec3(0.039, 0.027, 0.063);      // #0a0710
-        vec3 violetMid = vec3(0.184, 0.145, 0.259);  // #2f2542
-        vec3 violetRim = vec3(0.345, 0.290, 0.439);  // #584a70
-        vec3 gold = vec3(1.0, 0.851, 0.231);         // #ffd93b
-        vec3 whiteHot = vec3(1.0, 0.953, 0.690);     // #fff3b0
+        vec3 abyss = vec3(0.035, 0.027, 0.059);       // #09070f pitch black smoke
+        vec3 deepViolet = vec3(0.298, 0.114, 0.584);  // #4c1d95 dark violet edge
+        vec3 violetRim = vec3(0.427, 0.157, 0.851);   // #6d28d9 deep dark-violet flame
+        vec3 emberOrange = vec3(0.851, 0.282, 0.059); // #d9480f molten deep orange
+        vec3 blazeOrange = vec3(1.0, 0.478, 0.094);   // #ff7a18 bright molten orange
+        vec3 gold = vec3(1.0, 0.851, 0.231);          // #ffd93b hot golden core
 
         vec3 col = abyss;
-        if (cut > 0.42 && cut < 0.56) {
-          col = violetMid;
+        if (cut > 0.44 && cut < 0.58) {
+          col = deepViolet;
         }
         if (cut > 0.68 || viewDot < 0.34) {
           col = violetRim;
         }
-        // Searing golden-amber cracks & bright inner incandescent core
-        float crack = smoothstep(0.56, 0.72, viewDot * 0.72 + f * 0.45 + uCharge * 0.18 + fullFlash * 0.22);
-        if (crack > 0.55) {
-          col = gold;
+        // Fierce molten orange-gold inner fire (zero washed-out pure white)
+        float crack = smoothstep(0.52, 0.78, viewDot * 0.68 + f * 0.44 + uCharge * 0.20 + fullFlash * 0.22);
+        if (crack > 0.35) {
+          col = emberOrange;
         }
-        if (crack > 0.86 || (fullFlash > 0.65 && cut > 0.52)) {
-          col = whiteHot;
+        if (crack > 0.60) {
+          col = blazeOrange;
+        }
+        if (crack > 0.82 || (fullFlash > 0.68 && cut > 0.54)) {
+          col = gold;
         }
 
         gl_FragColor = vec4(col, 1.0);
@@ -1269,9 +1273,9 @@ export function createBlackFlameOrbMaterial(): {
 }
 
 /**
- * Layer 1 — Short high-pressure ignition nozzle jet right out of the jaws (first 30-35% of range).
- * Searing white-gold -> gold -> vivid purple throat flash immediately wrapped in jagged pitch-black flame,
- * tearing aggressively at the tip via hard-edged FBM discard so it hands off into Layer 2 rolling billows.
+ * Layer 1 — Tight high-pressure molten ignition nozzle strictly anchored at the jaws (first 20-25% of range).
+ * Fiercely boiling molten orange-gold core (#ffd93b -> #ff7a18 -> #d9480f) laced with deep dark-violet
+ * flame rim (#6d28d9 / #4c1d95), immediately swallowed by pitch-black oil smoke (#09070f / #140f1d).
  */
 export function createBlackFlameBeamMaterial(isInnerCore = false): {
   material: THREE.ShaderMaterial;
@@ -1303,12 +1307,12 @@ export function createBlackFlameBeamMaterial(isInnerCore = false): {
 
       void main() {
         vAlong = clamp(uv.y, 0.0, 1.0);
-        vec3 nCoord = vec3(position.xy * 1.9, position.z * 2.2 - uTime * 14.0);
+        vec3 nCoord = vec3(position.xy * 2.1, position.z * 2.5 - uTime * 15.0);
         float flick = snoise(nCoord);
-        float flick2 = snoise(nCoord * 2.3 + vec3(3.7, -2.1, -uTime * 8.5));
-        float amp = (flick * 0.62 + flick2 * 0.38) * (0.14 + 0.48 * vAlong) * (0.7 + 0.5 * uPower);
+        float flick2 = snoise(nCoord * 2.4 + vec3(3.7, -2.1, -uTime * 9.5));
+        float amp = (flick * 0.62 + flick2 * 0.38) * (0.12 + 0.42 * vAlong) * (0.7 + 0.45 * uPower);
 
-        // Flare violently perpendicular to the nozzle axis (+Z)
+        // Flare turbulently perpendicular to the nozzle axis (+Z)
         vec2 radial = length(position.xy) > 0.001 ? normalize(position.xy) : vec2(1.0, 0.0);
         vec3 displaced = position + vec3(radial * amp, 0.0);
 
@@ -1334,14 +1338,14 @@ export function createBlackFlameBeamMaterial(isInnerCore = false): {
       ${SIMPLEX_FBM_GLSL}
 
       void main() {
-        vec3 p = vLocalPos * vec3(2.8, 2.8, 2.0) - vec3(0.0, 0.0, uTime * 15.5);
+        vec3 p = vLocalPos * vec3(3.0, 3.0, 2.2) - vec3(0.0, 0.0, uTime * 16.5);
         float f = smokeFbm(p) * 0.5 + 0.5;
         float streak = mix(f, vNoise, 0.38);
 
-        // Aggressive hard-edged tear after 45% length so the nozzle shreds cleanly into rolling billows
-        float tipErode = smoothstep(0.45, 1.0, vAlong) * 0.86;
+        // Shred cleanly past 42% nozzle length so tight mouth fire hands straight off into dark billowing smoke
+        float tipErode = smoothstep(0.42, 1.0, vAlong) * 0.88;
         float fadeErode = (1.0 - uFade) * 0.94;
-        float cut = 0.22 + tipErode + fadeErode;
+        float cut = 0.20 + tipErode + fadeErode;
         if (streak < cut) {
           discard;
         }
@@ -1350,46 +1354,47 @@ export function createBlackFlameBeamMaterial(isInnerCore = false): {
         if (!gl_FrontFacing) N = -N;
         float rim = 1.0 - abs(dot(N, normalize(vViewDir)));
 
-        vec3 abyss = vec3(0.039, 0.027, 0.063);      // #0a0710
-        vec3 violetMid = vec3(0.184, 0.145, 0.259);  // #2f2542
-        vec3 purple = vec3(0.659, 0.333, 0.969);     // #a855f7 vivid purple flame
-        vec3 deepPurple = vec3(0.486, 0.227, 0.929); // #7c3aed deep electric purple
-        vec3 gold = vec3(1.0, 0.851, 0.231);         // #ffd93b
-        vec3 whiteHot = vec3(1.0, 0.953, 0.690);     // #fff3b0
+        vec3 pitchBlack  = vec3(0.035, 0.027, 0.059); // #09070f pitch-black oil smoke
+        vec3 smokeCore   = vec3(0.078, 0.059, 0.114); // #140f1d deep smoke core
+        vec3 smokeMid    = vec3(0.157, 0.125, 0.239); // #28203d smoky midtone
+        vec3 darkViolet  = vec3(0.298, 0.114, 0.584); // #4c1d95 deep dark-violet rim
+        vec3 violetFlame = vec3(0.427, 0.157, 0.851); // #6d28d9 dark-violet flame edge
+        vec3 deepOrange  = vec3(0.851, 0.282, 0.059); // #d9480f molten ember orange
+        vec3 hotOrange   = vec3(1.0,   0.478, 0.094); // #ff7a18 blazing orange fire
+        vec3 moltenGold  = vec3(1.0,   0.851, 0.231); // #ffd93b intense jaw-core gold
 
-        vec3 col = abyss;
+        vec3 col = pitchBlack;
         ${
           isInnerCore
             ? /* glsl */ `
-          float throat = 1.0 - smoothstep(0.05, 0.78, vAlong);
-          col = purple;
-          if (throat * 0.75 + streak * 0.38 > 0.54) {
-            col = gold;
-          }
-          if (throat * 0.92 + streak * 0.32 > 0.80 && vAlong < 0.45) {
-            col = whiteHot;
-          }
+          // Intense directional molten fire tongue anchored right inside/outside the open jaws
+          float heat = clamp((1.0 - smoothstep(0.0, 0.86, vAlong)) * 0.85 + streak * 0.35, 0.0, 1.0);
+          col = darkViolet;
+          if (heat > 0.32) col = deepOrange;
+          if (heat > 0.54) col = hotOrange;
+          if (heat > 0.78 && vAlong < 0.52) col = moltenGold;
         `
             : /* glsl */ `
-          // Searing white-gold -> gold -> vivid purple throat flash wrapped in jagged pitch-black flame
-          float throatGlow = 1.0 - smoothstep(0.02, 0.42, vAlong);
-          if (throatGlow > 0.66) {
-            col = whiteHot;
-          } else if (throatGlow > 0.36) {
-            col = gold;
-          } else if (throatGlow > 0.14 && f > 0.45) {
-            col = purple;
+          // Molten orange-gold mouth ignition laced with dark-violet rim, rapidly swallowed by pitch-black smoke
+          float throatHeat = 1.0 - smoothstep(0.04, 0.56, vAlong);
+          float fireMix = throatHeat * 0.82 + f * 0.32;
+          if (throatHeat > 0.62 && f > 0.35) {
+            col = moltenGold;
+          } else if (fireMix > 0.58 && vAlong < 0.48) {
+            col = hotOrange;
+          } else if (fireMix > 0.42 && vAlong < 0.62) {
+            col = deepOrange;
+          } else if (rim > 0.48 && vAlong < 0.66 && f > 0.44) {
+            col = f > 0.62 ? violetFlame : darkViolet;
           } else {
-            col = abyss;
-            // Crackling vivid purple edge flickers along nozzle rim & dissolving tongues
-            if (streak < cut + 0.10) {
-              col = f > 0.56 ? purple : deepPurple;
-            } else if (rim > 0.52 && vAlong < 0.78) {
-              col = f > 0.55 ? gold : purple;
-            } else if (f > 0.74 && vAlong < 0.68) {
-              col = purple;
-            } else if (rim > 0.38) {
-              col = violetMid;
+            // Pitch-black smoke swallowing the jet forward
+            col = pitchBlack;
+            if (streak < cut + 0.08 && vAlong < 0.58) {
+              col = darkViolet;
+            } else if (rim > 0.52) {
+              col = smokeMid;
+            } else if (f > 0.56) {
+              col = smokeCore;
             }
           }
         `
@@ -1404,8 +1409,8 @@ export function createBlackFlameBeamMaterial(isInnerCore = false): {
 }
 
 /**
- * Layer 3 — Shared shader for flickering jagged black-and-purple ground fire tongues
- * licking upward from smoldering scorched ground patches.
+ * Layer 3 — Shared shader for flickering jagged black-and-amber ground fire tongues
+ * licking upward from smoldering scorched ground patches (cohesive with burnt grass & dark smoke).
  */
 export function createGroundFlameTongueMaterial(): {
   material: THREE.ShaderMaterial;
@@ -1456,19 +1461,19 @@ export function createGroundFlameTongueMaterial(): {
           discard;
         }
 
-        vec3 abyss = vec3(0.039, 0.027, 0.063);      // #0a0710
-        vec3 violetRim = vec3(0.345, 0.290, 0.439);  // #584a70
-        vec3 purple = vec3(0.659, 0.333, 0.969);     // #a855f7 vivid purple flame
-        vec3 deepPurple = vec3(0.486, 0.227, 0.929); // #7c3aed
-        vec3 gold = vec3(1.0, 0.851, 0.231);         // #ffd93b
+        vec3 abyss      = vec3(0.035, 0.027, 0.059); // #09070f pitch smoke flame body
+        vec3 smokeMid   = vec3(0.157, 0.125, 0.239); // #28203d dark smoke crest
+        vec3 darkViolet = vec3(0.298, 0.114, 0.584); // #4c1d95 restrained dark-violet rim
+        vec3 deepOrange = vec3(0.851, 0.282, 0.059); // #d9480f molten ember base
+        vec3 warmAmber  = vec3(1.0,   0.722, 0.180); // #ffb82e hot base core
 
         vec3 col = abyss;
-        if (vUv.y < 0.34 && centerDist < 0.42) {
-          col = vUv.y < 0.16 ? gold : purple;
-        } else if (mask < 0.14) {
-          col = vUv.y < 0.52 ? purple : violetRim;
-        } else if (vUv.y < 0.5 && f > 0.68) {
-          col = deepPurple;
+        if (vUv.y < 0.34 && centerDist < 0.44) {
+          col = vUv.y < 0.16 ? warmAmber : deepOrange;
+        } else if (mask < 0.13) {
+          col = vUv.y < 0.45 ? deepOrange : (vUv.y < 0.72 ? darkViolet : smokeMid);
+        } else if (vUv.y < 0.45 && f > 0.66) {
+          col = darkViolet;
         }
 
         gl_FragColor = vec4(col, 1.0);
@@ -1480,15 +1485,17 @@ export function createGroundFlameTongueMaterial(): {
 }
 
 /**
- * Generates a crisp 256x256 (4x4 grid of 16x16 chunky pixels, NearestFilter)
- * 3-stage Fire-to-Smoke-to-Erosion flamethrower billow sprite sheet for `three.quarks`:
- * - Frames 0-4  (age 0.00-0.28): Blazing dark fire — #09070f core with vivid purple #a855f7 / #7c3aed & #ffd93b rim flickers
- * - Frames 5-11 (age 0.28-0.75): Thick churning 3-tone cel-shaded charcoal-violet smoke (#140f1d / #2f2542 / #584a70)
- * - Frames 12-15 (age 0.75-1.00): Hard-edged pixel-art noise alpha erosion tearing into ragged ink shreds
+ * Generates a crisp 384x384 (6x6 = 36-frame grid of 16x16 chunky pixel cells, NearestFilter)
+ * billowing dark-smoke flamethrower sprite sheet for `three.quarks`:
+ * - IMPORTANT: `three.quarks` maps `uvTile = 0` to TOP-LEFT (`canvas y = 0`) and `uvTile = 35` to BOTTOM-RIGHT (`canvas y = 320`),
+ *   so `tileY = row * tileSize` plays strictly in forward chronological order (ZERO backwards star artifacts at the far tip!).
+ * - Frames 0-6   (age 0.00-0.19): Tight boiling molten oil-smoke right out of jaws (#ffd93b -> #ff7a18 -> #d9480f core, subtle #4c1d95 rim, immediately wrapped in #09070f)
+ * - Frames 7-24  (age 0.20-0.69): Lush, rounded cumulonimbus 3-tone cel-shaded dark smoke (#09070f / #140f1d / #28203d / #4e406b sunlit top rim) with animated FBM curl boil
+ * - Frames 25-35 (age 0.70-1.00): Hard-edged pixel-art noise alpha erosion tearing cleanly into tiny floating dark charcoal ink flecks (#140f1d / #28203d) — ZERO pure-white or neon-purple pixels!
  */
 export function createPixelBlackFlameSheetTexture(): THREE.CanvasTexture {
-  const cols = 4;
-  const rows = 4;
+  const cols = 6;
+  const rows = 6;
   const cellRes = 16;
   const pxScale = 4;
   const tileSize = cellRes * pxScale;
@@ -1518,98 +1525,128 @@ export function createPixelBlackFlameSheetTexture(): THREE.CanvasTexture {
     );
   };
   const fbm2 = (x: number, y: number, s: number) =>
-    noise2(x, y, s) * 0.62 + noise2(x * 2.1, y * 2.1, s + 7.1) * 0.38;
+    noise2(x, y, s) * 0.60 + noise2(x * 2.15, y * 2.15, s + 7.1) * 0.40;
 
-  const FIRE_CORE = '#09070f';
-  const FIRE_PURPLE = '#a855f7';
-  const FIRE_DEEP_PURPLE = '#7c3aed';
-  const FIRE_GOLD = '#ffd93b';
-  const WHITE_HOT = '#f3e8ff';
+  // Cohesive palette matching T-Rex body, Meteor Slam, and molten mouth ignition (ZERO pure-white, ZERO neon-purple!)
+  const ABYSS_SHADOW = '#09070f';
   const SMOKE_CORE = '#140f1d';
-  const SMOKE_MID = '#2f2542';
-  const SMOKE_RIM = '#584a70';
+  const SMOKE_MID = '#28203d';
+  const SMOKE_HIGHLIGHT = '#4e406b';
+  const DARK_VIOLET_RIM = '#4c1d95';
+  const DEEP_VIOLET_FLAME = '#6d28d9';
+  const MOLTEN_DEEP = '#d9480f';
+  const MOLTEN_ORANGE = '#ff7a18';
+  const MOLTEN_GOLD = '#ffd93b';
 
   const totalFrames = cols * rows;
   for (let frame = 0; frame < totalFrames; frame++) {
     const col = frame % cols;
     const row = Math.floor(frame / cols);
+    // three.quarks billboard shader reads row 0 from top of CanvasTexture (flipY = true)
     const tileX = col * tileSize;
-    const tileY = (rows - 1 - row) * tileSize;
-    const t = frame / (totalFrames - 1);
+    const tileY = row * tileSize;
+    const t = frame / (totalFrames - 1); // 0.0 -> 1.0 chronological particle age
 
-    // Tight jagged fireball at age 0-0.28 -> lush expanding multi-lobe smoke at 0.28-0.75 -> shreds at 0.75-1.0
+    // Smoothly expanding rounded cumulonimbus volume from mouth puff -> lush towering plume
     const radius =
-      frame <= 4
-        ? 0.66 + (frame / 4) * 0.2
-        : frame <= 11
-          ? 0.88 + ((frame - 5) / 6) * 0.08
-          : 0.94;
-    const erode = frame < 11 ? 0 : Math.pow((frame - 10) / 5, 1.1) * 0.98;
+      t < 0.22
+        ? 0.64 + (t / 0.22) * 0.24
+        : t < 0.72
+          ? 0.88 + ((t - 0.22) / 0.50) * 0.10
+          : 0.98;
+    // Clean erosion starts strictly in the tail lifecycle (age 0.70 -> 1.0)
+    const erode = t < 0.68 ? 0.0 : Math.pow((t - 0.68) / 0.32, 1.15) * 1.04;
 
+    // 7 soft, rounded, tumbling cumulonimbus smoke lobes animated smoothly with curling boil motion
+    const phase = frame * 0.24;
     const lobes = [
-      { cx: 0.0, cy: -0.02, r: 0.94 },
-      { cx: -0.3 + Math.sin(frame * 0.75) * 0.07, cy: 0.14, r: 0.66 },
-      { cx: 0.3 + Math.cos(frame * 0.85) * 0.07, cy: 0.08, r: 0.64 },
-      { cx: -0.1, cy: -0.3 + Math.sin(frame * 0.55) * 0.05, r: 0.64 },
-      { cx: 0.22, cy: -0.22, r: 0.55 },
+      { cx: Math.sin(phase * 0.7) * 0.05, cy: -0.02 + Math.cos(phase * 0.5) * 0.04, r: 0.84 },
+      { cx: -0.34 + Math.sin(phase * 0.9) * 0.08, cy: 0.12 + Math.cos(phase * 0.7) * 0.06, r: 0.62 },
+      { cx: 0.33 + Math.cos(phase * 0.85) * 0.08, cy: 0.10 + Math.sin(phase * 0.65) * 0.06, r: 0.60 },
+      { cx: -0.18 + Math.cos(phase * 0.6) * 0.07, cy: -0.30 + Math.sin(phase * 0.8) * 0.05, r: 0.58 },
+      { cx: 0.22 + Math.sin(phase * 0.75) * 0.07, cy: -0.26 + Math.cos(phase * 0.6) * 0.05, r: 0.54 },
+      { cx: 0.02 + Math.sin(phase * 0.5) * 0.06, cy: -0.42 + Math.cos(phase * 0.7) * 0.04, r: 0.48 },
+      { cx: -0.04 + Math.cos(phase * 0.8) * 0.07, cy: 0.32 + Math.sin(phase * 0.5) * 0.04, r: 0.52 },
     ];
 
     for (let py = 0; py < cellRes; py++) {
       for (let px = 0; px < cellRes; px++) {
         const nx = ((px + 0.5) / cellRes) * 2 - 1;
         const ny = ((py + 0.5) / cellRes) * 2 - 1;
-        const dist = Math.hypot(nx, ny);
-        const angle = Math.atan2(ny, nx);
-        const n = fbm2(nx * 2.6 + frame * 0.47, ny * 2.6 - frame * 0.35, 31);
 
-        let field: number;
-        if (frame <= 4) {
-          // Spiky, fierce flame burst silhouette
-          const spike = Math.sin(angle * 5.0 + frame * 1.1) * 0.15;
-          field = 1.0 - dist / radius + spike;
-        } else {
-          // Billowing multi-lobe cel-shaded cloud silhouette
-          field = 0;
-          for (const l of lobes) {
-            field = Math.max(field, 1.0 - Math.hypot(nx - l.cx, ny - l.cy) / (radius * l.r));
+        // Animated FBM curl-boil warp so every cloud visibly rolls and churns as it travels downrange
+        const curlX = (fbm2(nx * 2.2 + phase * 0.45, ny * 2.2 - phase * 0.55, 19) - 0.5) * 0.26;
+        const curlY = (fbm2(nx * 2.2 - phase * 0.35, ny * 2.2 - phase * 0.65, 43) - 0.5) * 0.26;
+        const wx = nx + curlX;
+        const wy = ny + curlY;
+
+        // Smooth union of rounded cumulonimbus lobes (tracks best lobe + secondary lobe for 3D puff crevices)
+        let bestField = -1;
+        let secondField = -1;
+        let bestLobeTop = 0;
+        for (const l of lobes) {
+          const dx = wx - l.cx;
+          const dy = wy - l.cy;
+          const d = Math.hypot(dx, dy) / (radius * l.r);
+          const fVal = 1.0 - d;
+          if (fVal > bestField) {
+            secondField = bestField;
+            bestField = fVal;
+            // Local top-left sunlit shading per individual smoke lobe for crisp 3D cumulonimbus depth!
+            bestLobeTop = (-dy * 0.72 - dx * 0.38) / Math.max(0.25, radius * l.r);
+          } else if (fVal > secondField) {
+            secondField = fVal;
           }
         }
 
-        const density = field * 0.82 + (n - 0.46) * 0.54;
-        const cut = 0.06 + erode * 0.82;
+        const n = fbm2(nx * 2.5 + phase * 0.32, ny * 2.5 - phase * 0.48, 31);
+        const density = bestField * 0.84 + (n - 0.46) * 0.44;
+        const cut = 0.06 + erode * 0.78;
         const fleckNoise = hash2(px + frame * 13.7, py + frame * 29.1, 9);
-        const keepShred = frame >= 12 && frame <= 14 && field > 0.06 && n > 0.58 && fleckNoise > 0.62;
-        if (density <= cut && !keepShred) continue;
+        const keepInkFleck =
+          t >= 0.72 && t <= 0.96 && bestField > -0.04 && n > 0.55 && fleckNoise > 0.66;
+        if (density <= cut && !keepInkFleck) continue;
 
         let fill = SMOKE_CORE;
-        if (frame <= 4) {
-          // Stage 1 (age 0.0-0.28): Abyssal black fire with vivid purple & subtle gold rim flickers
-          fill = FIRE_CORE;
-          if (frame <= 1 && dist < 0.36 && density > 0.52) {
-            fill = WHITE_HOT;
-          } else if (frame <= 2 && dist < 0.45 && density > 0.5) {
-            fill = FIRE_GOLD;
-          } else if (density < cut + 0.15) {
-            fill = n > 0.48 ? FIRE_PURPLE : FIRE_DEEP_PURPLE;
-          } else if (density < cut + 0.25 && n > 0.56) {
-            fill = FIRE_DEEP_PURPLE;
-          }
-        } else if (frame <= 11) {
-          // Stage 2 (age 0.28-0.75): Thick churning 3-tone cel-shaded charcoal-violet smoke
-          const lightTerm = -ny * 0.66 - nx * 0.32 + (n - 0.45) * 0.62;
-          if (frame === 5 && density < cut + 0.11 && n > 0.58) {
-            // Brief cooling purple flicker during fire->smoke transition
-            fill = FIRE_PURPLE;
-          } else if (lightTerm > 0.32) {
-            fill = SMOKE_RIM;
-          } else if (lightTerm > 0.02 && density > cut + 0.1) {
-            fill = SMOKE_MID;
+        if (frame <= 6) {
+          // Stage 1 (age 0.00-0.19): Tight boiling mouth fire immediately swallowed by pitch-black oil smoke
+          const dist = Math.hypot(nx, ny);
+          const fireFade = 1.0 - frame / 6.5; // rapidly cools into smoke before leaving mouth zone
+          const heatVal = (1.0 - dist / (0.68 * radius)) * fireFade + (n - 0.45) * 0.32;
+          if (frame <= 2 && heatVal > 0.68) {
+            fill = MOLTEN_GOLD;
+          } else if (frame <= 4 && heatVal > 0.48) {
+            fill = MOLTEN_ORANGE;
+          } else if (heatVal > 0.30) {
+            fill = MOLTEN_DEEP;
+          } else if (heatVal > 0.16 && density < cut + 0.24) {
+            fill = n > 0.56 ? DEEP_VIOLET_FLAME : DARK_VIOLET_RIM;
           } else {
-            fill = SMOKE_CORE;
+            // Pitch-black outer oil smoke wrapping the fire
+            fill = -ny * 0.6 + n * 0.4 > 0.52 ? SMOKE_MID : ABYSS_SHADOW;
+          }
+        } else if (t < 0.70) {
+          // Stage 2 (age 0.20-0.69): Lush 3-tone cel-shaded cumulonimbus dark smoke (ZERO pure white, ZERO neon purple!)
+          const crevice = Math.max(0, 1.0 - Math.abs(bestField - secondField) * 4.5);
+          const globalSun = -ny * 0.58 - nx * 0.30;
+          const lightBand = globalSun * 0.62 + bestLobeTop * 0.42 + (n - 0.48) * 0.44 - crevice * 0.24;
+
+          if (lightBand > 0.40 && density > cut + 0.04) {
+            fill = SMOKE_HIGHLIGHT; // #4e406b crisp sunlit top contour
+          } else if (lightBand > 0.04 && density > cut + 0.08) {
+            fill = SMOKE_MID;       // #28203d smoky midtone
+          } else if (lightBand < -0.28 || crevice > 0.58) {
+            fill = ABYSS_SHADOW;    // #09070f deep shadow crevice
+          } else {
+            fill = SMOKE_CORE;      // #140f1d deep charcoal core
           }
         } else {
-          // Stage 3 (age 0.75-1.00): Hard-edged noise erosion tearing into ragged ink shreds
-          fill = !keepShred && density > cut + 0.16 && -ny > 0.1 ? SMOKE_MID : SMOKE_CORE;
+          // Stage 3 (age 0.70-1.00): Clean hard-edged ink-shred erosion into dark charcoal flecks (zero bright borders!)
+          if (keepInkFleck) {
+            fill = fleckNoise > 0.84 ? SMOKE_MID : SMOKE_CORE;
+          } else {
+            fill = density > cut + 0.16 && -ny > 0.12 ? SMOKE_MID : SMOKE_CORE;
+          }
         }
 
         ctx.fillStyle = fill;
@@ -1617,6 +1654,31 @@ export function createPixelBlackFlameSheetTexture(): THREE.CanvasTexture {
       }
     }
   }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Generates a crisp 8x8 pixel-art ember/ash speck texture (NearestFilter) with ZERO star points
+ * or white rings, used for understated warm ember specks & floating charcoal flecks in Black Flame Breath.
+ */
+export function createPixelEmberDotTexture(): THREE.CanvasTexture {
+  const size = 8;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+  // Crisp rounded pixel-art speck (6x6 with trimmed corners)
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(2, 1, 4, 6);
+  ctx.fillRect(1, 2, 6, 4);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
