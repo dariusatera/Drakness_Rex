@@ -23,6 +23,14 @@ A **2.5D isometric pixel-art action game** built with **React 19**, **TypeScript
 
 ## Gameplay
 
+### Screenshots
+
+| | |
+| --- | --- |
+| ![Smoke Beast title screen at the farm crossroads](docs/screenshots/title-screen.jpg)<br>**Title screen** — the Smoke Beast idles at the farm crossroads behind the HUD-free title card. | ![Meteor Slam Stage 2 double-shockwave impact over the greenhouses](docs/screenshots/meteor-slam-stage-2.jpg)<br>**Meteor Slam — Stage 2 impact** — the full-charge double shockwave starburst tears through the greenhouse row (HUD: 112 destruction, 4/16 structures, ×19 combo). |
+| ![Black Flame Breath full-charge smoke torrent with ground embers](docs/screenshots/black-flame-breath.jpg)<br>**Black Flame Breath** — a fully charged (`FIRE!`) torrent of rolling black-purple smoke, leaving smoldering ground embers in its path. | ![Blazing Shadow-Wing Skim smoke wing cloud smashing through a greenhouse](docs/screenshots/wing-skim.jpg)<br>**Blazing Shadow-Wing Skim** — the Stage 2 dash combo engulfs a greenhouse in its wing cloud (HUD: 2/16 structures, ×17 combo). |
+| ![Comet Dash elongated smoke streak between two greenhouses](docs/screenshots/comet-dash.jpg)<br>**Comet Dash** — the Beast stretches into a smoke streak as it rockets between the greenhouses. | ![Smoke Slash claw wave ahead of the Beast with an ember trail](docs/screenshots/smoke-slash.jpg)<br>**Smoke Slash** — serrated dark-smoke claw wave fired ahead of the Beast, trailing embers (note the `0.3s` cooldown ticking in the skill bar). |
+
 ### Objective & Core Loop
 
 Darkness Rex is an **open-ended sandbox rampage**: there are no enemies, timers, player health, fail states, or a victory screen. Start from the title screen (**PLAY NOW**), roam the isometric farm, and destroy as much of it as possible, then press **Reset Farm** (`R`) to rebuild everything and go again.
