@@ -875,3 +875,40 @@ test('computeTppPitchAimDistance maps pitch monotonically without horizon snap-b
     prev = d;
   }
 });
+
+test('Meteor Slam lands on exact previewed target even if touch target clears on release', () => {
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  const aimX = state.x + 12.0;
+  const aimZ = state.z + 5.0;
+  input.slamHeld = true;
+  input.slamTargetX = aimX;
+  input.slamTargetZ = aimZ;
+
+  // Charge to full Stage 2 while aiming at (aimX, aimZ)
+  for (let i = 0; i < 95; i++) {
+    stepBeastSimulation(state, input, 0.01);
+  }
+  assert.equal(state.action, 'leap_charge');
+  const previewX = state.leapTargetX;
+  const previewZ = state.leapTargetZ;
+  assert.ok(Math.hypot(previewX - aimX, previewZ - aimZ) < 0.05);
+
+  // Simulate touch finger lift clearing slamTargetX/Z on the release frame
+  input.slamHeld = false;
+  input.slamReleased = true;
+  input.slamTargetX = null;
+  input.slamTargetZ = null;
+
+  let impact: { x: number; z: number } | null = null;
+  for (let i = 0; i < 160; i++) {
+    const ev = stepBeastSimulation(state, input, 0.01);
+    if (ev.slamImpact) {
+      impact = { x: ev.slamImpact.x, z: ev.slamImpact.z };
+      break;
+    }
+  }
+  assert.ok(impact !== null, 'Expected Meteor Slam to impact');
+  assert.ok(Math.abs(impact.x - previewX) < 1e-3, `Expected impact.x=${previewX}, got ${impact.x}`);
+  assert.ok(Math.abs(impact.z - previewZ) < 1e-3, `Expected impact.z=${previewZ}, got ${impact.z}`);
+});

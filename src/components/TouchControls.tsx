@@ -164,12 +164,13 @@ export function TouchControls({
     const dx = e.clientX - cx;
     const dy = e.clientY - cy;
     const dist = Math.hypot(dx, dy);
-    const clamped = Math.min(dist, JOYSTICK_MAX_RADIUS);
+    const maxStickR = JOYSTICK_MAX_RADIUS * inputConfig.touchLayout.scale;
+    const clamped = Math.min(dist, maxStickR);
     const angle = Math.atan2(dy, dx);
     const kx = dist > 0.5 ? Math.cos(angle) * clamped : 0;
     const ky = dist > 0.5 ? Math.sin(angle) * clamped : 0;
 
-    const normMag = clamped / JOYSTICK_MAX_RADIUS;
+    const normMag = clamped / maxStickR;
     if (normMag <= JOYSTICK_DEADZONE) {
       setKnob({ x: kx, y: ky, running: false, active: true });
       onMove(0, 0, false);
@@ -419,7 +420,7 @@ export function TouchControls({
             slotBtnRefs.current[slot],
             e.clientX,
             e.clientY,
-            SKILL_AIM_MAX_RADIUS,
+            SKILL_AIM_MAX_RADIUS * layout.scale,
           );
           slotAimRefs.current[slot] = { axisX: next.axisX, axisY: next.axisY };
           setSlotDrag(slot, next);

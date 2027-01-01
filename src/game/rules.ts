@@ -710,13 +710,16 @@ export function stepBeastSimulation(
       state.z = next.z;
     }
 
-    // Aim ground landing target via cursor raycast (or forward direction if no cursor)
-    const aimed = computeClampedSlamTarget(state, input, state.slamCharge, mods.slamRangeMult);
-    state.leapTargetX = aimed.x;
-    state.leapTargetZ = aimed.z;
+    // Keep already-previewed landing target locked on release frame even if touch target clears
+    const stillAiming = input.slamHeld && !input.slamReleased;
+    if (stillAiming || (input.slamTargetX !== null && input.slamTargetZ !== null)) {
+      const aimed = computeClampedSlamTarget(state, input, state.slamCharge, mods.slamRangeMult);
+      state.leapTargetX = aimed.x;
+      state.leapTargetZ = aimed.z;
+    }
 
-    const aimDx = aimed.x - state.x;
-    const aimDz = aimed.z - state.z;
+    const aimDx = state.leapTargetX - state.x;
+    const aimDz = state.leapTargetZ - state.z;
     if (Math.hypot(aimDx, aimDz) > 0.25) {
       state.targetFacing = Math.atan2(aimDx, aimDz);
       state.facing = turnAngleWeighted(state.facing, state.targetFacing, 6.5, 11.0, dt);

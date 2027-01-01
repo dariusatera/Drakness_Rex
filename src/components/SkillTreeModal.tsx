@@ -68,8 +68,22 @@ const BRANCH_HEADERS: Array<{ text: string; x: number; y: number; color: string 
   { text: 'BITE → BLACK FLAME', x: -750, y: 0, color: '#d8a8ff' },
 ];
 
-const MIN_ZOOM = 0.42;
-const MAX_ZOOM = 1.65;
+const MIN_ZOOM = 0.28;
+const MAX_ZOOM = 2.0;
+const PAN_LIMIT = 1250;
+
+function isCompactViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.innerWidth < 768 || window.innerHeight < 520;
+}
+
+function clampPan(val: number): number {
+  return Math.max(-PAN_LIMIT, Math.min(PAN_LIMIT, val));
+}
+
+function clampZoom(val: number): number {
+  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(val.toFixed(3))));
+}
 
 function getNodeRadius(tier: SkillTreeNode['tier']): number {
   if (tier === 'origin') return 34;
@@ -102,17 +116,30 @@ export function SkillTreeModal({
   onClose,
 }: SkillTreeModalProps) {
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [zoom, setZoom] = useState(0.68);
+  const [zoom, setZoom] = useState(() => (isCompactViewport() ? 0.42 : 0.68));
   const [search, setSearch] = useState('');
+  const [showMobileSearch, setShowMobileSearch] = useState(false);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(ORIGIN_NODE_ID);
-  const [showStats, setShowStats] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(() => !isCompactViewport());
+  const [showStats, setShowStats] = useState(() => !isCompactViewport());
+  const [showMobileLoadout, setShowMobileLoadout] = useState(false);
   const [pendingSkill, setPendingSkill] = useState<ActiveSkillId | null>(null);
 
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const panRef = useRef(pan);
+  const zoomRef = useRef(zoom);
+  panRef.current = pan;
+  zoomRef.current = zoom;
+
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchPrevRef = useRef<{ dist: number; midX: number; midY: number } | null>(null);
   const draggingRef = useRef(false);
   const movedRef = useRef(false);
-  const capturedRef = useRef(false);
+  const pinchedRef = useRef(false);
+  const capturedIdsRef = useRef<Set<number>>(new Set());
   const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
+  const lastPointerTypeRef = useRef<string>('mouse');
 
   const allocatedSet = useMemo(() => new Set(skillTree.allocatedIds), [skillTree.allocatedIds]);
   const modifiers = useMemo(() => computeBeastModifiers(allocatedSet), [allocatedSet]);
@@ -176,57 +203,200 @@ export function SkillTreeModal({
     [allocatedSet],
   );
 
-  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    if ((e.target as Element | null)?.closest('button, input, [data-no-pan="true"]')) return;
-    draggingRef.current = true;
-    movedRef.current = false;
-    capturedRef.current = false;
-    dragStartRef.current = {
-      x: e.clientX,
-      y: e.clientY,
-      panX: pan.x,
-      panY: pan.y,
+  const getSvgMetrics = () => {
+    const svgEl = svgRef.current;
+    if (!svgEl) {
+      return { cx: 0, cy: 0, unitsPerPx: 1.5 };
+    }
+    const rect = svgEl.getBoundingClientRect();
+    // preserveAspectRatio="xMidYMid slice" scales viewBox 1720x1720 by the larger viewport axis
+    const maxDim = Math.max(1, Math.max(rect.width, rect.height));
+    return {
+      cx: rect.left + rect.width / 2,
+      cy: rect.top + rect.height / 2,
+      unitsPerPx: 1720 / maxDim,
     };
   };
 
+  const applyZoomAroundPoint = (clientX: number, clientY: number, nextZoomRaw: number) => {
+    const { cx, cy, unitsPerPx } = getSvgMetrics();
+    const oldZoom = zoomRef.current;
+    const newZoom = clampZoom(nextZoomRaw);
+    if (Math.abs(newZoom - oldZoom) < 1e-4) return;
+    const ptSvgX = (clientX - cx) * unitsPerPx;
+    const ptSvgY = (clientY - cy) * unitsPerPx;
+    const ratio = newZoom / oldZoom;
+    const nextPan = {
+      x: clampPan(ptSvgX - (ptSvgX - panRef.current.x) * ratio),
+      y: clampPan(ptSvgY - (ptSvgY - panRef.current.y) * ratio),
+    };
+    zoomRef.current = newZoom;
+    panRef.current = nextPan;
+    setZoom(newZoom);
+    setPan(nextPan);
+  };
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if ((e.target as Element | null)?.closest('button, input, [data-no-pan="true"]')) return;
+    lastPointerTypeRef.current = e.pointerType;
+
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const count = activePointersRef.current.size;
+
+    if (count === 1) {
+      draggingRef.current = true;
+      movedRef.current = false;
+      pinchedRef.current = false;
+      pinchPrevRef.current = null;
+      dragStartRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        panX: panRef.current.x,
+        panY: panRef.current.y,
+      };
+    } else if (count >= 2) {
+      // Transition cleanly into 2-finger pinch-to-zoom + midpoint pan
+      pinchedRef.current = true;
+      movedRef.current = true;
+      draggingRef.current = false;
+      for (const pid of activePointersRef.current.keys()) {
+        if (!capturedIdsRef.current.has(pid)) {
+          try {
+            e.currentTarget.setPointerCapture(pid);
+            capturedIdsRef.current.add(pid);
+          } catch {
+            // Ignore capture errors on synthetic/cancelled pointers
+          }
+        }
+      }
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      pinchPrevRef.current = {
+        dist,
+        midX: (pts[0].x + pts[1].x) * 0.5,
+        midY: (pts[0].y + pts[1].y) * 0.5,
+      };
+    }
+  };
+
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current) return;
+    if (!activePointersRef.current.has(e.pointerId)) return;
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    const count = activePointersRef.current.size;
+    if (count >= 2) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      const prev = pinchPrevRef.current;
+
+      if (prev && prev.dist > 12 && dist > 12) {
+        const { cx, cy, unitsPerPx } = getSvgMetrics();
+        const oldZoom = zoomRef.current;
+        const newZoom = clampZoom(oldZoom * (dist / prev.dist));
+        const ratio = newZoom / oldZoom;
+
+        const prevMidSvgX = (prev.midX - cx) * unitsPerPx;
+        const prevMidSvgY = (prev.midY - cy) * unitsPerPx;
+        const midSvgX = (midX - cx) * unitsPerPx;
+        const midSvgY = (midY - cy) * unitsPerPx;
+
+        const nextPan = {
+          x: clampPan(midSvgX - (midSvgX - panRef.current.x) * ratio + (midSvgX - prevMidSvgX)),
+          y: clampPan(midSvgY - (midSvgY - panRef.current.y) * ratio + (midSvgY - prevMidSvgY)),
+        };
+        zoomRef.current = newZoom;
+        panRef.current = nextPan;
+        setZoom(newZoom);
+        setPan(nextPan);
+      }
+
+      pinchPrevRef.current = { dist, midX, midY };
+      return;
+    }
+
+    if (!draggingRef.current || pinchedRef.current) return;
     const dx = e.clientX - dragStartRef.current.x;
     const dy = e.clientY - dragStartRef.current.y;
-    if (!movedRef.current && Math.hypot(dx, dy) <= 5) {
+    if (!movedRef.current && Math.hypot(dx, dy) <= 6) {
       return;
     }
     movedRef.current = true;
-    if (!capturedRef.current) {
-      e.currentTarget.setPointerCapture(e.pointerId);
-      capturedRef.current = true;
+    if (!capturedIdsRef.current.has(e.pointerId)) {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        capturedIdsRef.current.add(e.pointerId);
+      } catch {
+        // Ignore capture errors
+      }
     }
-    setPan({
-      x: Math.max(-950, Math.min(950, dragStartRef.current.panX + dx)),
-      y: Math.max(-950, Math.min(950, dragStartRef.current.panY + dy)),
-    });
+    const { unitsPerPx } = getSvgMetrics();
+    const nextPan = {
+      x: clampPan(dragStartRef.current.panX + dx * unitsPerPx),
+      y: clampPan(dragStartRef.current.panY + dy * unitsPerPx),
+    };
+    panRef.current = nextPan;
+    setPan(nextPan);
   };
 
   const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
-    draggingRef.current = false;
-    if (capturedRef.current) {
+    activePointersRef.current.delete(e.pointerId);
+    if (capturedIdsRef.current.has(e.pointerId)) {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
-      capturedRef.current = false;
+      capturedIdsRef.current.delete(e.pointerId);
+    }
+
+    const remaining = activePointersRef.current.size;
+    if (remaining < 2) {
+      pinchPrevRef.current = null;
+    }
+    if (remaining === 1 && pinchedRef.current) {
+      // Smoothly allow remaining finger to keep panning without jumping
+      const [rem] = activePointersRef.current.values();
+      dragStartRef.current = {
+        x: rem.x,
+        y: rem.y,
+        panX: panRef.current.x,
+        panY: panRef.current.y,
+      };
+    } else if (remaining === 0) {
+      draggingRef.current = false;
+      if (pinchedRef.current) {
+        // Keep pinchedRef true briefly so trailing synthetic click never taps a node
+        window.setTimeout(() => {
+          pinchedRef.current = false;
+        }, 60);
+      }
     }
   };
 
   const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    setZoom((z) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number((z * factor).toFixed(3)))));
+    applyZoomAroundPoint(e.clientX, e.clientY, zoomRef.current * factor);
   };
 
   const handleNodeClick = (node: SkillTreeNode) => {
-    if (movedRef.current) return;
+    if (movedRef.current || pinchedRef.current) return;
+    const isTouch = lastPointerTypeRef.current === 'touch';
+    if (isTouch) {
+      // First tap inspects node safely; second tap on the same selected node quick-allocates!
+      if (selectedId !== node.id || !inspectorOpen) {
+        setSelectedId(node.id);
+        setInspectorOpen(true);
+        return;
+      }
+      if (canAllocateNode(node.id, allocatedSet, skillTree.availablePoints)) {
+        onAllocate(node.id);
+      }
+      return;
+    }
     setSelectedId(node.id);
+    setInspectorOpen(true);
     if (canAllocateNode(node.id, allocatedSet, skillTree.availablePoints)) {
       onAllocate(node.id);
     }
@@ -248,99 +418,169 @@ export function SkillTreeModal({
       className="fixed inset-0 z-40 flex flex-col bg-[#090710]/95 backdrop-blur-sm text-[#faf4e1] select-none"
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* Top Bar: Title, Level/XP, Points, Search, Close */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-4 sm:py-2.5 bg-[#120e1c] border-b-2 border-[#3a2d5a] z-20">
-        <div className="flex items-center gap-2.5 sm:gap-4">
-          <div>
-            <h2 className="font-pixel text-xs sm:text-sm text-[#ffd93b] tracking-wider">
-              PASSIVE SKILL WEB
-            </h2>
-            <p className="text-[10px] text-[#b9add4]">
-              Drag to pan · Scroll to zoom · Click to allocate · Right-click to refund
-            </p>
-          </div>
-
-          <div className="hidden md:flex items-center gap-2 bg-[#1a1428] border-2 border-[#3a2d5a] px-2.5 py-1">
-            <span className="font-pixel text-[10px] text-[#c084fc]">
-              LV {skillTree.level}
-            </span>
-            <div className="w-24 h-2 bg-[#090710] border border-[#3a2d5a] overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-[#a855f7] to-[#ffd93b]"
-                style={{ width: `${xpPct}%` }}
-              />
+      {/* Top Bar: Responsive Title, Level/XP, Points, Search, Loadout, Stats, Respec, Close */}
+      <div className="bg-[#120e1c] border-b-2 border-[#3a2d5a] z-20">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 px-2.5 py-2 sm:px-4 sm:py-2.5">
+          <div className="flex items-center gap-2 sm:gap-3.5 min-w-0">
+            <div>
+              <h2 className="font-pixel text-[11px] sm:text-sm text-[#ffd93b] tracking-wider whitespace-nowrap">
+                <span className="sm:hidden">PASSIVE WEB</span>
+                <span className="hidden sm:inline">PASSIVE SKILL WEB</span>
+              </h2>
+              <p className="hidden md:block text-[10px] text-[#b9add4]">
+                Drag to pan · Scroll/Pinch to zoom · Click to allocate · Right-click to refund
+              </p>
             </div>
-            <span className="font-pixel text-[9px] text-[#b9add4] tabular-nums">
-              {Math.round(destructionTotal)}/{skillTree.nextLevelScore}
-            </span>
+
+            <div className="flex items-center gap-1.5 bg-[#1a1428] border-2 border-[#3a2d5a] px-2 py-1">
+              <span className="font-pixel text-[9px] sm:text-[10px] text-[#c084fc] whitespace-nowrap">
+                LV {skillTree.level}
+              </span>
+              <div className="hidden sm:block w-24 h-2 bg-[#090710] border border-[#3a2d5a] overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-[#a855f7] to-[#ffd93b]"
+                  style={{ width: `${xpPct}%` }}
+                />
+              </div>
+              <span className="hidden md:inline font-pixel text-[9px] text-[#b9add4] tabular-nums">
+                {Math.round(destructionTotal)}/{skillTree.nextLevelScore}
+              </span>
+            </div>
+
+            <div
+              data-testid="skill-points-badge"
+              className={`px-2 py-1 border-2 font-pixel text-[9px] sm:text-xs tabular-nums whitespace-nowrap ${
+                skillTree.availablePoints > 0
+                  ? 'bg-[#36260d] border-[#ffd93b] text-[#ffd93b] shadow-[0_0_12px_rgba(255,217,59,0.45)]'
+                  : 'bg-[#181326] border-[#32274d] text-[#9b8fb8]'
+              }`}
+            >
+              <span className="sm:hidden">PT: {skillTree.availablePoints}</span>
+              <span className="hidden sm:inline">POINTS: {skillTree.availablePoints}</span>
+            </div>
           </div>
 
-          <div
-            data-testid="skill-points-badge"
-            className={`px-2.5 py-1 border-2 font-pixel text-[10px] sm:text-xs tabular-nums ${
-              skillTree.availablePoints > 0
-                ? 'bg-[#36260d] border-[#ffd93b] text-[#ffd93b] shadow-[0_0_12px_rgba(255,217,59,0.45)]'
-                : 'bg-[#181326] border-[#32274d] text-[#9b8fb8]'
-            }`}
-          >
-            POINTS: {skillTree.availablePoints}
-          </div>
-        </div>
+          <div className="flex items-center gap-1 sm:gap-2">
+            {/* Desktop inline search */}
+            <div className="hidden sm:flex items-center gap-1">
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search node (cooldown, flame...)"
+                aria-label="Search Skill Tree"
+                className="w-40 md:w-52 px-2.5 py-1 bg-[#0b0814] border-2 border-[#3a2d5a] focus:border-[#ffd93b] outline-none text-xs text-[#faf4e1] placeholder-[#756991]"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  className="px-2 py-1 text-[10px] font-pixel bg-[#241b3c] border-2 border-[#3a2d5a] text-[#ffd93b] cursor-pointer"
+                >
+                  ×
+                </button>
+              )}
+            </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2">
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search node (cooldown, flame...)"
-            aria-label="Search Skill Tree"
-            className="w-36 sm:w-52 px-2.5 py-1 bg-[#0b0814] border-2 border-[#3a2d5a] focus:border-[#ffd93b] outline-none text-xs text-[#faf4e1] placeholder-[#756991]"
-          />
-          {search && (
+            {/* Mobile search toggle */}
             <button
               type="button"
-              onClick={() => setSearch('')}
-              className="px-2 py-1 text-[10px] font-pixel bg-[#241b3c] border-2 border-[#3a2d5a] text-[#ffd93b] cursor-pointer"
+              onClick={() => setShowMobileSearch((v) => !v)}
+              aria-label="Toggle Search"
+              className={`sm:hidden pixel-btn min-h-[32px] px-2 py-1 border-2 font-pixel text-[9px] cursor-pointer ${
+                showMobileSearch || search
+                  ? 'bg-[#2a1d47] border-[#38bdf8] text-[#bfe9ff]'
+                  : 'bg-[#191427] border-[#3a2d5a] text-[#f5efdc]'
+              }`}
             >
-              ×
+              FIND
             </button>
-          )}
 
-          <button
-            type="button"
-            onClick={() => setShowStats((s) => !s)}
-            className={`pixel-btn px-2.5 py-1.5 border-2 font-pixel text-[9px] sm:text-[10px] cursor-pointer ${
-              showStats
-                ? 'bg-[#2a1d47] border-[#a855f7] text-[#ffd93b]'
-                : 'bg-[#191427] border-[#3a2d5a] text-[#f5efdc]'
-            }`}
-          >
-            STATS
-          </button>
+            {/* Mobile/Tablet Loadout toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowMobileLoadout((v) => {
+                  const next = !v;
+                  if (next && isCompactViewport()) setShowStats(false);
+                  return next;
+                });
+              }}
+              className={`lg:hidden pixel-btn min-h-[32px] px-2 py-1.5 border-2 font-pixel text-[9px] cursor-pointer whitespace-nowrap ${
+                showMobileLoadout
+                  ? 'bg-[#122e3d] border-[#38bdf8] text-[#bfe9ff]'
+                  : 'bg-[#191427] border-[#3a2d5a] text-[#f5efdc]'
+              }`}
+            >
+              SLOTS
+            </button>
 
-          <button
-            type="button"
-            onClick={onRespec}
-            disabled={skillTree.allocatedCount === 0}
-            className="pixel-btn px-2.5 py-1.5 border-2 border-[#6e2c3b] bg-[#2a131c] hover:bg-[#3d1a27] disabled:opacity-40 disabled:cursor-not-allowed font-pixel text-[9px] sm:text-[10px] text-[#ffb3c1] cursor-pointer"
-          >
-            RESPEC
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowStats((s) => {
+                  const next = !s;
+                  if (next && isCompactViewport()) setShowMobileLoadout(false);
+                  return next;
+                });
+              }}
+              className={`pixel-btn min-h-[32px] px-2 sm:px-2.5 py-1.5 border-2 font-pixel text-[9px] sm:text-[10px] cursor-pointer ${
+                showStats
+                  ? 'bg-[#2a1d47] border-[#a855f7] text-[#ffd93b]'
+                  : 'bg-[#191427] border-[#3a2d5a] text-[#f5efdc]'
+              }`}
+            >
+              STATS
+            </button>
 
-          <button
-            type="button"
-            data-testid="close-skill-tree"
-            onClick={onClose}
-            className="pixel-btn px-3 py-1.5 border-2 border-[#ffd93b] bg-[#2b2042] hover:bg-[#3b2c5a] font-pixel text-[9px] sm:text-[10px] text-[#ffd93b] cursor-pointer"
-          >
-            CLOSE [T]
-          </button>
+            <button
+              type="button"
+              onClick={onRespec}
+              disabled={skillTree.allocatedCount === 0}
+              className="pixel-btn min-h-[32px] px-2 sm:px-2.5 py-1.5 border-2 border-[#6e2c3b] bg-[#2a131c] hover:bg-[#3d1a27] disabled:opacity-40 disabled:cursor-not-allowed font-pixel text-[9px] sm:text-[10px] text-[#ffb3c1] cursor-pointer"
+            >
+              RESPEC
+            </button>
+
+            <button
+              type="button"
+              data-testid="close-skill-tree"
+              onClick={onClose}
+              className="pixel-btn min-h-[32px] px-2.5 sm:px-3 py-1.5 border-2 border-[#ffd93b] bg-[#2b2042] hover:bg-[#3b2c5a] font-pixel text-[9px] sm:text-[10px] text-[#ffd93b] cursor-pointer whitespace-nowrap"
+            >
+              <span className="sm:hidden">CLOSE</span>
+              <span className="hidden sm:inline">CLOSE [T]</span>
+            </button>
+          </div>
         </div>
+
+        {/* Expandable Mobile Search Strip */}
+        {showMobileSearch && (
+          <div className="sm:hidden flex items-center gap-1.5 px-2.5 pb-2">
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search node (cooldown, flame...)"
+              aria-label="Search Skill Tree Mobile"
+              className="flex-1 px-2.5 py-1.5 bg-[#0b0814] border-2 border-[#3a2d5a] focus:border-[#ffd93b] outline-none text-xs text-[#faf4e1] placeholder-[#756991]"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="px-2.5 py-1.5 text-[10px] font-pixel bg-[#241b3c] border-2 border-[#3a2d5a] text-[#ffd93b] cursor-pointer"
+              >
+                ×
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Main Constellation Canvas Area */}
       <div
-        className="relative flex-1 overflow-hidden cursor-grab active:cursor-grabbing"
+        className="relative flex-1 overflow-hidden touch-none cursor-grab active:cursor-grabbing"
         style={{
           background:
             'radial-gradient(circle at 50% 50%, #1b1330 0%, #100b1d 55%, #07050d 100%)',
@@ -353,7 +593,8 @@ export function SkillTreeModal({
       >
         {/* Subtle constellation coordinate rings & SVG Graph */}
         <svg
-          className="w-full h-full block"
+          ref={svgRef}
+          className="w-full h-full block touch-none"
           viewBox="-860 -860 1720 1720"
           preserveAspectRatio="xMidYMid slice"
         >
@@ -474,14 +715,24 @@ export function SkillTreeModal({
                   key={node.id}
                   transform={`translate(${node.x}, ${node.y})`}
                   className="cursor-pointer"
-                  onPointerEnter={() => {
+                  onPointerDown={(e) => {
+                    lastPointerTypeRef.current = e.pointerType;
+                  }}
+                  onPointerEnter={(e) => {
+                    if (e.pointerType === 'touch') return;
                     setHoveredId(node.id);
                     setSelectedId(node.id);
                   }}
-                  onPointerLeave={() => setHoveredId((prev) => (prev === node.id ? null : prev))}
+                  onPointerLeave={(e) => {
+                    if (e.pointerType === 'touch') return;
+                    setHoveredId((prev) => (prev === node.id ? null : prev));
+                  }}
                   onClick={() => handleNodeClick(node)}
                   onContextMenu={(e) => handleNodeContextMenu(e, node)}
                 >
+                  {/* Generous invisible thumb hit target for comfortable mobile tapping */}
+                  <circle r={Math.max(r + 14, 28)} fill="transparent" />
+
                   {/* Search Match Ring */}
                   {isMatched && (
                     <circle
@@ -614,27 +865,27 @@ export function SkillTreeModal({
           </g>
         </svg>
 
-        {/* Bottom-Left Zoom Controls */}
+        {/* Zoom Controls — Top-Right on Mobile (never obscured by sheet), Bottom-Left on Desktop */}
         <div
           data-no-pan="true"
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute bottom-3 left-3 z-20 flex items-center gap-1.5 bg-[#120e1c]/92 border-2 border-[#3a2d5a] p-1 pixel-box"
+          className="absolute top-2 right-2 md:top-auto md:right-auto md:bottom-3 md:left-3 z-20 flex items-center gap-1 md:gap-1.5 bg-[#120e1c]/92 border-2 border-[#3a2d5a] p-1 pixel-box"
         >
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.max(MIN_ZOOM, Number((z - 0.14).toFixed(2))))}
-            className="w-7 h-7 bg-[#211a34] hover:bg-[#31264f] border border-[#4a3a70] font-pixel text-xs text-[#ffd93b] cursor-pointer"
+            onClick={() => setZoom((z) => clampZoom(z - 0.14))}
+            className="w-9 h-9 md:w-7 md:h-7 bg-[#211a34] hover:bg-[#31264f] border border-[#4a3a70] font-pixel text-sm md:text-xs text-[#ffd93b] cursor-pointer"
             aria-label="Zoom Out"
           >
             -
           </button>
-          <span className="px-1.5 font-pixel text-[9px] text-[#c5badf] tabular-nums">
+          <span className="px-1 md:px-1.5 font-pixel text-[9px] text-[#c5badf] tabular-nums min-w-[34px] text-center">
             {Math.round(zoom * 100)}%
           </span>
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.min(MAX_ZOOM, Number((z + 0.14).toFixed(2))))}
-            className="w-7 h-7 bg-[#211a34] hover:bg-[#31264f] border border-[#4a3a70] font-pixel text-xs text-[#ffd93b] cursor-pointer"
+            onClick={() => setZoom((z) => clampZoom(z + 0.14))}
+            className="w-9 h-9 md:w-7 md:h-7 bg-[#211a34] hover:bg-[#31264f] border border-[#4a3a70] font-pixel text-sm md:text-xs text-[#ffd93b] cursor-pointer"
             aria-label="Zoom In"
           >
             +
@@ -642,21 +893,31 @@ export function SkillTreeModal({
           <button
             type="button"
             onClick={() => {
+              const resetZoom = isCompactViewport() ? 0.42 : 0.68;
+              panRef.current = { x: 0, y: 0 };
+              zoomRef.current = resetZoom;
               setPan({ x: 0, y: 0 });
-              setZoom(0.68);
+              setZoom(resetZoom);
             }}
-            className="px-2 h-7 bg-[#211a34] hover:bg-[#31264f] border border-[#4a3a70] font-pixel text-[9px] text-[#f5efdc] cursor-pointer"
+            className="px-2.5 md:px-2 h-9 md:h-7 bg-[#211a34] hover:bg-[#31264f] border border-[#4a3a70] font-pixel text-[9px] text-[#f5efdc] cursor-pointer"
           >
-            CENTER
+            FIT
           </button>
         </div>
 
-        {/* Bottom-Right Inspected Node Tooltip / Action Panel */}
+        {/* Mobile gesture hint pill when inspector is closed */}
+        {!inspectorOpen && (
+          <div className="md:hidden fixed bottom-2.5 left-1/2 -translate-x-1/2 pointer-events-none z-20 px-3 py-1 bg-[#120e1c]/88 border border-[#3a2d5a] font-pixel text-[8px] text-[#b9add4] whitespace-nowrap">
+            Pinch to zoom · Drag to pan · Tap node
+          </div>
+        )}
+
+        {/* Inspected Node Panel (Bottom Sheet on Mobile, Bottom-Right Card on Desktop) */}
         <div
           data-testid="skill-node-inspector"
           data-no-pan="true"
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute bottom-3 right-3 z-20 w-[290px] sm:w-[330px] bg-[#120e1c]/96 border-2 border-[#4d3b75] p-3 pixel-box shadow-[0_8px_28px_rgba(0,0,0,0.75)]"
+          className={`${inspectorOpen ? 'block' : 'hidden md:block'} absolute bottom-2 left-2 right-2 md:left-auto md:bottom-3 md:right-3 z-20 md:w-[330px] max-h-[42%] md:max-h-none overflow-y-auto bg-[#120e1c]/96 border-2 border-[#4d3b75] p-3 pixel-box shadow-[0_8px_28px_rgba(0,0,0,0.75)]`}
         >
           <div className="flex items-start justify-between gap-2">
             <div>
@@ -679,11 +940,21 @@ export function SkillTreeModal({
                 {inspectedNode.name}
               </h3>
             </div>
-            {inspectedAllocated && (
-              <span className="font-pixel text-[8px] px-1.5 py-0.5 bg-[#1b3624] border border-[#52d96c] text-[#8ef5a1]">
-                ACTIVE
-              </span>
-            )}
+            <div className="flex items-center gap-1.5">
+              {inspectedAllocated && (
+                <span className="font-pixel text-[8px] px-1.5 py-0.5 bg-[#1b3624] border border-[#52d96c] text-[#8ef5a1]">
+                  ACTIVE
+                </span>
+              )}
+              <button
+                type="button"
+                aria-label="Close Node Inspector"
+                onClick={() => setInspectorOpen(false)}
+                className="md:hidden w-7 h-7 flex items-center justify-center bg-[#211a34] border border-[#4a3a70] font-pixel text-xs text-[#ffd93b] cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
           </div>
 
           <ul className="mt-2 space-y-1 text-xs text-[#efe8d5]">
@@ -710,14 +981,14 @@ export function SkillTreeModal({
             </div>
           )}
 
-          {/* Action buttons (especially useful on mobile/touch or keyboard-only users) */}
+          {/* Action buttons (generous touch sizing on mobile!) */}
           <div className="mt-2.5 flex items-center gap-2">
             {inspectedAllocatable && (
               <button
                 type="button"
                 data-testid="allocate-node-btn"
                 onClick={() => onAllocate(inspectedNode.id)}
-                className="flex-1 pixel-btn py-1.5 bg-[#36260d] hover:bg-[#4a3412] border-2 border-[#ffd93b] font-pixel text-[10px] text-[#ffd93b] cursor-pointer"
+                className="flex-1 pixel-btn py-2.5 md:py-1.5 bg-[#36260d] hover:bg-[#4a3412] border-2 border-[#ffd93b] font-pixel text-[10px] text-[#ffd93b] cursor-pointer"
               >
                 ALLOCATE (1 PT)
               </button>
@@ -727,7 +998,7 @@ export function SkillTreeModal({
                 type="button"
                 data-testid="refund-node-btn"
                 onClick={() => onRefund(inspectedNode.id)}
-                className="flex-1 pixel-btn py-1.5 bg-[#2a131c] hover:bg-[#3d1a27] border-2 border-[#ff6b81] font-pixel text-[10px] text-[#ffb3c1] cursor-pointer"
+                className="flex-1 pixel-btn py-2.5 md:py-1.5 bg-[#2a131c] hover:bg-[#3d1a27] border-2 border-[#ff6b81] font-pixel text-[10px] text-[#ffb3c1] cursor-pointer"
               >
                 REFUND (+1 PT)
               </button>
@@ -749,13 +1020,23 @@ export function SkillTreeModal({
           <div
             data-no-pan="true"
             onPointerDown={(e) => e.stopPropagation()}
-            className="absolute top-3 left-3 z-20 w-[225px] bg-[#120e1c]/92 border-2 border-[#3a2d5a] p-2.5 pixel-box text-[11px] space-y-1.5"
+            className="absolute top-2 left-2 md:top-3 md:left-3 z-20 w-[218px] md:w-[225px] max-h-[58%] md:max-h-none overflow-y-auto bg-[#120e1c]/92 border-2 border-[#3a2d5a] p-2.5 pixel-box text-[11px] space-y-1.5"
           >
             <div className="flex items-center justify-between border-b border-[#2c2246] pb-1">
               <span className="font-pixel text-[9px] text-[#ffd93b]">BUILD SUMMARY</span>
-              <span className="font-pixel text-[8px] text-[#b9add4] tabular-nums">
-                {skillTree.allocatedCount}/{skillTree.totalNodes}
-              </span>
+              <div className="flex items-center gap-1.5">
+                <span className="font-pixel text-[8px] text-[#b9add4] tabular-nums">
+                  {skillTree.allocatedCount}/{skillTree.totalNodes}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Close Stats"
+                  onClick={() => setShowStats(false)}
+                  className="md:hidden text-xs leading-none text-[#ffd93b] px-1 cursor-pointer"
+                >
+                  ×
+                </button>
+              </div>
             </div>
             <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[10px] tabular-nums">
               <span className="text-[#b9add4]">Move Speed</span>
@@ -819,42 +1100,52 @@ export function SkillTreeModal({
           </div>
         )}
 
-        {/* Bottom-Center 5-Slot Active Loadout Swap Bar */}
+        {/* 5-Slot Active Loadout Swap Bar (Bottom-Center on Desktop, Toggle Drawer on Mobile/Tablet) */}
         <div
           data-no-pan="true"
           data-testid="loadout-swap-bar"
           onPointerDown={(e) => e.stopPropagation()}
-          className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 hidden lg:flex flex-col items-center gap-1.5 bg-[#120e1c]/95 border-2 border-[#4d3b75] px-3 py-2 pixel-box"
+          className={`${showMobileLoadout ? 'flex' : 'hidden lg:flex'} absolute top-2 left-2 right-2 lg:top-auto lg:left-1/2 lg:right-auto lg:bottom-3 lg:-translate-x-1/2 max-w-[96vw] overflow-x-auto z-30 lg:z-20 flex-col items-start lg:items-center gap-1.5 bg-[#120e1c]/96 border-2 border-[#4d3b75] px-3 py-2 pixel-box`}
         >
           {/* Unlocked Active Skills Picker */}
-          <div className="flex items-center gap-1.5">
-            <span className="font-pixel text-[8px] text-[#9be0ff] mr-1">
-              {pendingSkill ? 'CLICK A SLOT (1-5) →' : 'LOADOUT:'}
-            </span>
-            {getUnlockedActiveSkills(modifiers).map((def) => {
-              const eqSlot = findSkillSlot(equippedLoadout, def.id);
-              const isPicking = pendingSkill === def.id;
-              return (
-                <button
-                  key={def.id}
-                  type="button"
-                  onClick={() => setPendingSkill(isPicking ? null : def.id)}
-                  className={`flex items-center gap-1 px-1.5 py-0.5 border text-[9px] cursor-pointer ${
-                    isPicking
-                      ? 'bg-[#36260d] border-[#ffd93b] text-[#ffd93b]'
-                      : eqSlot !== -1
-                        ? 'bg-[#1a2938] border-[#38bdf8]/75 text-[#d7f0ff]'
-                        : 'bg-[#191426] border-[#3c2f5c] text-[#d6cee8] hover:border-[#ffd93b]'
-                  }`}
-                >
-                  <SkillGlyph kind={def.icon} className="w-3 h-3" />
-                  <span className="font-pixel text-[7px]">{def.shortLabel}</span>
-                  {eqSlot !== -1 && (
-                    <span className="text-[7px] text-[#ffd93b]">S{eqSlot + 1}</span>
-                  )}
-                </button>
-              );
-            })}
+          <div className="flex items-center gap-1.5 w-full justify-between">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="font-pixel text-[8px] text-[#9be0ff] mr-1">
+                {pendingSkill ? 'TAP A SLOT (1-5) →' : 'LOADOUT:'}
+              </span>
+              {getUnlockedActiveSkills(modifiers).map((def) => {
+                const eqSlot = findSkillSlot(equippedLoadout, def.id);
+                const isPicking = pendingSkill === def.id;
+                return (
+                  <button
+                    key={def.id}
+                    type="button"
+                    onClick={() => setPendingSkill(isPicking ? null : def.id)}
+                    className={`flex items-center gap-1 px-2 py-1 lg:px-1.5 lg:py-0.5 border text-[9px] cursor-pointer ${
+                      isPicking
+                        ? 'bg-[#36260d] border-[#ffd93b] text-[#ffd93b]'
+                        : eqSlot !== -1
+                          ? 'bg-[#1a2938] border-[#38bdf8]/75 text-[#d7f0ff]'
+                          : 'bg-[#191426] border-[#3c2f5c] text-[#d6cee8] hover:border-[#ffd93b]'
+                    }`}
+                  >
+                    <SkillGlyph kind={def.icon} className="w-3 h-3" />
+                    <span className="font-pixel text-[7px]">{def.shortLabel}</span>
+                    {eqSlot !== -1 && (
+                      <span className="text-[7px] text-[#ffd93b]">S{eqSlot + 1}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              aria-label="Close Loadout Drawer"
+              onClick={() => setShowMobileLoadout(false)}
+              className="lg:hidden ml-2 w-7 h-7 flex items-center justify-center bg-[#211a34] border border-[#4a3a70] font-pixel text-xs text-[#ffd93b] shrink-0 cursor-pointer"
+            >
+              ×
+            </button>
           </div>
 
           {/* 5 Equip Slots */}

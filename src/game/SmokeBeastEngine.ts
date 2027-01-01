@@ -211,6 +211,7 @@ export class SmokeBeastEngine {
   private touchBreathAimY = 0;
   private touchSlamAimX = 0;
   private touchSlamAimY = 0;
+  private clearTouchSlamAimAfterStep = false;
   private prevWingComboReady = false;
   private hasCursorWorld = false;
   private cursorWorldX = 0;
@@ -842,6 +843,7 @@ export class SmokeBeastEngine {
     this.touchBreathAimY = 0;
     this.touchSlamAimX = 0;
     this.touchSlamAimY = 0;
+    this.clearTouchSlamAimAfterStep = false;
     this.prevWingComboReady = false;
     this.slotRouter.reset();
     this.input.breathHeld = false;
@@ -938,6 +940,7 @@ export class SmokeBeastEngine {
       } else if (skillId === 'meteor_slam') {
         this.touchSlamAimX = 0;
         this.touchSlamAimY = 0;
+        this.clearTouchSlamAimAfterStep = false;
       }
       const res = this.slotRouter.onSlotDown(
         slotIndex,
@@ -962,8 +965,8 @@ export class SmokeBeastEngine {
         this.touchBreathAimX = 0;
         this.touchBreathAimY = 0;
       } else if (skillId === 'meteor_slam') {
-        this.touchSlamAimX = 0;
-        this.touchSlamAimY = 0;
+        // Preserve dragged aim until stepBeastSimulation consumes slamReleased on the next tick!
+        this.clearTouchSlamAimAfterStep = true;
       }
     }
   }
@@ -976,6 +979,17 @@ export class SmokeBeastEngine {
     if (skillId === 'meteor_slam') {
       this.touchSlamAimX = axisX;
       this.touchSlamAimY = axisY;
+      this.clearTouchSlamAimAfterStep = false;
+      if (this.phase === 'playing') {
+        const dragMag = Math.min(1, Math.hypot(axisX, axisY));
+        if (dragMag > 0.08) {
+          const camAim = screenInputToCameraWorld(axisX, axisY, this.getActiveCameraYaw());
+          const aimDist =
+            4.0 + dragMag * (BEAST_SLAM_MAX_AIM_RANGE * this.skillModifiers.slamRangeMult - 4.0);
+          this.input.slamTargetX = this.beastState.x + camAim.x * aimDist;
+          this.input.slamTargetZ = this.beastState.z + camAim.z * aimDist;
+        }
+      }
       return;
     }
     this.touchBreathAimX = axisX;
@@ -1845,6 +1859,10 @@ export class SmokeBeastEngine {
           const aimDist = 4.0 + dragMag * (BEAST_SLAM_MAX_AIM_RANGE * mods.slamRangeMult - 4.0);
           this.input.slamTargetX = this.beastState.x + camAim.x * aimDist;
           this.input.slamTargetZ = this.beastState.z + camAim.z * aimDist;
+        } else if (this.beastState.action === 'leap_charge' && this.input.slamReleased) {
+          // Do not overwrite the previewed landing reticle with the movement stick on finger lift
+          this.input.slamTargetX = null;
+          this.input.slamTargetZ = null;
         } else if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.12) {
           const stickMag = Math.min(1, Math.hypot(this.touchMoveX, this.touchMoveY));
           const camMove = screenInputToCameraWorld(
@@ -1887,6 +1905,12 @@ export class SmokeBeastEngine {
         mods,
         activeYaw,
       );
+
+      if (this.clearTouchSlamAimAfterStep) {
+        this.clearTouchSlamAimAfterStep = false;
+        this.touchSlamAimX = 0;
+        this.touchSlamAimY = 0;
+      }
 
       if (events.biteSnap) {
         const { dirX, dirZ } = events.biteSnap;
