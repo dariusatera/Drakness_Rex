@@ -1,3 +1,11 @@
+import {
+  INDEX_TO_XBOX_BUTTON,
+  XBOX_BUTTON_TO_INDEX,
+  XboxBindings,
+  XboxButtonId,
+} from './inputConfig';
+import { ACTIVE_SLOT_COUNT } from './skillRegistry';
+
 export type RumblePreset =
   | 'step_walk'
   | 'step_run'
@@ -76,12 +84,38 @@ export interface GamepadFrameState {
   reset: boolean;
   xButton: boolean;
   yButton: boolean;
+  buttonsPressed: Record<XboxButtonId, boolean>;
+  buttonsJustPressed: Record<XboxButtonId, boolean>;
+  buttonsJustReleased: Record<XboxButtonId, boolean>;
+  firstJustPressed: XboxButtonId | null;
 }
 
 const LEFT_STICK_DEADZONE = 0.18;
 const RIGHT_STICK_DEADZONE = 0.35;
 const LT_THRESHOLD = 0.25;
 const RT_THRESHOLD = 0.35;
+const RAW_TRIGGER_THRESHOLD = 0.5;
+
+function createEmptyButtonMap(): Record<XboxButtonId, boolean> {
+  return {
+    A: false,
+    B: false,
+    X: false,
+    Y: false,
+    LB: false,
+    RB: false,
+    LT: false,
+    RT: false,
+    VIEW: false,
+    MENU: false,
+    L3: false,
+    R3: false,
+    DPAD_UP: false,
+    DPAD_DOWN: false,
+    DPAD_LEFT: false,
+    DPAD_RIGHT: false,
+  };
+}
 
 /**
  * Applies a radial deadzone and rescales magnitude smoothly into [0, 1]
@@ -145,6 +179,10 @@ function emptyGamepadFrame(connected = false): GamepadFrameState {
     reset: false,
     xButton: false,
     yButton: false,
+    buttonsPressed: createEmptyButtonMap(),
+    buttonsJustPressed: createEmptyButtonMap(),
+    buttonsJustReleased: createEmptyButtonMap(),
+    firstJustPressed: null,
   };
 }
 
@@ -167,6 +205,7 @@ export class XboxGamepadController {
   };
 
   private l3SprintToggle = false;
+  private prevRawButtons: Record<XboxButtonId, boolean> = createEmptyButtonMap();
   private activeRumblePriority = 0;
   private activeRumbleUntil = 0;
   private lastGamepad: GamepadLike | null = null;
@@ -185,6 +224,7 @@ export class XboxGamepadController {
     this.prev.back = false;
     this.prev.start = false;
     this.prev.l3 = false;
+    this.prevRawButtons = createEmptyButtonMap();
   }
 
   public poll(
@@ -224,6 +264,28 @@ export class XboxGamepadController {
     const dDown = btn(13).pressed;
     const dLeft = btn(14).pressed;
     const dRight = btn(15).pressed;
+
+    // Normalized per-button state map for fully remappable slot-driven Xbox controls
+    const buttonsPressed = createEmptyButtonMap();
+    const buttonsJustPressed = createEmptyButtonMap();
+    const buttonsJustReleased = createEmptyButtonMap();
+    let firstJustPressed: XboxButtonId | null = null;
+
+    for (const id of INDEX_TO_XBOX_BUTTON) {
+      const bObj = btn(XBOX_BUTTON_TO_INDEX[id]);
+      const isTrigger = id === 'LT' || id === 'RT';
+      const nowPressed = isTrigger ? bObj.value > RAW_TRIGGER_THRESHOLD || bObj.pressed : bObj.pressed;
+      const wasPressed = this.prevRawButtons[id];
+      buttonsPressed[id] = nowPressed;
+      const justPressed = nowPressed && !wasPressed;
+      const justReleased = !nowPressed && wasPressed;
+      buttonsJustPressed[id] = justPressed;
+      buttonsJustReleased[id] = justReleased;
+      if (justPressed && firstJustPressed === null) {
+        firstJustPressed = id;
+      }
+      this.prevRawButtons[id] = nowPressed;
+    }
 
     // Edge-triggered transitions (fire once per press)
     const aJust = a && !this.prev.a;
@@ -299,6 +361,10 @@ export class XboxGamepadController {
       reset: backJust,
       xButton: xJust,
       yButton: yJust,
+      buttonsPressed,
+      buttonsJustPressed,
+      buttonsJustReleased,
+      firstJustPressed,
     };
   }
 
@@ -334,4 +400,78 @@ export class XboxGamepadController {
       return false;
     }
   }
+}
+
+export interface ConfiguredGamepadSlotsState {
+  slots: [
+    { pressed: boolean; justPressed: boolean; justReleased: boolean },
+    { pressed: boolean; justPressed: boolean; justReleased: boolean },
+    { pressed: boolean; justPressed: boolean; justReleased: boolean },
+    { pressed: boolean; justPressed: boolean; justReleased: boolean },
+    { pressed: boolean; justPressed: boolean; justReleased: boolean },
+  ];
+  skillTree: boolean;
+  pause: boolean;
+  sprint: boolean;
+}
+
+/**
+ * Evaluates remappable Xbox bindings against the latest `GamepadFrameState`.
+ * Returns unified pressed / justPressed / justReleased signals for all 5 logical skill slots.
+ */
+export function pollConfiguredSlots(
+  frame: GamepadFrameState,
+  xbox: XboxBindings,
+): ConfiguredGamepadSlotsState {
+  const slots = Array.from({ length: ACTIVE_SLOT_COUNT }, (_, i) => {
+    const bind = xbox.slots[i];
+    const pPressed = frame.buttonsPressed[bind.primary];
+    const sPressed = bind.secondary ? frame.buttonsPressed[bind.secondary] : false;
+    const pJust = frame.buttonsJustPressed[bind.primary];
+    const sJust = bind.secondary ? frame.buttonsJustPressed[bind.secondary] : false;
+    const pRel = frame.buttonsJustReleased[bind.primary];
+    const sRel = bind.secondary ? frame.buttonsJustReleased[bind.secondary] : false;
+    return {
+      pressed: pPressed || sPressed,
+      justPressed: pJust || sJust,
+      justReleased: (pRel || sRel) && !(pPressed || sPressed),
+    };
+  }) as ConfiguredGamepadSlotsState['slots'];
+
+  const skillTree =
+    frame.buttonsJustPressed[xbox.skillTree.primary] ||
+    (xbox.skillTree.secondary ? frame.buttonsJustPressed[xbox.skillTree.secondary] : false);
+  const pause =
+    frame.buttonsJustPressed[xbox.pause.primary] ||
+    (xbox.pause.secondary ? frame.buttonsJustPressed[xbox.pause.secondary] : false);
+  const sprint = frame.buttonsPressed[xbox.sprint] || frame.sprint;
+
+  return { slots, skillTree, pause, sprint };
+}
+
+/**
+ * Scans connected gamepads for the first currently pressed standard Xbox button
+ * (triggers use analog threshold > 0.5). Used during live button remapping in Settings.
+ */
+export function detectPressedXboxButton(
+  gamepadsOverride?: ReadonlyArray<GamepadLike | null | undefined>,
+): XboxButtonId | null {
+  const rawList =
+    gamepadsOverride !== undefined
+      ? gamepadsOverride
+      : typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
+        ? navigator.getGamepads()
+        : null;
+  const gp = pickActiveGamepad(rawList);
+  if (!gp) return null;
+  for (const id of INDEX_TO_XBOX_BUTTON) {
+    const idx = XBOX_BUTTON_TO_INDEX[id];
+    const b = gp.buttons[idx];
+    if (!b) continue;
+    const isTrigger = id === 'LT' || id === 'RT';
+    if (isTrigger ? b.value > RAW_TRIGGER_THRESHOLD || b.pressed : b.pressed) {
+      return id;
+    }
+  }
+  return null;
 }

@@ -103,7 +103,7 @@ export function PauseModal({
             className="font-pixel pixel-btn bg-[#271e3f] hover:bg-[#362a57] text-[#ffd93b] text-xs py-2.5 border-2 border-[#4c3a75] cursor-pointer flex items-center justify-center gap-2"
           >
             <GearIcon className="w-3.5 h-3.5" />
-            <span>GRAPHICS SETTINGS</span>
+            <span>SETTINGS</span>
           </button>
           <button
             type="button"

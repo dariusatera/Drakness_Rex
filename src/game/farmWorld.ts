@@ -3911,6 +3911,7 @@ export class FarmWorld {
     callbacks: HitCallbacks & {
       onWingSideBurst?: (x: number, z: number, color: number, sideDirX: number, sideDirZ: number) => void;
     },
+    structureDamage = 4,
   ): {
     hits: number;
     tier1BlastPoints: Array<{ x: number; z: number }>;
@@ -3931,7 +3932,7 @@ export class FarmWorld {
       const check = pointInWingSwath(originX, originZ, dirX, dirZ, b.x, b.z, effRadius, halfWidth, 2.8, 1.5);
       if (!check.hit) continue;
 
-      const dmg = 4; // Instant demolition for Tier 2 (3 HP), heavy 4/5 dmg slam on Tier 3 (5 HP)!
+      const dmg = structureDamage; // Instant demolition for Tier 2 (3 HP), heavy slam on Tier 3 (5 HP)!
       const cd = b.tier === 3 ? 0.45 : 0;
       if (this.damageBuilding(b, dmg, dirX, dirZ, originX, originZ, cd, stats, callbacks)) {
         hits++;

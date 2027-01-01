@@ -1,3 +1,4 @@
+import { BeastModifiers, DEFAULT_BEAST_MODIFIERS } from './skillTree';
 import {
   BEAST_BITE_DURATION,
   BEAST_BITE_SNAP_TIME,
@@ -267,11 +268,37 @@ export function circleIntersectsCollider(
   return dx * dx + dz * dz <= radius * radius;
 }
 
+/**
+ * Converts screen-space directional input into normalized world XZ movement aligned
+ * with an orbit camera positioned around the target at horizontal angle `cameraYaw`
+ * (camera sits at (+sin(yaw), +cos(yaw)) looking toward origin).
+ * At `cameraYaw = Math.PI / 4`, this matches `screenInputToIsoWorld` identically.
+ */
+export function screenInputToCameraWorld(
+  rightAxis: number,
+  upAxis: number,
+  cameraYaw: number,
+): { x: number; z: number } {
+  if (rightAxis === 0 && upAxis === 0) {
+    return { x: 0, z: 0 };
+  }
+  const sinY = Math.sin(cameraYaw);
+  const cosY = Math.cos(cameraYaw);
+  // Camera right = (cosY, -sinY); Camera forward = (-sinY, -cosY)
+  const wx = rightAxis * cosY - upAxis * sinY;
+  const wz = -rightAxis * sinY - upAxis * cosY;
+  const len = Math.hypot(wx, wz);
+  if (len < 1e-6) return { x: 0, z: 0 };
+  return { x: wx / len, z: wz / len };
+}
+
 export function stepBeastSimulation(
   state: BeastState,
   input: InputState,
   rawDt: number,
   colliders?: ReadonlyArray<StructureCollider>,
+  mods: BeastModifiers = DEFAULT_BEAST_MODIFIERS,
+  cameraYaw = Math.PI / 4,
 ): StepEvents {
   const dt = Math.min(Math.max(rawDt, 0), 0.05);
 
@@ -335,7 +362,7 @@ export function stepBeastSimulation(
   const useAnalog = analogMag > 0.01;
   const rightAxis = useAnalog ? input.moveAxisX : kbRight;
   const upAxis = useAnalog ? input.moveAxisY : kbUp;
-  const moveVec = screenInputToIsoWorld(rightAxis, upAxis);
+  const moveVec = screenInputToCameraWorld(rightAxis, upAxis, cameraYaw);
   const hasMove = moveVec.x !== 0 || moveVec.z !== 0;
 
   const recoverCancelReady =
@@ -354,10 +381,37 @@ export function stepBeastSimulation(
     recoverCancelReady ||
     wingSkidCancelReady;
 
+  // Clear any skill buffers whose skill is currently locked so inputs never leak after unlocking later
+  if (!mods.unlockedSlam) {
+    input.slamBuffered = 0;
+  }
+  if (!mods.unlockedSlam || !mods.unlockedSlamStage2) {
+    input.slamHeld = false;
+    input.slamReleased = false;
+  }
+  if (!mods.unlockedSlash) {
+    input.slashBuffered = 0;
+  }
+  if (!mods.unlockedDash) {
+    input.dashBuffered = 0;
+  }
+  if (!mods.unlockedWingCombo || !mods.unlockedDash) {
+    input.wingDashBuffered = 0;
+  }
+  if (!mods.unlockedBite) {
+    input.biteBuffered = 0;
+  }
+  if (!mods.unlockedBreath) {
+    input.breathHeld = false;
+    input.breathReleased = false;
+  }
+
   // Overcharge Branch Combo: Hold SPACE (Meteor Charge) + Press RMB / K -> Cancel into Comet Dash Stage 2 (Wing Skim)!
   // Does NOT trigger Meteor Slam or consume cooldowns.slam!
   if (
     input.wingDashBuffered > 0 &&
+    mods.unlockedWingCombo &&
+    mods.unlockedDash &&
     state.cooldowns.dash <= 0 &&
     (canStartSkill ||
       state.action === 'leap_charge' ||
@@ -378,7 +432,7 @@ export function stepBeastSimulation(
     input.slamReleased = false;
     state.biteActive = false;
     state.slamCharge = 0;
-    state.cooldowns.dash = BEAST_WING_DASH_COOLDOWN;
+    state.cooldowns.dash = BEAST_WING_DASH_COOLDOWN * mods.cooldownMult * mods.dashCooldownMult;
     state.dashStage = 2;
     state.action = 'wing_dash';
     state.actionTimer = 0;
@@ -420,7 +474,7 @@ export function stepBeastSimulation(
       dirZ: state.dashDirZ,
     };
   } else if (canStartSkill) {
-    if (input.slamBuffered > 0 && state.cooldowns.slam <= 0) {
+    if (input.slamBuffered > 0 && mods.unlockedSlam && state.cooldowns.slam <= 0) {
       // Quick Tap (< 0.25s): Stage 1 Dark Smoke Slam immediately!
       input.slamBuffered = 0;
       state.biteActive = false;
@@ -428,7 +482,7 @@ export function stepBeastSimulation(
       state.slamStage = 1;
       state.slamApexFlared = false;
       state.slamRoarFired = false;
-      state.cooldowns.slam = SKILL_COOLDOWNS.slam;
+      state.cooldowns.slam = SKILL_COOLDOWNS.slam * mods.cooldownMult * mods.slamCooldownMult;
       state.action = 'leap_up';
       state.actionTimer = 0;
       state.actionDuration = BEAST_LEAP_UP_DURATION;
@@ -448,7 +502,12 @@ export function stepBeastSimulation(
       state.targetFacing = state.facing;
       state.leapPeakY = BEAST_LEAP_HEIGHT;
       events.leapStarted = true;
-    } else if ((input.slamHeld || input.slamReleased) && state.cooldowns.slam <= 0) {
+    } else if (
+      (input.slamHeld || input.slamReleased) &&
+      mods.unlockedSlam &&
+      mods.unlockedSlamStage2 &&
+      state.cooldowns.slam <= 0
+    ) {
       // Hold (>= 0.25s): Enter Meteor Charge state for Stage 2 aiming & charge!
       state.biteActive = false;
       state.action = 'leap_charge';
@@ -457,18 +516,13 @@ export function stepBeastSimulation(
       state.slamStage = 1;
       state.slamApexFlared = false;
       state.slamRoarFired = false;
-      const initTarget = computeClampedSlamTarget(state, input, 0);
+      const initTarget = computeClampedSlamTarget(state, input, 0, mods.slamRangeMult);
       state.leapTargetX = initTarget.x;
       state.leapTargetZ = initTarget.z;
       events.slamChargeStarted = true;
-    } else if (input.dashBuffered > 0 && state.cooldowns.dash <= 0) {
+    } else if (input.dashBuffered > 0 && mods.unlockedDash && state.cooldowns.dash <= 0) {
       input.dashBuffered = 0;
       state.biteActive = false;
-      state.cooldowns.dash = SKILL_COOLDOWNS.dash;
-      state.dashStage = 1;
-      state.action = 'dash';
-      state.actionTimer = 0;
-      state.actionDuration = BEAST_DASH_DURATION;
       let dirX = Math.sin(state.facing);
       let dirZ = Math.cos(state.facing);
       if (input.aimDirX !== null && input.aimDirZ !== null) {
@@ -488,18 +542,42 @@ export function stepBeastSimulation(
       state.dashDirZ = dirZ / len;
       state.facing = Math.atan2(state.dashDirX, state.dashDirZ);
       state.targetFacing = state.facing;
-      state.trenchEmitTimer = 0;
-      state.trauma = Math.min(1, state.trauma + 0.35);
-      events.dashStarted = {
-        x: state.x,
-        z: state.z,
-        dirX: state.dashDirX,
-        dirZ: state.dashDirZ,
-      };
-    } else if (input.slashBuffered > 0 && state.cooldowns.slash <= 0) {
+
+      if (mods.ksAlwaysWingDash && mods.unlockedWingCombo) {
+        state.cooldowns.dash = BEAST_WING_DASH_COOLDOWN * mods.cooldownMult * mods.dashCooldownMult;
+        state.dashStage = 2;
+        state.action = 'wing_dash';
+        state.actionTimer = 0;
+        state.actionDuration = BEAST_WING_DASH_DURATION;
+        state.wingSkimEmitTimer = 0;
+        state.wingSkidSpeed = 0;
+        state.wingSkidBlocked = false;
+        state.trauma = Math.min(1, state.trauma + 0.52);
+        events.wingDashStarted = {
+          x: state.x,
+          z: state.z,
+          dirX: state.dashDirX,
+          dirZ: state.dashDirZ,
+        };
+      } else {
+        state.cooldowns.dash = SKILL_COOLDOWNS.dash * mods.cooldownMult * mods.dashCooldownMult;
+        state.dashStage = 1;
+        state.action = 'dash';
+        state.actionTimer = 0;
+        state.actionDuration = BEAST_DASH_DURATION;
+        state.trenchEmitTimer = 0;
+        state.trauma = Math.min(1, state.trauma + 0.35);
+        events.dashStarted = {
+          x: state.x,
+          z: state.z,
+          dirX: state.dashDirX,
+          dirZ: state.dashDirZ,
+        };
+      }
+    } else if (input.slashBuffered > 0 && mods.unlockedSlash && state.cooldowns.slash <= 0) {
       input.slashBuffered = 0;
       state.biteActive = false;
-      state.cooldowns.slash = SKILL_COOLDOWNS.slash;
+      state.cooldowns.slash = SKILL_COOLDOWNS.slash * mods.cooldownMult * mods.slashCooldownMult;
       state.action = 'slash';
       state.actionTimer = 0;
       state.actionDuration = BEAST_SLASH_DURATION;
@@ -523,7 +601,11 @@ export function stepBeastSimulation(
       state.slashDirZ = dirZ;
       state.facing = Math.atan2(dirX, dirZ);
       state.targetFacing = state.facing;
-    } else if ((input.breathHeld || input.breathReleased) && state.cooldowns.breath <= 0) {
+    } else if (
+      (input.breathHeld || input.breathReleased) &&
+      mods.unlockedBreath &&
+      state.cooldowns.breath <= 0
+    ) {
       state.biteActive = false;
       state.action = 'breath_charge';
       state.actionTimer = 0;
@@ -538,10 +620,15 @@ export function stepBeastSimulation(
       state.breathDirX = Math.sin(state.facing);
       state.breathDirZ = Math.cos(state.facing);
       events.breathChargeStarted = true;
-    } else if (input.biteBuffered > 0 && state.cooldowns.bite <= 0 && !state.biteActive) {
+    } else if (
+      input.biteBuffered > 0 &&
+      mods.unlockedBite &&
+      state.cooldowns.bite <= 0 &&
+      !state.biteActive
+    ) {
       // Upper-body Ferocious Bite overlay (runs alongside idle / walk / run without breaking locomotion!)
       input.biteBuffered = 0;
-      state.cooldowns.bite = SKILL_COOLDOWNS.bite;
+      state.cooldowns.bite = SKILL_COOLDOWNS.bite * mods.cooldownMult * mods.biteCooldownMult;
       state.biteActive = true;
       state.biteTimer = 0;
       state.biteSnapped = false;
@@ -578,11 +665,14 @@ export function stepBeastSimulation(
   if (state.action === 'leap_charge') {
     state.actionTimer += dt;
     state.y = 0;
-    state.slamCharge = Math.min(1, state.slamCharge + dt / BEAST_SLAM_CHARGE_TIME);
+    state.slamCharge = Math.min(
+      1,
+      state.slamCharge + (dt * mods.slamChargeSpeedMult) / BEAST_SLAM_CHARGE_TIME,
+    );
 
     // Slow movement to ~20% walk speed while crouching and charging Meteor Slam
     const analogFactor = useAnalog ? 0.45 + 0.55 * Math.min(1, analogMag) : 1.0;
-    const targetSpeed = BEAST_WALK_SPEED * 0.2 * analogFactor;
+    const targetSpeed = BEAST_WALK_SPEED * mods.moveSpeedMult * 0.2 * analogFactor;
     const targetVx = hasMove ? moveVec.x * targetSpeed : 0;
     const targetVz = hasMove ? moveVec.z * targetSpeed : 0;
     const blend = 1 - Math.exp(-(hasMove ? 10 : 12) * dt);
@@ -597,7 +687,7 @@ export function stepBeastSimulation(
     }
 
     // Aim ground landing target via cursor raycast (or forward direction if no cursor)
-    const aimed = computeClampedSlamTarget(state, input, state.slamCharge);
+    const aimed = computeClampedSlamTarget(state, input, state.slamCharge, mods.slamRangeMult);
     state.leapTargetX = aimed.x;
     state.leapTargetZ = aimed.z;
 
@@ -622,7 +712,10 @@ export function stepBeastSimulation(
       state.slamImpacted = false;
       state.slamApexFlared = false;
       state.slamRoarFired = false;
-      state.cooldowns.slam = isStage2 ? BEAST_SLAM_STAGE2_COOLDOWN : SKILL_COOLDOWNS.slam;
+      state.cooldowns.slam =
+        (isStage2 ? BEAST_SLAM_STAGE2_COOLDOWN : SKILL_COOLDOWNS.slam) *
+        mods.cooldownMult *
+        mods.slamCooldownMult;
       state.action = 'leap_up';
       state.actionTimer = 0;
       state.actionDuration = isStage2 ? BEAST_LEAP_STAGE2_UP_DURATION : BEAST_LEAP_UP_DURATION;
@@ -777,7 +870,7 @@ export function stepBeastSimulation(
     const p = Math.min(1, state.actionTimer / state.actionDuration);
     // Burst out fast then decelerate slightly at the tail end
     const speedCurve = p < 0.78 ? 1.0 : Math.max(0.25, 1 - (p - 0.78) / 0.22);
-    const speed = BEAST_DASH_SPEED * speedCurve;
+    const speed = BEAST_DASH_SPEED * mods.dashSpeedMult * speedCurve;
     state.vx = state.dashDirX * speed;
     state.vz = state.dashDirZ * speed;
 
@@ -819,7 +912,7 @@ export function stepBeastSimulation(
       const skimDur = Math.max(0.01, state.actionDuration - BEAST_WING_MELT_END);
       const u = Math.min(1, (t - BEAST_WING_MELT_END) / skimDur);
       const speedCurve = u < 0.88 ? 1.0 : Math.max(0.62, 1 - ((u - 0.88) / 0.12) * 0.38);
-      const speed = BEAST_WING_DASH_SPEED * speedCurve;
+      const speed = BEAST_WING_DASH_SPEED * mods.dashSpeedMult * speedCurve;
       state.vx = state.dashDirX * speed;
       state.vz = state.dashDirZ * speed;
       state.y = 1.18 + Math.sin(u * Math.PI * 3.5) * 0.13;
@@ -879,11 +972,16 @@ export function stepBeastSimulation(
   } else if (state.action === 'breath_charge') {
     state.actionTimer += dt;
     state.y = 0;
-    state.breathCharge = Math.min(1, state.breathCharge + dt / BEAST_BREATH_CHARGE_TIME);
+    state.breathCharge = Math.min(
+      1,
+      state.breathCharge + (dt * mods.breathChargeSpeedMult) / BEAST_BREATH_CHARGE_TIME,
+    );
 
-    // Braced heavy stance: ~30% walk speed while inhaling
+    // Braced heavy stance: ~30% walk speed while inhaling (0 if Supernova Maw keystone is active)
     const analogFactor = useAnalog ? 0.45 + 0.55 * Math.min(1, analogMag) : 1.0;
-    const targetSpeed = BEAST_WALK_SPEED * 0.3 * analogFactor;
+    const targetSpeed = mods.ksSupernovaMaw
+      ? 0
+      : BEAST_WALK_SPEED * mods.moveSpeedMult * 0.3 * analogFactor;
     const targetVx = hasMove ? moveVec.x * targetSpeed : 0;
     const targetVz = hasMove ? moveVec.z * targetSpeed : 0;
     const accel = hasMove ? 10 : 12;
@@ -973,10 +1071,11 @@ export function stepBeastSimulation(
     state.trauma = Math.max(state.trauma, (0.18 + state.breathPower * 0.34) * (1 - p * 0.45));
 
     if (state.actionTimer >= state.actionDuration) {
-      state.cooldowns.breath =
+      const baseBreathCd =
         state.breathPower < BEAST_BREATH_MIN_CHARGE
           ? 0.75
           : Math.min(SKILL_COOLDOWNS.breath, 1.2 + state.breathPower * 1.0);
+      state.cooldowns.breath = baseBreathCd * mods.cooldownMult * mods.breathCooldownMult;
       state.breathCharge = 0;
       state.breathPower = 0;
       state.action = hasMove ? (input.sprint ? 'run' : 'walk') : 'idle';
@@ -988,7 +1087,9 @@ export function stepBeastSimulation(
     state.y = 0;
     const isSprinting = hasMove && input.sprint;
     const analogFactor = useAnalog && !isSprinting ? 0.45 + 0.55 * Math.min(1, analogMag) : 1.0;
-    const targetSpeed = (isSprinting ? BEAST_RUN_SPEED : BEAST_WALK_SPEED) * analogFactor;
+    const walkSpd = BEAST_WALK_SPEED * mods.moveSpeedMult;
+    const runSpd = BEAST_RUN_SPEED * mods.moveSpeedMult;
+    const targetSpeed = (isSprinting ? runSpd : walkSpd) * analogFactor;
     const targetVx = hasMove ? moveVec.x * targetSpeed : 0;
     const targetVz = hasMove ? moveVec.z * targetSpeed : 0;
     const accel = hasMove ? (isSprinting ? 13 : 11) : 10;
@@ -1014,7 +1115,7 @@ export function stepBeastSimulation(
     }
 
     if (speed > 0.35) {
-      const isRunning = isSprinting || speed > BEAST_WALK_SPEED + 1.4;
+      const isRunning = isSprinting || speed > walkSpd + 1.4;
       state.action = isRunning ? 'run' : 'walk';
       const next = clampWorldPos(state.x + state.vx * dt, state.z + state.vz * dt);
       state.x = next.x;
@@ -1106,12 +1207,13 @@ function computeClampedSlamTarget(
   state: BeastState,
   input: InputState,
   charge: number,
+  rangeMult = 1.0,
 ): { x: number; z: number } {
   if (input.slamTargetX !== null && input.slamTargetZ !== null) {
     const dx = input.slamTargetX - state.x;
     const dz = input.slamTargetZ - state.z;
     const dist = Math.hypot(dx, dz);
-    const maxRange = 6.5 + charge * (BEAST_SLAM_MAX_AIM_RANGE - 6.5);
+    const maxRange = (6.5 + charge * (BEAST_SLAM_MAX_AIM_RANGE - 6.5)) * rangeMult;
     if (dist > maxRange && dist > 1e-4) {
       const s = maxRange / dist;
       return clampWorldPos(state.x + dx * s, state.z + dz * s);

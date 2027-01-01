@@ -1,3 +1,5 @@
+import type { EquippedLoadout } from './skillRegistry';
+
 export type GamePhase = 'title' | 'playing' | 'paused';
 
 export type BeastAction =
@@ -18,6 +20,8 @@ export type BeastAction =
 export type SkillId = 'slam' | 'slash' | 'dash' | 'bite' | 'breath';
 
 export type InputDevice = 'keyboard' | 'xbox' | 'touch';
+
+export type CameraMode = 'iso' | 'tpp';
 
 export interface SkillCooldowns {
   slam: number;
@@ -54,6 +58,26 @@ export interface DestructionStats {
   totalBuildings: number;
 }
 
+export interface SkillTreeHudSummary {
+  level: number;
+  availablePoints: number;
+  allocatedCount: number;
+  totalNodes: number;
+  xpProgress: number;
+  nextLevelScore: number;
+  allocatedIds: string[];
+}
+
+export interface UnlockedSkillsSnapshot {
+  bite: boolean;
+  slash: boolean;
+  dash: boolean;
+  slam: boolean;
+  slamStage2: boolean;
+  wingCombo: boolean;
+  breath: boolean;
+}
+
 export interface HudSnapshot {
   phase: GamePhase;
   action: BeastAction;
@@ -73,6 +97,11 @@ export interface HudSnapshot {
   wingComboReady: boolean;
   dashStage: 1 | 2;
   fps: number;
+  skillTree: SkillTreeHudSummary;
+  unlockedSkills: UnlockedSkillsSnapshot;
+  equippedLoadout: EquippedLoadout;
+  cameraMode: CameraMode;
+  pointerLocked: boolean;
 }
 
 export interface InputState {

@@ -125,6 +125,7 @@ interface SlashWave {
   maxAge: number;
   speed: number;
   burnTimer: number;
+  burnRadiusMult: number;
 }
 
 interface GroundScar {
@@ -318,6 +319,14 @@ export class VfxSystem {
   private readonly breathSmokeSystem: ParticleSystem;
   private readonly breathMistSystem: ParticleSystem;
   private readonly breathChargeSmokeSystem: ParticleSystem;
+  private readonly breathStreamLimit: LimitSpeedOverLife;
+  private readonly breathSparkLimit: LimitSpeedOverLife;
+  private readonly breathAshLimit: LimitSpeedOverLife;
+  private readonly breathSmokeLimit: LimitSpeedOverLife;
+  private readonly breathMistLimit: LimitSpeedOverLife;
+  private readonly breathStreamUpForce: ApplyForce;
+  private readonly breathSmokeUpForce: ApplyForce;
+  private lastBreathLimitScale = 1.0;
   private readonly groundFlameMat: THREE.ShaderMaterial;
   private readonly groundFlameUniforms: GroundFlameUniforms;
   private readonly groundFlameGeo: THREE.PlaneGeometry;
@@ -824,6 +833,8 @@ export class VfxSystem {
     this.biteJawArcGeo = new THREE.ShapeGeometry(jawShape);
 
     // Layer 2 — Main Rolling Billowing 3-Tone Dark Smoke Plumes (6x6 = 36-frame FBM boil, tight mouth fire -> towering dark smoke -> ink shreds)
+    this.breathStreamLimit = new LimitSpeedOverLife(makeLinearCurve(4.4, 1.0), 0.14);
+    this.breathStreamUpForce = new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(7.2));
     this.breathStreamSystem = new ParticleSystem({
       duration: 5,
       looping: true,
@@ -848,7 +859,7 @@ export class VfxSystem {
         ),
         new FrameOverLife(makeLinearCurve(0, 35.9)),
         new RotationOverLife(new IntervalValue(-2.6, 2.6)),
-        new LimitSpeedOverLife(makeLinearCurve(4.4, 1.0), 0.14),
+        this.breathStreamLimit,
         new Noise(new ConstantValue(0.55), new ConstantValue(1.9), new ConstantValue(0.9)),
         new TurbulenceField(
           new QVec3(1.35, 1.35, 1.35),
@@ -856,13 +867,14 @@ export class VfxSystem {
           new QVec3(0.9, 1.15, 0.9),
           new QVec3(0.45, 0.6, 0.45),
         ),
-        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(7.2)),
+        this.breathStreamUpForce,
       ],
     });
     this.root.add(this.breathStreamSystem.emitter);
     this.batchRenderer.addSystem(this.breathStreamSystem);
 
     // Layer 4a — Subtle understated fiery ember specks (1-3px, #ffb82e -> #ff6a00) drifting inside lower/inner smoke crevices
+    this.breathSparkLimit = new LimitSpeedOverLife(makeLinearCurve(3.2, 1.0), 0.14);
     this.breathSparkSystem = new ParticleSystem({
       duration: 5,
       looping: true,
@@ -877,7 +889,7 @@ export class VfxSystem {
       material: this.breathEmberMat,
       behaviors: [
         new SizeOverLife(makeLinearCurve(1.0, 0.22)),
-        new LimitSpeedOverLife(makeLinearCurve(3.2, 1.0), 0.14),
+        this.breathSparkLimit,
         new ColorOverLife(
           new Gradient(
             [
@@ -900,6 +912,7 @@ export class VfxSystem {
     this.batchRenderer.addSystem(this.breathSparkSystem);
 
     // Layer 4b — Tiny dark charcoal ink flecks (#140f1d / #28203d) drifting upward around outer plumes
+    this.breathAshLimit = new LimitSpeedOverLife(makeLinearCurve(2.4, 0.7), 0.15);
     this.breathAshSystem = new ParticleSystem({
       duration: 5,
       looping: true,
@@ -915,7 +928,7 @@ export class VfxSystem {
       material: this.breathEmberMat,
       behaviors: [
         new SizeOverLife(makeLinearCurve(1.0, 0.25)),
-        new LimitSpeedOverLife(makeLinearCurve(2.4, 0.7), 0.15),
+        this.breathAshLimit,
         new RotationOverLife(new IntervalValue(-4.5, 4.5)),
         new Noise(new ConstantValue(0.45), new ConstantValue(1.5), new ConstantValue(0.8)),
         new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(4.2)),
@@ -925,6 +938,8 @@ export class VfxSystem {
     this.batchRenderer.addSystem(this.breathAshSystem);
 
     // Secondary outer billowing 3-tone dark smoke clouds (starts at frame 8 -> 100% pure lush cel-shaded dark smoke!)
+    this.breathSmokeLimit = new LimitSpeedOverLife(makeLinearCurve(3.6, 0.9), 0.16);
+    this.breathSmokeUpForce = new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(7.6));
     this.breathSmokeSystem = new ParticleSystem({
       duration: 5,
       looping: true,
@@ -949,7 +964,7 @@ export class VfxSystem {
         ),
         new FrameOverLife(makeLinearCurve(8, 35.9)),
         new RotationOverLife(new IntervalValue(-2.4, 2.4)),
-        new LimitSpeedOverLife(makeLinearCurve(3.6, 0.9), 0.16),
+        this.breathSmokeLimit,
         new Noise(new ConstantValue(0.6), new ConstantValue(2.0), new ConstantValue(0.95)),
         new TurbulenceField(
           new QVec3(1.45, 1.45, 1.45),
@@ -957,13 +972,14 @@ export class VfxSystem {
           new QVec3(0.95, 1.2, 0.95),
           new QVec3(0.5, 0.65, 0.5),
         ),
-        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(7.6)),
+        this.breathSmokeUpForce,
       ],
     });
     this.root.add(this.breathSmokeSystem.emitter);
     this.batchRenderer.addSystem(this.breathSmokeSystem);
 
     // Subtle translucent smoky haze depth around the jet (kept restrained so it never clouds the screen)
+    this.breathMistLimit = new LimitSpeedOverLife(makeLinearCurve(2.2, 1.0), 0.14);
     this.breathMistSystem = new ParticleSystem({
       duration: 5,
       looping: true,
@@ -993,7 +1009,7 @@ export class VfxSystem {
             ],
           ),
         ),
-        new LimitSpeedOverLife(makeLinearCurve(2.2, 1.0), 0.14),
+        this.breathMistLimit,
         new Noise(new ConstantValue(0.45), new ConstantValue(1.2), new ConstantValue(0.7)),
         new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.8)),
       ],
@@ -1406,6 +1422,7 @@ export class VfxSystem {
     provider: AuraAnchorProvider,
     dt: number,
     meteorCorePos?: THREE.Vector3 | null,
+    dashRadiusMult = 1.0,
   ): void {
     if (this.treeBurstCooldown > 0) {
       this.treeBurstCooldown = Math.max(0, this.treeBurstCooldown - dt);
@@ -1522,9 +1539,18 @@ export class VfxSystem {
     }
 
     // Toggle Preset #3: Comet Dash turbulent wake & roaring shoulder shroud (eyes stay unobstructed)
-    (this.cometWakeSystem.emissionOverTime as ConstantValue).value = isDash ? 125 : 0;
-    (this.cometCoreSystem.emissionOverTime as ConstantValue).value = isDash ? 72 : 0;
+    const dMul = Math.max(0.75, dashRadiusMult);
+    const dRateMul = Math.min(2.2, Math.pow(dMul, 1.05)) * qScale;
+    (this.cometWakeSystem.emissionOverTime as ConstantValue).value = isDash
+      ? Math.round(125 * dRateMul)
+      : 0;
+    (this.cometCoreSystem.emissionOverTime as ConstantValue).value = isDash
+      ? Math.round(72 * dRateMul)
+      : 0;
     if (isDash) {
+      (this.cometWakeSystem.emitterShape as SphereEmitter).radius = 0.95 * Math.min(2.0, dMul);
+      (this.cometCoreSystem.emitterShape as SphereEmitter).radius =
+        0.72 * Math.min(1.8, Math.sqrt(dMul));
       this.cometWakeSystem.emitter.position.set(
         state.x + backX * 1.35,
         state.y + 1.65,
@@ -1542,23 +1568,30 @@ export class VfxSystem {
    * Swirls a tight ground vortex of dark smoke wisps + rising orange-gold sparks sucking
    * inward around the beast's feet while charging Meteor Slam (`Hold SPACE`).
    */
-  public syncMeteorChargeVfx(state: BeastState, dt: number): void {
+  public syncMeteorChargeVfx(state: BeastState, dt: number, slamRadiusMult = 1.0): void {
     const isCharging = state.action === 'leap_charge';
     if (isCharging) {
+      const rMul = Math.max(0.75, slamRadiusMult);
       const c = state.slamCharge;
       const ready = c >= 0.95;
-      (this.slamChargeSmokeSystem.emissionOverTime as ConstantValue).value = ready ? 58 : 22 + c * 32;
+      const rateScale = Math.min(2.0, 0.6 + 0.4 * rMul) * this.particleScale;
+      (this.slamChargeSmokeSystem.emitterShape as CircleEmitter).radius =
+        3.1 * Math.min(2.0, Math.pow(rMul, 0.7));
+      (this.slamChargeSmokeSystem.emissionOverTime as ConstantValue).value = Math.round(
+        (ready ? 58 : 22 + c * 32) * rateScale,
+      );
       this.slamChargeSmokeSystem.emitter.position.set(state.x, 0.24, state.z);
 
       this.slamVortexEmitTimer -= dt;
       if (this.slamVortexEmitTimer <= 0) {
-        this.slamVortexEmitTimer = ready ? 0.014 : 0.028 - c * 0.012;
+        this.slamVortexEmitTimer =
+          (ready ? 0.014 : 0.028 - c * 0.012) / Math.min(1.6, Math.sqrt(rMul));
         const idx = this.slamVortexCursor;
         this.slamVortexCursor = (this.slamVortexCursor + 1) % MAX_SLAM_VORTEX_PARTICLES;
         const p = this.slamVortexPool[idx];
         p.active = true;
         p.angle = Math.random() * Math.PI * 2;
-        p.radius = 2.6 + Math.random() * 1.9;
+        p.radius = (2.6 + Math.random() * 1.9) * Math.min(1.8, Math.pow(rMul, 0.65));
         p.height = 0.12 + Math.random() * 0.45;
         p.age = 0;
         p.maxAge = 0.28 + Math.random() * 0.14;
@@ -1703,15 +1736,21 @@ export class VfxSystem {
     mouthPos: THREE.Vector3,
     dt: number,
     breathBurnFront?: number,
+    lengthMult = 1.0,
+    angleMult = 1.0,
+    burnRadiusMult = 1.0,
   ): void {
     const isCharging = state.action === 'breath_charge';
     const isFiring = state.action === 'breath_fire';
+    const lenScale = Math.max(0.75, lengthMult);
+    const angScale = Math.max(0.75, angleMult);
+    const burnScale = Math.max(0.75, burnRadiusMult);
 
     // 1. Charge Orb & inward-sucking wisps anchored directly to the mouth
     if (isCharging) {
       const c = state.breathCharge;
       const pulse = 1 + Math.sin(this.elapsed * (c >= 0.95 ? 36 : 16)) * (0.06 + c * 0.08);
-      const s = (0.28 + c * 1.12) * pulse;
+      const s = (0.28 + c * 1.12) * pulse * (1 + (Math.max(1, lenScale) - 1) * 0.18);
       this.breathChargeOrb.visible = true;
       this.breathChargeOrb.position.copy(mouthPos);
       this.breathChargeOrb.scale.setScalar(s);
@@ -1719,7 +1758,9 @@ export class VfxSystem {
       this.breathOrbUniforms.uCharge.value = c;
 
       // Boil steaming dark smoke off the open jaws while inhaling
-      (this.breathChargeSmokeSystem.emissionOverTime as ConstantValue).value = 16 + c * 28;
+      const chargeRateScale = Math.min(2.2, Math.pow(lenScale * angScale, 0.55)) * this.particleScale;
+      (this.breathChargeSmokeSystem.emissionOverTime as ConstantValue).value =
+        (16 + c * 28) * chargeRateScale;
       this.breathChargeSmokeSystem.emitter.position.copy(mouthPos);
 
       this.chargeWispEmitTimer -= dt;
@@ -1730,7 +1771,7 @@ export class VfxSystem {
         const w = this.chargeWisps[idx];
         const theta = Math.random() * Math.PI * 2;
         const phi = (Math.random() - 0.5) * Math.PI * 0.75;
-        const rad = 1.3 + Math.random() * 1.2;
+        const rad = (1.3 + Math.random() * 1.2) * Math.min(1.6, Math.sqrt(lenScale));
         w.active = true;
         w.startX = mouthPos.x + Math.cos(theta) * Math.cos(phi) * rad;
         w.startY = mouthPos.y + Math.sin(phi) * rad;
@@ -1778,17 +1819,22 @@ export class VfxSystem {
       this.chargeWispInstanced.instanceMatrix.needsUpdate = true;
     }
 
-    // 2. Firing: Layer 1 Short Ignition Jet (30-35% range) + Layer 2 Rolling Billows + Layer 3 Fire Patches + Layer 4 Sparks/Ash
+    // 2. Firing: Layer 1 Ignition Jet + Layer 2 Rolling Billows + Layer 3 Fire Patches + Layer 4 Sparks/Ash
+    // All emitters & velocities dynamically match Skill Tree Range / Cone Width / Burn upgrades!
     if (isFiring) {
       const p = Math.min(1, state.actionTimer / Math.max(0.01, state.actionDuration));
       const power = state.breathPower;
       const isQuick = power < BEAST_BREATH_MIN_CHARGE;
-      const targetLen = isQuick
-        ? 4.6
-        : BEAST_BREATH_MIN_LENGTH + power * (BEAST_BREATH_MAX_LENGTH - BEAST_BREATH_MIN_LENGTH);
+      const targetLen =
+        (isQuick
+          ? 4.6
+          : BEAST_BREATH_MIN_LENGTH + power * (BEAST_BREATH_MAX_LENGTH - BEAST_BREATH_MIN_LENGTH)) *
+        lenScale;
       const growT = Math.min(1, state.actionTimer / 0.065);
       const beamLen = Math.max(0.8, targetLen * growT);
-      // Layer 1 fiery ignition nozzle stays strictly anchored at the jaws (first 19-24% of range ONLY)
+      const halfAngleRad = THREE.MathUtils.degToRad((20 + power * 8) * angScale);
+
+      // Layer 1 fiery ignition nozzle scales cleanly with both upgraded cone width & length
       const nozzleLen = Math.max(0.68, beamLen * (0.19 + power * 0.05));
       const widthScale = isQuick ? 0.5 : 0.62 + power * 0.44;
       const fade = p > 0.72 ? Math.max(0, 1 - (p - 0.72) / 0.28) : 1.0;
@@ -1797,10 +1843,14 @@ export class VfxSystem {
       this.breathBeamGroup.position.copy(mouthPos);
       this.breathBeamGroup.lookAt(
         mouthPos.x + state.breathDirX * 10,
-        mouthPos.y - 1.35,
+        mouthPos.y - 1.35 / Math.pow(lenScale, 0.45),
         mouthPos.z + state.breathDirZ * 10,
       );
-      this.breathBeamGroup.scale.set(widthScale, widthScale, nozzleLen);
+      this.breathBeamGroup.scale.set(
+        widthScale * Math.pow(angScale, 0.85),
+        widthScale * (0.85 + 0.15 * angScale),
+        nozzleLen,
+      );
 
       this.breathOuterUniforms.uTime.value = this.elapsed;
       this.breathOuterUniforms.uPower.value = power;
@@ -1809,20 +1859,101 @@ export class VfxSystem {
       this.breathInnerUniforms.uPower.value = power;
       this.breathInnerUniforms.uFade.value = fade;
 
-      // Dynamically tune Layer 2 billow velocity & lifetime (0.55-0.95s) so travel range scales 5.5-13u with charge
-      const streamSpeed = this.breathStreamSystem.startSpeed as IntervalValue;
-      streamSpeed.a = isQuick ? 13 : 14 + power * 10;
-      streamSpeed.b = isQuick ? 19 : 21 + power * 12;
-      const streamLife = this.breathStreamSystem.startLife as IntervalValue;
-      streamLife.a = isQuick ? 0.48 : 0.55 + power * 0.2;
-      streamLife.b = isQuick ? 0.64 : 0.72 + power * 0.23;
+      // Dynamically mutate all 5 pooled ConeEmitter shapes, speed limits, lifetimes & densities (0 per-frame alloc!)
+      const speedMul = Math.pow(lenScale, 0.95);
+      const lifeMul = Math.pow(lenScale, 0.35);
+      const sizeMul = Math.min(1.18, 1 + (Math.max(lenScale, angScale) - 1) * 0.12);
+      const densityMul = Math.min(3.6, 1 + (lenScale * angScale - 1) * 0.85) * this.particleScale;
+      const radMul = Math.min(1.65, Math.sqrt(angScale));
 
-      const streamRate = fade > 0.14 ? 74 + power * 52 : 0;
-      // Subtle understated fiery embers inside lower/inner crevices of dark smoke (no oversized star bursts!)
-      const sparkRate = fade > 0.16 ? 18 + power * 18 : 0;
-      const ashRate = fade > 0.15 ? 24 + power * 22 : 0;
-      const smokeRate = fade > 0.12 ? 38 + power * 30 : 0;
-      const mistRate = fade > 0.12 ? 14 + power * 12 : 0;
+      if (Math.abs(lenScale - this.lastBreathLimitScale) > 0.015) {
+        const limitMul = Math.pow(lenScale, 1.15);
+        const dampDiv = Math.pow(lenScale, 0.42);
+        this.breathStreamLimit.speed = makeLinearCurve(4.4 * limitMul, 1.0 * limitMul);
+        this.breathStreamLimit.dampen = 0.14 / dampDiv;
+        this.breathSparkLimit.speed = makeLinearCurve(3.2 * limitMul, 1.0 * limitMul);
+        this.breathSparkLimit.dampen = 0.14 / dampDiv;
+        this.breathAshLimit.speed = makeLinearCurve(2.4 * limitMul, 0.7 * limitMul);
+        this.breathAshLimit.dampen = 0.15 / dampDiv;
+        this.breathSmokeLimit.speed = makeLinearCurve(3.6 * limitMul, 0.9 * limitMul);
+        this.breathSmokeLimit.dampen = 0.16 / dampDiv;
+        this.breathMistLimit.speed = makeLinearCurve(2.2 * limitMul, 1.0 * limitMul);
+        this.breathMistLimit.dampen = 0.14 / dampDiv;
+        (this.breathStreamUpForce.magnitude as ConstantValue).value =
+          7.2 / Math.pow(lenScale, 0.35);
+        (this.breathSmokeUpForce.magnitude as ConstantValue).value =
+          7.6 / Math.pow(lenScale, 0.35);
+        this.lastBreathLimitScale = lenScale;
+      }
+
+      const streamCone = this.breathStreamSystem.emitterShape as ConeEmitter;
+      streamCone.angle = Math.min(1.18, Math.max(0.26, halfAngleRad * 0.94));
+      streamCone.radius = 0.24 * radMul;
+      const sparkCone = this.breathSparkSystem.emitterShape as ConeEmitter;
+      sparkCone.angle = Math.min(1.15, Math.max(0.24, halfAngleRad * 0.92));
+      const ashCone = this.breathAshSystem.emitterShape as ConeEmitter;
+      ashCone.angle = Math.min(1.22, Math.max(0.34, halfAngleRad * 1.02));
+      const smokeCone = this.breathSmokeSystem.emitterShape as ConeEmitter;
+      smokeCone.angle = Math.min(1.22, Math.max(0.34, halfAngleRad * 1.02));
+      smokeCone.radius = 0.42 * radMul;
+      const mistCone = this.breathMistSystem.emitterShape as ConeEmitter;
+      mistCone.angle = Math.min(1.24, Math.max(0.4, halfAngleRad * 1.05));
+
+      const streamSpeed = this.breathStreamSystem.startSpeed as IntervalValue;
+      streamSpeed.a = (isQuick ? 13 : 14 + power * 10) * speedMul;
+      streamSpeed.b = (isQuick ? 19 : 21 + power * 12) * speedMul;
+      const streamLife = this.breathStreamSystem.startLife as IntervalValue;
+      streamLife.a = (isQuick ? 0.48 : 0.55 + power * 0.2) * lifeMul;
+      streamLife.b = (isQuick ? 0.64 : 0.72 + power * 0.23) * lifeMul;
+      const streamSize = this.breathStreamSystem.startSize as IntervalValue;
+      streamSize.a = 1.6 * sizeMul;
+      streamSize.b = 2.75 * sizeMul;
+
+      const sparkSpeed = this.breathSparkSystem.startSpeed as IntervalValue;
+      sparkSpeed.a = 14 * speedMul;
+      sparkSpeed.b = 24 * speedMul;
+      const sparkLife = this.breathSparkSystem.startLife as IntervalValue;
+      sparkLife.a = 0.38 * lifeMul;
+      sparkLife.b = 0.72 * lifeMul;
+      const sparkSize = this.breathSparkSystem.startSize as IntervalValue;
+      sparkSize.a = 0.11 * sizeMul;
+      sparkSize.b = 0.22 * sizeMul;
+
+      const ashSpeed = this.breathAshSystem.startSpeed as IntervalValue;
+      ashSpeed.a = 11 * speedMul;
+      ashSpeed.b = 21 * speedMul;
+      const ashLife = this.breathAshSystem.startLife as IntervalValue;
+      ashLife.a = 0.55 * lifeMul;
+      ashLife.b = 0.95 * lifeMul;
+      const ashSize = this.breathAshSystem.startSize as IntervalValue;
+      ashSize.a = 0.11 * sizeMul;
+      ashSize.b = 0.24 * sizeMul;
+
+      const smokeSpeed = this.breathSmokeSystem.startSpeed as IntervalValue;
+      smokeSpeed.a = 11 * speedMul;
+      smokeSpeed.b = 21 * speedMul;
+      const smokeLife = this.breathSmokeSystem.startLife as IntervalValue;
+      smokeLife.a = 0.58 * lifeMul;
+      smokeLife.b = 0.95 * lifeMul;
+      const smokeSize = this.breathSmokeSystem.startSize as IntervalValue;
+      smokeSize.a = 2.0 * sizeMul;
+      smokeSize.b = 3.45 * sizeMul;
+
+      const mistSpeed = this.breathMistSystem.startSpeed as IntervalValue;
+      mistSpeed.a = 10 * speedMul;
+      mistSpeed.b = 18 * speedMul;
+      const mistLife = this.breathMistSystem.startLife as IntervalValue;
+      mistLife.a = 0.48 * lifeMul;
+      mistLife.b = 0.78 * lifeMul;
+      const mistSize = this.breathMistSystem.startSize as IntervalValue;
+      mistSize.a = 2.4 * sizeMul;
+      mistSize.b = 3.9 * sizeMul;
+
+      const streamRate = fade > 0.14 ? (74 + power * 52) * densityMul : 0;
+      const sparkRate = fade > 0.16 ? (18 + power * 18) * densityMul : 0;
+      const ashRate = fade > 0.15 ? (24 + power * 22) * densityMul : 0;
+      const smokeRate = fade > 0.12 ? (38 + power * 30) * densityMul : 0;
+      const mistRate = fade > 0.12 ? (14 + power * 12) * densityMul : 0;
       (this.breathStreamSystem.emissionOverTime as ConstantValue).value = streamRate;
       (this.breathSparkSystem.emissionOverTime as ConstantValue).value = sparkRate;
       (this.breathAshSystem.emissionOverTime as ConstantValue).value = ashRate;
@@ -1830,12 +1961,13 @@ export class VfxSystem {
       (this.breathMistSystem.emissionOverTime as ConstantValue).value = mistRate;
 
       const aimX = mouthPos.x + state.breathDirX * 10;
-      const aimY = mouthPos.y - 1.05;
+      const aimY = mouthPos.y - 1.05 / Math.pow(lenScale, 0.45);
+      const sparkAimY = mouthPos.y - 1.55 / Math.pow(lenScale, 0.45);
       const aimZ = mouthPos.z + state.breathDirZ * 10;
       this.breathStreamSystem.emitter.position.copy(mouthPos);
       this.breathStreamSystem.emitter.lookAt(aimX, aimY, aimZ);
       this.breathSparkSystem.emitter.position.set(mouthPos.x, mouthPos.y - 0.18, mouthPos.z);
-      this.breathSparkSystem.emitter.lookAt(aimX, mouthPos.y - 1.55, aimZ);
+      this.breathSparkSystem.emitter.lookAt(aimX, sparkAimY, aimZ);
       this.breathAshSystem.emitter.position.copy(mouthPos);
       this.breathAshSystem.emitter.lookAt(aimX, aimY, aimZ);
       this.breathSmokeSystem.emitter.position.copy(mouthPos);
@@ -1843,23 +1975,25 @@ export class VfxSystem {
       this.breathMistSystem.emitter.position.copy(mouthPos);
       this.breathMistSystem.emitter.lookAt(aimX, aimY, aimZ);
 
-      // Layer 3 — Active smoldering ground fire patches strictly clamped to <= breathBurnFront
-      // so flame tongues ignite sequentially front-to-back right behind the rolling flamethrower head
+      // Layer 3 — Active smoldering ground fire patches spread across the FULL widened fan!
       const maxPatchDist =
         breathBurnFront !== undefined ? Math.min(beamLen, breathBurnFront) : beamLen;
       this.breathScorchEmitTimer -= dt;
       if (this.breathScorchEmitTimer <= 0 && fade > 0.25 && maxPatchDist >= 1.75) {
         this.breathScorchEmitTimer = 0.075;
-        const minDist = Math.min(1.5, maxPatchDist * 0.45);
-        // Bias toward the advancing rolling head while still filling gaps behind it
-        const rollBias = 0.3 + 0.7 * Math.sqrt(Math.random());
-        const dist = minDist + (maxPatchDist - minDist) * rollBias;
-        const spread = (Math.random() - 0.5) * (0.65 + dist * 0.25);
-        const sx = mouthPos.x + state.breathDirX * dist - state.breathDirZ * spread;
-        const sz = mouthPos.z + state.breathDirZ * dist + state.breathDirX * spread;
-        // Skip spawning grassy ground flame tongues on paved asphalt roads & pond water
-        if (!this.isNonBurnableSurface?.(sx, sz)) {
-          this.spawnSmolderingPatch(sx, sz, power, true);
+        const patchCount = Math.min(3, Math.max(1, Math.round(lenScale * angScale * 0.85)));
+        const tanHalf = Math.tan(halfAngleRad);
+        for (let k = 0; k < patchCount; k++) {
+          const minDist = Math.min(1.5, maxPatchDist * 0.45);
+          const rollBias = 0.25 + 0.75 * Math.sqrt(Math.random());
+          const dist = minDist + (maxPatchDist - minDist) * rollBias;
+          const fanHalfW = 0.65 + dist * tanHalf * 0.78;
+          const spread = (Math.random() - 0.5) * 2 * fanHalfW;
+          const sx = mouthPos.x + state.breathDirX * dist - state.breathDirZ * spread;
+          const sz = mouthPos.z + state.breathDirZ * dist + state.breathDirX * spread;
+          if (!this.isNonBurnableSurface?.(sx, sz)) {
+            this.spawnSmolderingPatch(sx, sz, power, true, burnScale);
+          }
         }
       }
     } else {
@@ -1914,14 +2048,21 @@ export class VfxSystem {
     }
   }
 
-  private spawnSmolderingPatch(x: number, z: number, power: number, progressive = false): void {
+  private spawnSmolderingPatch(
+    x: number,
+    z: number,
+    power: number,
+    progressive = false,
+    burnRadiusMult = 1.0,
+  ): void {
+    const rScale = Math.min(1.65, Math.sqrt(Math.max(0.6, burnRadiusMult)));
     // Synchronize local grass & terrain scorching directly with every smoldering ground patch
     if (progressive) {
       // Gentle incremental boost under rolling Black Flame tongues (zero sudden 1.0 pop!)
       this.onGroundBurnStamp?.(
         x,
         z,
-        1.35 + Math.min(1, power) * 0.55,
+        (1.35 + Math.min(1, power) * 0.55) * rScale,
         0.28 + Math.min(1, power) * 0.14,
         0.22 + Math.min(1, power) * 0.12,
         true,
@@ -1930,7 +2071,7 @@ export class VfxSystem {
       this.onGroundBurnStamp?.(
         x,
         z,
-        1.6 + Math.min(1, power) * 0.8,
+        (1.6 + Math.min(1, power) * 0.8) * rScale,
         Math.min(1, 0.72 + power * 0.28),
         Math.min(1, 0.68 + power * 0.27),
         false,
@@ -1963,7 +2104,7 @@ export class VfxSystem {
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
     });
-    const patchSz = 1.4 + power * 0.85 + Math.random() * 0.5;
+    const patchSz = (1.4 + power * 0.85 + Math.random() * 0.5) * Math.min(1.45, 0.8 + 0.2 * rScale);
     const decal = new THREE.Mesh(this.scorchPatchGeo, scorchMat);
     decal.scale.set(patchSz, 1, patchSz);
     decal.rotation.y = Math.random() * Math.PI * 2;
@@ -2029,11 +2170,21 @@ export class VfxSystem {
     dirX: number,
     dirZ: number,
     fullCharge: boolean,
+    lengthMult = 1.0,
+    angleMult = 1.0,
   ): void {
-    const count = fullCharge ? 18 : 9;
+    const lenScale = Math.max(0.75, lengthMult);
+    const angScale = Math.max(0.75, angleMult);
+    const areaMul = Math.min(2.6, Math.pow(lenScale * angScale, 0.85)) * this.particleScale;
+    const szMul = Math.min(1.18, 1 + (Math.max(lenScale, angScale) - 1) * 0.12);
+    const spdMul = Math.pow(lenScale, 0.9);
+    const lifeMul = Math.pow(lenScale, 0.3);
+    const limMul = Math.pow(lenScale, 1.1);
+    const dampDiv = Math.pow(lenScale, 0.4);
+    const count = Math.max(6, Math.round((fullCharge ? 18 : 9) * areaMul));
     for (let i = 0; i < count; i++) {
-      const spread = (Math.random() - 0.5) * 1.25;
-      const spd = (fullCharge ? 12 : 8) + Math.random() * 10;
+      const spread = (Math.random() - 0.5) * 1.25 * Math.min(1.65, angScale);
+      const spd = ((fullCharge ? 12 : 8) + Math.random() * 10) * spdMul;
       const vx = (dirX - dirZ * spread) * spd;
       const vz = (dirZ + dirX * spread) * spd;
       this.emitDebris(
@@ -2066,10 +2217,10 @@ export class VfxSystem {
           probability: 1,
         },
       ],
-      shape: new SphereEmitter({ radius: 0.25, thickness: 0.5 }),
+      shape: new SphereEmitter({ radius: 0.25 * Math.min(1.5, Math.sqrt(angScale)), thickness: 0.5 }),
       startLife: new IntervalValue(0.09, 0.15),
       startSpeed: new IntervalValue(1.2, 3.2),
-      startSize: new IntervalValue(fullCharge ? 1.5 : 1.0, fullCharge ? 2.3 : 1.6),
+      startSize: new IntervalValue((fullCharge ? 1.5 : 1.0) * szMul, (fullCharge ? 2.3 : 1.6) * szMul),
       startColor: new ConstantColor(new QVec4(1.0, 0.56, 0.12, 1)),
       renderMode: RenderMode.BillBoard,
       material: this.breathEmberMat,
@@ -2103,16 +2254,20 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(fullCharge ? 18 : 11),
+          count: new ConstantValue(Math.max(8, Math.round((fullCharge ? 18 : 11) * areaMul))),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
-      shape: new ConeEmitter({ radius: 0.4, angle: 0.46, thickness: 0.85 }),
-      startLife: new IntervalValue(0.48, 0.85),
-      startSpeed: new IntervalValue(fullCharge ? 9 : 6, fullCharge ? 18 : 13),
-      startSize: new IntervalValue(fullCharge ? 2.2 : 1.7, fullCharge ? 3.5 : 2.6),
+      shape: new ConeEmitter({
+        radius: 0.4 * Math.min(1.6, Math.sqrt(angScale)),
+        angle: Math.min(1.15, 0.46 * angScale),
+        thickness: 0.85,
+      }),
+      startLife: new IntervalValue(0.48 * lifeMul, 0.85 * lifeMul),
+      startSpeed: new IntervalValue((fullCharge ? 9 : 6) * spdMul, (fullCharge ? 18 : 13) * spdMul),
+      startSize: new IntervalValue((fullCharge ? 2.2 : 1.7) * szMul, (fullCharge ? 3.5 : 2.6) * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 1.0, 1.0, 1)),
       uTileCount: 6,
@@ -2128,8 +2283,8 @@ export class VfxSystem {
         ),
         new FrameOverLife(makeLinearCurve(4, 35.9)),
         new RotationOverLife(new IntervalValue(-2.4, 2.4)),
-        new LimitSpeedOverLife(makeLinearCurve(2.2, 1.1), 0.14),
-        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(5.2)),
+        new LimitSpeedOverLife(makeLinearCurve(2.2 * limMul, 1.1 * limMul), 0.14 / dampDiv),
+        new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(5.2 / Math.pow(lenScale, 0.3))),
       ],
     });
     smokeBlast.emitter.position.copy(mouthPos);
@@ -2231,10 +2386,23 @@ export class VfxSystem {
    * - Two opposing curved golden-white fang/jaw glint arcs (#fff3b0 / #ffd93b) snapping shut
    * - Compact burst of 6 fast-eroding charcoal-violet smoke puffs & sparks shooting out both sides
    */
-  public spawnBiteSnapVfx(mouthPos: THREE.Vector3, dirX: number, dirZ: number): void {
+  public spawnBiteSnapVfx(
+    mouthPos: THREE.Vector3,
+    dirX: number,
+    dirZ: number,
+    radiusMult = 1.0,
+    burnRadiusMult = 1.0,
+  ): void {
+    const rMul = Math.max(0.75, radiusMult);
+    const jawScale = 0.85 * Math.min(1.75, Math.pow(rMul, 0.78));
+    const szMul = Math.min(1.22, 1 + (rMul - 1) * 0.14);
+    const countMul = Math.min(2.6, Math.pow(rMul, 1.15)) * this.particleScale;
+    const spdMul = Math.pow(rMul, 0.85);
+    const dampDiv = Math.pow(rMul, 0.35);
     const grp = new THREE.Group();
     grp.position.copy(mouthPos);
     grp.rotation.y = Math.atan2(dirX, dirZ);
+    grp.scale.setScalar(jawScale);
 
     const mat = new THREE.MeshBasicMaterial({
       color: 0xfff3b0,
@@ -2265,9 +2433,11 @@ export class VfxSystem {
       maxAge: 0.2,
     });
 
-    // Compact burst of 6 fast-eroding cel-shaded smoke puffs shooting out both sides of the jaws
+    // Burst of fast-eroding cel-shaded smoke puffs shooting out both sides of the jaws (scales count & reach!)
     const perpX = -dirZ;
     const perpZ = dirX;
+    const puffCount = Math.max(2, Math.round(3 * countMul));
+    const sparkCount = Math.max(4, Math.round(6 * countMul));
     for (const side of [-1, 1]) {
       const puff = new ParticleSystem({
         autoDestroy: true,
@@ -2276,12 +2446,16 @@ export class VfxSystem {
         worldSpace: true,
         emissionOverTime: new ConstantValue(0),
         emissionBursts: [
-          { time: 0, count: new ConstantValue(3), cycle: 1, interval: 0.1, probability: 1 },
+          { time: 0, count: new ConstantValue(puffCount), cycle: 1, interval: 0.1, probability: 1 },
         ],
-        shape: new ConeEmitter({ radius: 0.18, angle: 0.45, thickness: 0.85 }),
+        shape: new ConeEmitter({
+          radius: 0.18 * rMul,
+          angle: Math.min(0.85, 0.45 * Math.pow(rMul, 0.35)),
+          thickness: 0.85,
+        }),
         startLife: new IntervalValue(0.25, 0.4),
-        startSpeed: new IntervalValue(4.5, 8.5),
-        startSize: new IntervalValue(0.95, 1.55),
+        startSpeed: new IntervalValue(4.5 * spdMul, 8.5 * spdMul),
+        startSize: new IntervalValue(0.95 * szMul, 1.55 * szMul),
         startRotation: new IntervalValue(0, Math.PI * 2),
         startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
         uTileCount: 4,
@@ -2292,14 +2466,14 @@ export class VfxSystem {
           new SizeOverLife(makeSmokeSizeCurve()),
           new FrameOverLife(makeLinearCurve(1, 15.9)),
           new RotationOverLife(new IntervalValue(-3.0, 3.0)),
-          new LimitSpeedOverLife(makeLinearCurve(1.4, 0.6), 0.18),
+          new LimitSpeedOverLife(makeLinearCurve(1.4 * rMul, 0.6 * rMul), 0.18 / dampDiv),
           new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.6)),
         ],
       });
       puff.emitter.position.set(
-        mouthPos.x + perpX * side * 0.35,
+        mouthPos.x + perpX * side * 0.35 * rMul,
         mouthPos.y,
-        mouthPos.z + perpZ * side * 0.35,
+        mouthPos.z + perpZ * side * 0.35 * rMul,
       );
       puff.emitter.lookAt(
         mouthPos.x + (perpX * side * 1.4 + dirX * 0.5) * 4,
@@ -2309,13 +2483,13 @@ export class VfxSystem {
       this.registerTransient(puff);
 
       // Fiery golden-white & purple sparks snapping sideways from jaws
-      for (let i = 0; i < 6; i++) {
-        const spd = 5.5 + Math.random() * 6.5;
+      for (let i = 0; i < sparkCount; i++) {
+        const spd = (5.5 + Math.random() * 6.5) * spdMul;
         const spreadFwd = 0.25 + Math.random() * 0.65;
         this.emitDebris(
-          mouthPos.x + perpX * side * 0.25,
+          mouthPos.x + perpX * side * 0.25 * rMul,
           mouthPos.y + (Math.random() - 0.5) * 0.35,
-          mouthPos.z + perpZ * side * 0.25,
+          mouthPos.z + perpZ * side * 0.25 * rMul,
           (perpX * side + dirX * spreadFwd) * spd,
           1.4 + Math.random() * 3.4,
           (perpZ * side + dirZ * spreadFwd) * spd,
@@ -2329,7 +2503,13 @@ export class VfxSystem {
     }
 
     // Consistent black-flame ground burn right underneath the Ferocious Bite impact zone
-    this.spawnSmolderingPatch(mouthPos.x + dirX * 1.05, mouthPos.z + dirZ * 1.05, 0.48);
+    this.spawnSmolderingPatch(
+      mouthPos.x + dirX * 1.05 * Math.min(1.5, rMul),
+      mouthPos.z + dirZ * 1.05 * Math.min(1.5, rMul),
+      0.48,
+      false,
+      burnRadiusMult,
+    );
   }
 
   /**
@@ -3041,8 +3221,16 @@ export class VfxSystem {
    *   Stage 2: 1.38x larger jagged crater with glowing molten orange-amber fissures cooling
    *            smoothly over 4.6s-5.9s while streaming thin dark smoke wisps & tiny sparks.
    */
-  public spawnMeteorCrater(x: number, z: number, stage: 1 | 2 = 1): void {
+  public spawnMeteorCrater(
+    x: number,
+    z: number,
+    stage: 1 | 2 = 1,
+    radiusMult = 1.0,
+    burnRadiusMult = 1.0,
+  ): void {
     const isStage2 = stage === 2;
+    const rMul = Math.max(0.75, radiusMult);
+    const bMul = Math.max(0.75, burnRadiusMult);
     // Cap strictly to max 3 active smoldering craters so the map always stays clean
     if (this.meteorCraters.length >= MAX_METEOR_CRATERS) {
       const oldest = this.meteorCraters.shift()!;
@@ -3054,7 +3242,7 @@ export class VfxSystem {
     const craterMesh = new THREE.Mesh(this.craterPlaneGeo, craterBundle.material);
     craterMesh.position.set(x, 0.036, z);
     craterMesh.rotation.y = Math.random() * Math.PI * 2;
-    craterMesh.scale.setScalar(isStage2 ? 1.38 : 1.0);
+    craterMesh.scale.setScalar((isStage2 ? 1.38 : 1.0) * rMul);
     craterMesh.frustumCulled = false;
     this.root.add(craterMesh);
 
@@ -3071,18 +3259,26 @@ export class VfxSystem {
     });
 
     // Consistent black-flame smoldering ground patches burning around the Meteor Slam crater rim!
-    const rimFireCount = isStage2 ? 7 : 5;
+    const szMul = Math.min(1.22, 1 + (rMul - 1) * 0.14);
+    const spdMul = Math.pow(rMul, 0.92);
+    const lifeMul = Math.pow(rMul, 0.24);
+    const limitMul = Math.pow(rMul, 1.05);
+    const dampDiv = Math.pow(rMul, 0.35);
+    const countMul = Math.min(2.6, Math.pow(rMul, 1.15)) * this.particleScale;
+    const rimFireCount = Math.min(12, Math.round((isStage2 ? 7 : 5) * Math.min(2.0, rMul)));
     for (let i = 0; i < rimFireCount; i++) {
       const ang = (i / rimFireCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
-      const rad = (isStage2 ? 2.1 : 1.7) + Math.random() * (isStage2 ? 2.4 : 1.8);
+      const rad = ((isStage2 ? 2.1 : 1.7) + Math.random() * (isStage2 ? 2.4 : 1.8)) * rMul;
       this.spawnSmolderingPatch(
         x + Math.cos(ang) * rad,
         z + Math.sin(ang) * rad,
         isStage2 ? 1.0 : 0.72,
+        false,
+        bMul,
       );
     }
 
-    // Stage 2 Wave 1 — Blazing Ember Fountain (42 crisp pixel embers) + Charred Tumbling Debris
+    // Stage 2 Wave 1 — Blazing Ember Fountain + Charred Tumbling Debris (scales count & travel radius!)
     if (isStage2) {
       const emberFountain = new ParticleSystem({
         autoDestroy: true,
@@ -3093,23 +3289,23 @@ export class VfxSystem {
         emissionBursts: [
           {
             time: 0,
-            count: new ConstantValue(42),
+            count: new ConstantValue(Math.max(18, Math.round(42 * countMul))),
             cycle: 1,
             interval: 0.1,
             probability: 1,
           },
         ],
-        shape: new ConeEmitter({ radius: 1.85, angle: 0.78, thickness: 0.85 }),
-        startLife: new IntervalValue(0.68, 1.18),
-        startSpeed: new IntervalValue(10.5, 22.0),
-        startSize: new IntervalValue(0.34, 0.72),
+        shape: new ConeEmitter({ radius: 1.85 * rMul, angle: 0.78, thickness: 0.85 }),
+        startLife: new IntervalValue(0.68 * lifeMul, 1.18 * lifeMul),
+        startSpeed: new IntervalValue(10.5 * spdMul, 22.0 * spdMul),
+        startSize: new IntervalValue(0.34 * szMul, 0.72 * szMul),
         startRotation: new IntervalValue(0, Math.PI * 2),
         startColor: new ConstantColor(new QVec4(1.0, 0.94, 0.68, 1)),
         renderMode: RenderMode.BillBoard,
         material: this.sparkSpriteMat,
         behaviors: [
           new SizeOverLife(makeLinearCurve(1.08, 0.12)),
-          new LimitSpeedOverLife(makeLinearCurve(2.4, 0.85), 0.15),
+          new LimitSpeedOverLife(makeLinearCurve(2.4 * limitMul, 0.85 * limitMul), 0.15 / dampDiv),
           new ColorOverLife(
             new Gradient(
               [
@@ -3133,13 +3329,14 @@ export class VfxSystem {
       this.registerTransient(emberFountain);
 
       // Tumbling charred burning debris chunks launched high out of the Wave 1 crater
-      for (let i = 0; i < 18; i++) {
+      const charredCount = Math.min(44, Math.max(10, Math.round(18 * countMul)));
+      for (let i = 0; i < charredCount; i++) {
         const a = Math.random() * Math.PI * 2;
-        const spd = 6.5 + Math.random() * 10.5;
+        const spd = (6.5 + Math.random() * 10.5) * spdMul;
         this.emitDebris(
-          x + Math.cos(a) * 1.4,
+          x + Math.cos(a) * 1.4 * rMul,
           0.45,
-          z + Math.sin(a) * 1.4,
+          z + Math.sin(a) * 1.4 * rMul,
           Math.cos(a) * spd,
           7.5 + Math.random() * 6.5,
           Math.sin(a) * spd,
@@ -3162,16 +3359,16 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(38),
+          count: new ConstantValue(Math.max(16, Math.round(38 * countMul))),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
-      shape: new SphereEmitter({ radius: 1.5, thickness: 0.85 }),
-      startLife: new IntervalValue(0.48, 0.95),
-      startSpeed: new IntervalValue(9.5, 21.0),
-      startSize: new IntervalValue(0.7, 1.5),
+      shape: new SphereEmitter({ radius: 1.5 * rMul, thickness: 0.85 }),
+      startLife: new IntervalValue(0.48 * lifeMul, 0.95 * lifeMul),
+      startSpeed: new IntervalValue(9.5 * spdMul, 21.0 * spdMul),
+      startSize: new IntervalValue(0.7 * szMul, 1.5 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
       uTileCount: 4,
@@ -3182,7 +3379,7 @@ export class VfxSystem {
         new SizeOverLife(makeLinearCurve(1.05, 0.2)),
         new FrameOverLife(makeLinearCurve(10, 15.9)),
         new RotationOverLife(new IntervalValue(-4.0, 4.0)),
-        new LimitSpeedOverLife(makeLinearCurve(2.2, 1.0), 0.14),
+        new LimitSpeedOverLife(makeLinearCurve(2.2 * limitMul, 1.0 * limitMul), 0.14 / dampDiv),
         new Noise(new ConstantValue(0.68), new ConstantValue(2.2), new ConstantValue(0.95)),
         new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.6)),
       ],
@@ -3200,16 +3397,16 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0.05,
-          count: new ConstantValue(18),
+          count: new ConstantValue(Math.max(10, Math.round(18 * countMul))),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
-      shape: new SphereEmitter({ radius: 1.2, thickness: 0.85 }),
-      startLife: new IntervalValue(0.65, 1.15),
-      startSpeed: new IntervalValue(2.5, 6.2),
-      startSize: new IntervalValue(1.85, 3.0),
+      shape: new SphereEmitter({ radius: 1.2 * rMul, thickness: 0.85 }),
+      startLife: new IntervalValue(0.65 * lifeMul, 1.15 * lifeMul),
+      startSpeed: new IntervalValue(2.5 * spdMul, 6.2 * spdMul),
+      startSize: new IntervalValue(1.85 * szMul, 3.0 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
       uTileCount: 4,
@@ -3233,7 +3430,7 @@ export class VfxSystem {
           ),
         ),
         new RotationOverLife(new IntervalValue(-2.8, 2.8)),
-        new LimitSpeedOverLife(makeLinearCurve(1.4, 1.4), 0.14),
+        new LimitSpeedOverLife(makeLinearCurve(1.4 * limitMul, 1.4 * limitMul), 0.14 / dampDiv),
         new Noise(new ConstantValue(0.55), new ConstantValue(2.0), new ConstantValue(0.9)),
         new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(4.2)),
       ],
@@ -3251,16 +3448,16 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(4),
+          count: new ConstantValue(Math.min(8, Math.max(3, Math.round(4 * Math.min(2.0, rMul))))),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
-      shape: new SphereEmitter({ radius: 0.45, thickness: 0.4 }),
+      shape: new SphereEmitter({ radius: 0.45 * Math.min(1.8, rMul), thickness: 0.4 }),
       startLife: new IntervalValue(0.1, 0.16),
       startSpeed: new IntervalValue(1.0, 3.0),
-      startSize: new IntervalValue(2.4, 3.6),
+      startSize: new IntervalValue(2.4 * szMul, 3.6 * szMul),
       startColor: new ConstantColor(new QVec4(1.0, 0.96, 0.72, 1)),
       renderMode: RenderMode.BillBoard,
       material: this.flashSpriteMat,
@@ -3298,27 +3495,27 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(26),
+          count: new ConstantValue(Math.max(14, Math.round(26 * countMul))),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
       shape: new CircleEmitter({
-        radius: 2.1,
+        radius: 2.1 * rMul,
         thickness: 0.25,
         mode: EmitterMode.Random,
       }),
-      startLife: new IntervalValue(0.42, 0.78),
-      startSpeed: new IntervalValue(6.5, 12.5),
-      startSize: new IntervalValue(1.35, 2.35),
+      startLife: new IntervalValue(0.42 * lifeMul, 0.78 * lifeMul),
+      startSpeed: new IntervalValue(6.5 * spdMul, 12.5 * spdMul),
+      startSize: new IntervalValue(1.35 * szMul, 2.35 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(0.84, 0.67, 0.45, 1)),
       renderMode: RenderMode.BillBoard,
       material: this.dustSpriteMat,
       behaviors: [
         new SizeOverLife(makeLinearCurve(0.85, 0.06)),
-        new LimitSpeedOverLife(makeLinearCurve(1.5, 1.5), 0.14),
+        new LimitSpeedOverLife(makeLinearCurve(1.5 * limitMul, 1.5 * limitMul), 0.14 / dampDiv),
         new ColorOverLife(
           new Gradient(
             [
@@ -3348,27 +3545,27 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(22),
+          count: new ConstantValue(Math.max(12, Math.round(22 * countMul))),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
       shape: new CircleEmitter({
-        radius: 1.9,
+        radius: 1.9 * rMul,
         thickness: 0.35,
         mode: EmitterMode.Random,
       }),
-      startLife: new IntervalValue(0.9, 1.5),
-      startSpeed: new IntervalValue(5.0, 10.5),
-      startSize: new IntervalValue(2.8, 4.8),
+      startLife: new IntervalValue(0.9 * lifeMul, 1.5 * lifeMul),
+      startSpeed: new IntervalValue(5.0 * spdMul, 10.5 * spdMul),
+      startSize: new IntervalValue(2.8 * szMul, 4.8 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
       renderMode: RenderMode.BillBoard,
       material: this.mistSpriteMat,
       behaviors: [
         new SizeOverLife(makeLinearCurve(0.75, 1.45)),
-        new LimitSpeedOverLife(makeLinearCurve(1.4, 1.4), 0.14),
+        new LimitSpeedOverLife(makeLinearCurve(1.4 * limitMul, 1.4 * limitMul), 0.14 / dampDiv),
         new ColorOverLife(
           new Gradient(
             [
@@ -3391,13 +3588,14 @@ export class VfxSystem {
     this.registerTransient(mistRing);
 
     // Physical dirt & rock chunks kicked outward
-    for (let i = 0; i < 24; i++) {
+    const rockCount = Math.min(54, Math.max(12, Math.round(24 * countMul)));
+    for (let i = 0; i < rockCount; i++) {
       const a = Math.random() * Math.PI * 2;
-      const spd = 4.5 + Math.random() * 6.5;
+      const spd = (4.5 + Math.random() * 6.5) * spdMul;
       this.emitDebris(
-        x + Math.cos(a) * 1.1,
+        x + Math.cos(a) * 1.1 * rMul,
         0.3,
-        z + Math.sin(a) * 1.1,
+        z + Math.sin(a) * 1.1 * rMul,
         Math.cos(a) * spd,
         3.2 + Math.random() * 4.0,
         Math.sin(a) * spd,
@@ -3413,7 +3611,20 @@ export class VfxSystem {
    * Stage 2 Wave 2 — Rolling Aftershock Ring (t = 0.14s, expanding out to ~1.7x Stage 1 radius):
    * Ground-hugging surging dark-violet smoke plumes, flickering orange ground sparks, and tan dust waves!
    */
-  public spawnMeteorAftershock(x: number, z: number): void {
+  public spawnMeteorAftershock(
+    x: number,
+    z: number,
+    radiusMult = 1.0,
+    burnRadiusMult = 1.0,
+  ): void {
+    const rMul = Math.max(0.75, radiusMult);
+    const bMul = Math.max(0.75, burnRadiusMult);
+    const szMul = Math.min(1.22, 1 + (rMul - 1) * 0.12);
+    const spdMul = Math.pow(rMul, 0.96);
+    const lifeMul = Math.pow(rMul, 0.24);
+    const limitMul = Math.pow(rMul, 1.1);
+    const dampDiv = Math.pow(rMul, 0.36);
+    const countMul = Math.min(2.8, Math.pow(rMul, 1.2)) * this.particleScale;
     // 1. Surging dark-violet smoke ring sweeping outward along the ground
     const smokeWave = new ParticleSystem({
       autoDestroy: true,
@@ -3422,12 +3633,12 @@ export class VfxSystem {
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
       emissionBursts: [
-        { time: 0, count: new ConstantValue(28), cycle: 1, interval: 0.1, probability: 1 },
+        { time: 0, count: new ConstantValue(Math.max(14, Math.round(28 * countMul))), cycle: 1, interval: 0.1, probability: 1 },
       ],
-      shape: new CircleEmitter({ radius: 3.2, thickness: 0.35, mode: EmitterMode.Random }),
-      startLife: new IntervalValue(0.62, 1.15),
-      startSpeed: new IntervalValue(14.0, 23.0),
-      startSize: new IntervalValue(2.1, 3.6),
+      shape: new CircleEmitter({ radius: 3.2 * rMul, thickness: 0.35, mode: EmitterMode.Random }),
+      startLife: new IntervalValue(0.62 * lifeMul, 1.15 * lifeMul),
+      startSpeed: new IntervalValue(14.0 * spdMul, 23.0 * spdMul),
+      startSize: new IntervalValue(2.1 * szMul, 3.6 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 0.96, 1.04, 1)),
       uTileCount: 4,
@@ -3438,7 +3649,7 @@ export class VfxSystem {
         new SizeOverLife(makeSmokeSizeCurve()),
         new FrameOverLife(makeLinearCurve(0, 15.9)),
         new RotationOverLife(new IntervalValue(-3.2, 3.2)),
-        new LimitSpeedOverLife(makeLinearCurve(2.2, 1.4), 0.14),
+        new LimitSpeedOverLife(makeLinearCurve(2.2 * limitMul, 1.4 * limitMul), 0.14 / dampDiv),
         new Noise(new ConstantValue(0.65), new ConstantValue(2.4), new ConstantValue(1.0)),
         new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.8)),
       ],
@@ -3455,19 +3666,19 @@ export class VfxSystem {
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
       emissionBursts: [
-        { time: 0, count: new ConstantValue(36), cycle: 1, interval: 0.1, probability: 1 },
+        { time: 0, count: new ConstantValue(Math.max(18, Math.round(36 * countMul))), cycle: 1, interval: 0.1, probability: 1 },
       ],
-      shape: new CircleEmitter({ radius: 3.0, thickness: 0.4, mode: EmitterMode.Random }),
-      startLife: new IntervalValue(0.45, 0.88),
-      startSpeed: new IntervalValue(15.0, 26.0),
-      startSize: new IntervalValue(0.32, 0.68),
+      shape: new CircleEmitter({ radius: 3.0 * rMul, thickness: 0.4, mode: EmitterMode.Random }),
+      startLife: new IntervalValue(0.45 * lifeMul, 0.88 * lifeMul),
+      startSpeed: new IntervalValue(15.0 * spdMul, 26.0 * spdMul),
+      startSize: new IntervalValue(0.32 * szMul, 0.68 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 0.92, 0.62, 1)),
       renderMode: RenderMode.BillBoard,
       material: this.sparkSpriteMat,
       behaviors: [
         new SizeOverLife(makeLinearCurve(1.05, 0.1)),
-        new LimitSpeedOverLife(makeLinearCurve(2.4, 1.0), 0.15),
+        new LimitSpeedOverLife(makeLinearCurve(2.4 * limitMul, 1.0 * limitMul), 0.15 / dampDiv),
         new ColorOverLife(
           new Gradient(
             [
@@ -3498,19 +3709,19 @@ export class VfxSystem {
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
       emissionBursts: [
-        { time: 0, count: new ConstantValue(32), cycle: 1, interval: 0.1, probability: 1 },
+        { time: 0, count: new ConstantValue(Math.max(16, Math.round(32 * countMul))), cycle: 1, interval: 0.1, probability: 1 },
       ],
-      shape: new CircleEmitter({ radius: 3.4, thickness: 0.35, mode: EmitterMode.Random }),
-      startLife: new IntervalValue(0.5, 0.92),
-      startSpeed: new IntervalValue(13.0, 21.0),
-      startSize: new IntervalValue(1.65, 2.85),
+      shape: new CircleEmitter({ radius: 3.4 * rMul, thickness: 0.35, mode: EmitterMode.Random }),
+      startLife: new IntervalValue(0.5 * lifeMul, 0.92 * lifeMul),
+      startSpeed: new IntervalValue(13.0 * spdMul, 21.0 * spdMul),
+      startSize: new IntervalValue(1.65 * szMul, 2.85 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(0.86, 0.69, 0.47, 1)),
       renderMode: RenderMode.BillBoard,
       material: this.dustSpriteMat,
       behaviors: [
         new SizeOverLife(makeLinearCurve(0.9, 0.06)),
-        new LimitSpeedOverLife(makeLinearCurve(1.8, 1.5), 0.14),
+        new LimitSpeedOverLife(makeLinearCurve(1.8 * limitMul, 1.5 * limitMul), 0.14 / dampDiv),
         new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.8)),
       ],
     });
@@ -3518,11 +3729,33 @@ export class VfxSystem {
     dustWave.emitter.rotation.x = -Math.PI / 2;
     this.registerTransient(dustWave);
 
+    // Outward-spraying radial ember/dirt debris reinforcing the expanded aftershock perimeter
+    const debrisCount = Math.min(32, Math.max(8, Math.round(12 * countMul)));
+    for (let i = 0; i < debrisCount; i++) {
+      const a = (i / debrisCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.25;
+      const spd = (11 + Math.random() * 10) * spdMul;
+      const startR = 3.2 * rMul;
+      this.emitDebris(
+        x + Math.cos(a) * startR,
+        0.35,
+        z + Math.sin(a) * startR,
+        Math.cos(a) * spd,
+        3.0 + Math.random() * 4.2,
+        Math.sin(a) * spd,
+        i % 3 === 0 ? 0xffb82e : i % 3 === 1 ? 0xff6a00 : 0x6f5135,
+        0.65 + Math.random() * 0.45,
+        0.68,
+        16,
+        i % 4 === 0,
+      );
+    }
+
     // Outer smoldering black-flame patches ignited across the Stage 2 Wave 2 Aftershock perimeter!
-    for (let i = 0; i < 6; i++) {
-      const ang = (i / 6) * Math.PI * 2 + (Math.random() - 0.5) * 0.38;
-      const rad = 5.4 + Math.random() * 3.2;
-      this.spawnSmolderingPatch(x + Math.cos(ang) * rad, z + Math.sin(ang) * rad, 0.88);
+    const afterPatchCount = Math.min(12, Math.round(6 * Math.min(2.0, rMul)));
+    for (let i = 0; i < afterPatchCount; i++) {
+      const ang = (i / afterPatchCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.38;
+      const rad = (5.4 + Math.random() * 3.2) * rMul;
+      this.spawnSmolderingPatch(x + Math.cos(ang) * rad, z + Math.sin(ang) * rad, 0.88, false, bMul);
     }
   }
 
@@ -3589,39 +3822,60 @@ export class VfxSystem {
    * 4 surging serrated waves of cel-shaded eroding dark smoke (CSM) paired with
    * `three.quarks` billowing smoke plume emitters following each wave path.
    */
-  public spawnSmokeSlashWaves(x: number, z: number, dirX: number, dirZ: number): void {
+  public spawnSmokeSlashWaves(
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    radiusMult = 1.0,
+    burnRadiusMult = 1.0,
+  ): void {
+    const rMul = Math.max(0.75, radiusMult);
+    const bMul = Math.max(0.75, burnRadiusMult);
+    const bladeSize = Math.min(1.22, 1 + (rMul - 1) * 0.14);
+    const waveCount = Math.min(7, Math.max(4, Math.round(4 * Math.pow(rMul, 0.72))));
+    const halfSpan = 2.25 * rMul;
+    const waveSpeed = 28.0 * Math.pow(rMul, 0.45);
+    const waveMaxAge = 0.46 * Math.pow(rMul, 0.27);
+    const plumeRate = Math.max(
+      36,
+      Math.round(82 * Math.min(1.55, 0.75 + 0.25 * rMul) * this.particleScale),
+    );
     const yaw = Math.atan2(dirX, dirZ);
     const perpX = -dirZ;
     const perpZ = dirX;
 
-    const offsets = [-2.25, -0.78, 0.78, 2.25];
-    const leadOffsets = [-0.45, 0.45, 0.45, -0.45];
-
-    offsets.forEach((lat, idx) => {
+    for (let idx = 0; idx < waveCount; idx++) {
+      const frac = waveCount === 1 ? 0 : -1 + (2 * idx) / (waveCount - 1);
+      const lat = frac * halfSpan;
+      const lead = 0.45 - 0.9 * frac * frac;
       const matBundle = this.slashErodeMatPool[idx % this.slashErodeMatPool.length];
       const grp = new THREE.Group();
-      const startX = x + perpX * lat + dirX * leadOffsets[idx];
-      const startZ = z + perpZ * lat + dirZ * leadOffsets[idx];
+      const startX = x + perpX * lat + dirX * lead;
+      const startZ = z + perpZ * lat + dirZ * lead;
       grp.position.set(startX, 0.92, startZ);
       grp.rotation.y = yaw;
 
       // Primary serrated dark cel-shaded smoke scythe blade (CSM + FBM erosion)
       const mainClaw = new THREE.Mesh(this.clawGeo, matBundle.material);
-      mainClaw.scale.set(1.25, 1.32, 1.55);
+      mainClaw.scale.set(1.25 * bladeSize, 1.32 * bladeSize, 1.55 * bladeSize);
       mainClaw.castShadow = true;
       grp.add(mainClaw);
 
       // Accompanying three.quarks billowing plume emitter trailing the slashing blade
       const plumeSystem = new ParticleSystem({
-        duration: 0.46,
+        duration: waveMaxAge,
         looping: false,
         autoDestroy: true,
         worldSpace: true,
-        emissionOverTime: new ConstantValue(82),
-        shape: new SphereEmitter({ radius: 0.65, thickness: 0.75 }),
+        emissionOverTime: new ConstantValue(plumeRate),
+        shape: new SphereEmitter({
+          radius: 0.65 * Math.min(1.35, 1 + (rMul - 1) * 0.25),
+          thickness: 0.75,
+        }),
         startLife: new IntervalValue(0.45, 0.85),
-        startSpeed: new IntervalValue(1.5, 4.2),
-        startSize: new IntervalValue(1.65, 2.85),
+        startSpeed: new IntervalValue(1.5 * bladeSize, 4.2 * bladeSize),
+        startSize: new IntervalValue(1.65 * bladeSize, 2.85 * bladeSize),
         startRotation: new IntervalValue(0, Math.PI * 2),
         startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
         uTileCount: 4,
@@ -3649,11 +3903,12 @@ export class VfxSystem {
         dirX,
         dirZ,
         age: 0,
-        maxAge: 0.46,
-        speed: 28.0,
+        maxAge: waveMaxAge,
+        speed: waveSpeed,
         burnTimer: 0.03 + (idx % 2) * 0.05,
+        burnRadiusMult: bMul,
       });
-    });
+    }
   }
 
   /**
@@ -3661,16 +3916,30 @@ export class VfxSystem {
    * Irregular fading pixel-art scorch marks + billowing `three.quarks` cel-shaded smoke plumes.
    * Zero solid black railroad-track rectangles or vertical ticks!
    */
-  public spawnDashTrenchSegment(x: number, z: number, dirX: number, dirZ: number): void {
+  public spawnDashTrenchSegment(
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    radiusMult = 1.0,
+    burnRadiusMult = 1.0,
+  ): void {
+    const dashMul = Math.max(0.75, radiusMult);
+    const burnMul = Math.max(0.75, burnRadiusMult);
+    const szMul = Math.min(1.2, 1 + (dashMul - 1) * 0.14);
+    const countMul = Math.min(2.4, Math.pow(dashMul, 1.15)) * this.particleScale;
     const group = new THREE.Group();
     const perpX = -dirZ;
     const perpZ = dirX;
-    const jitterLat = (Math.random() - 0.5) * 0.7;
+    const jitterLat = (Math.random() - 0.5) * 0.7 * dashMul;
     group.position.set(x + perpX * jitterLat, 0.045, z + perpZ * jitterLat);
 
     const scorchMats: THREE.MeshBasicMaterial[] = [];
     const baseOpacity = 0.56;
-    const patchCount = Math.random() < 0.45 ? 2 : 1;
+    const patchCount = Math.min(
+      4,
+      Math.max(1, Math.round((Math.random() < 0.45 ? 2 : 1) * Math.pow(dashMul, 0.75))),
+    );
     for (let i = 0; i < patchCount; i++) {
       const mat = new THREE.MeshBasicMaterial({
         map: this.scorchTex,
@@ -3683,15 +3952,16 @@ export class VfxSystem {
       });
       scorchMats.push(mat);
 
-      const sx = 1.85 + Math.random() * 0.9;
-      const sz = 1.95 + Math.random() * 0.95;
+      const decalScale = Math.min(1.35, 0.8 + 0.2 * dashMul) * Math.min(1.25, 0.85 + 0.15 * burnMul);
+      const sx = (1.85 + Math.random() * 0.9) * decalScale;
+      const sz = (1.95 + Math.random() * 0.95) * decalScale;
       const patch = new THREE.Mesh(new THREE.PlaneGeometry(sx, sz), mat);
       patch.rotation.x = -Math.PI / 2;
       patch.rotation.z = Math.random() * Math.PI * 2;
       patch.position.set(
-        (Math.random() - 0.5) * 0.75,
+        (Math.random() - 0.5) * 0.9 * dashMul,
         i * 0.004,
-        (Math.random() - 0.5) * 0.75,
+        (Math.random() - 0.5) * 0.9 * dashMul,
       );
       group.add(patch);
     }
@@ -3704,8 +3974,20 @@ export class VfxSystem {
       baseOpacity,
     });
 
-    // Consistent black-flame burning ground patch along the Comet Dash trench!
-    this.spawnSmolderingPatch(x + perpX * jitterLat, z + perpZ * jitterLat, 0.72);
+    // Consistent black-flame burning ground patches along the Comet Dash trench!
+    if (dashMul >= 1.35) {
+      for (const s of [-0.65, 0.65]) {
+        this.spawnSmolderingPatch(
+          x + perpX * s * dashMul,
+          z + perpZ * s * dashMul,
+          0.72,
+          false,
+          burnMul,
+        );
+      }
+    } else {
+      this.spawnSmolderingPatch(x + perpX * jitterLat, z + perpZ * jitterLat, 0.72, false, burnMul);
+    }
 
     // Turbulent billowing smoke plume erupting along each scorch mark
     const trenchBurst = new ParticleSystem({
@@ -3715,12 +3997,12 @@ export class VfxSystem {
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
       emissionBursts: [
-        { time: 0, count: new ConstantValue(11), cycle: 1, interval: 0.1, probability: 1 },
+        { time: 0, count: new ConstantValue(Math.max(6, Math.round(11 * countMul))), cycle: 1, interval: 0.1, probability: 1 },
       ],
-      shape: new SphereEmitter({ radius: 0.85, thickness: 0.82 }),
+      shape: new SphereEmitter({ radius: 0.85 * dashMul, thickness: 0.82 }),
       startLife: new IntervalValue(0.65, 1.35),
-      startSpeed: new IntervalValue(1.8, 5.2),
-      startSize: new IntervalValue(1.8, 3.1),
+      startSpeed: new IntervalValue(1.8 * dashMul, 5.2 * dashMul),
+      startSize: new IntervalValue(1.8 * szMul, 3.1 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
       uTileCount: 4,
@@ -3739,19 +4021,23 @@ export class VfxSystem {
     this.registerTransient(trenchBurst);
 
     // Dirt & grass kicked sideways from the dash
-    for (const side of [-1, 1]) {
-      this.emitDebris(
-        x + perpX * side * 0.7,
-        0.35,
-        z + perpZ * side * 0.7,
-        perpX * side * (4.0 + Math.random() * 3.5) - dirX * 2.5,
-        4.2 + Math.random() * 3.5,
-        perpZ * side * (4.0 + Math.random() * 3.5) - dirZ * 2.5,
-        Math.random() < 0.5 ? 0x6da83d : 0x9b7247,
-        0.82,
-        0.58,
-        18,
-      );
+    const pairs = Math.min(4, Math.max(1, Math.round(dashMul * 1.15)));
+    const clodSpdMul = Math.pow(dashMul, 0.8);
+    for (let k = 0; k < pairs; k++) {
+      for (const side of [-1, 1]) {
+        this.emitDebris(
+          x + perpX * side * (0.55 + Math.random() * 0.35) * dashMul,
+          0.35,
+          z + perpZ * side * (0.55 + Math.random() * 0.35) * dashMul,
+          perpX * side * (4.0 + Math.random() * 3.5) * clodSpdMul - dirX * 2.5,
+          4.2 + Math.random() * 3.5,
+          perpZ * side * (4.0 + Math.random() * 3.5) * clodSpdMul - dirZ * 2.5,
+          Math.random() < 0.5 ? 0x6da83d : 0x9b7247,
+          0.82,
+          0.58,
+          18,
+        );
+      }
     }
   }
 
@@ -3764,21 +4050,25 @@ export class VfxSystem {
     corePos: THREE.Vector3,
     tipL: THREE.Vector3,
     tipR: THREE.Vector3,
+    wingWidthMult = 1.0,
   ): void {
+    const wMul = Math.max(0.75, wingWidthMult);
+    const centerMul = Math.min(2.4, Math.pow(wMul, 1.15));
+    const tipMul = Math.min(2.0, 0.55 + 0.45 * wMul);
     const sparkRate = telemetry.skimming
-      ? Math.round(30 * this.particleScale)
+      ? Math.round(30 * tipMul * this.particleScale)
       : telemetry.melting
-        ? Math.round(14 * this.particleScale)
+        ? Math.round(14 * tipMul * this.particleScale)
         : 0;
     const tipSmokeRate = telemetry.skimming
-      ? Math.round(46 * this.particleScale)
+      ? Math.round(46 * tipMul * this.particleScale)
       : telemetry.melting
-        ? Math.round(24 * this.particleScale)
+        ? Math.round(24 * tipMul * this.particleScale)
         : 0;
     const centerSmokeRate = telemetry.skimming
-      ? Math.round(54 * this.particleScale)
+      ? Math.round(54 * centerMul * this.particleScale)
       : telemetry.melting
-        ? Math.round(32 * this.particleScale)
+        ? Math.round(32 * centerMul * this.particleScale)
         : 0;
 
     (this.wingtipSparkL.emissionOverTime as ConstantValue).value = sparkRate;
@@ -3788,6 +4078,10 @@ export class VfxSystem {
     (this.wingWakeSmokeCenter.emissionOverTime as ConstantValue).value = centerSmokeRate;
 
     if (tipSmokeRate > 0) {
+      const tipRScale = 0.58 * Math.min(1.6, 0.7 + 0.3 * wMul);
+      (this.wingWakeSmokeL.emitterShape as SphereEmitter).radius = tipRScale;
+      (this.wingWakeSmokeR.emitterShape as SphereEmitter).radius = tipRScale;
+      (this.wingWakeSmokeCenter.emitterShape as SphereEmitter).radius = 0.95 * wMul;
       this.wingtipSparkL.emitter.position.copy(tipL);
       this.wingtipSparkR.emitter.position.copy(tipR);
       this.wingWakeSmokeL.emitter.position.copy(tipL);
@@ -4079,7 +4373,18 @@ export class VfxSystem {
   /**
    * Phase 1 Wing Unfurl burst: explosive dark smoke + amber sparks + radial dust cloud concealing snap melt.
    */
-  public spawnWingUnfurlBurst(x: number, z: number, dirX: number, dirZ: number): void {
+  public spawnWingUnfurlBurst(
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    wingWidthMult = 1.0,
+  ): void {
+    const wMul = Math.max(0.75, wingWidthMult);
+    const szMul = Math.min(1.2, 1 + (wMul - 1) * 0.14);
+    const countMul = Math.min(2.4, Math.pow(wMul, 1.1)) * this.particleScale;
+    const spdMul = Math.pow(wMul, 0.9);
+    const dampDiv = Math.pow(wMul, 0.35);
     const perpX = -dirZ;
     const perpZ = dirX;
     const burst = new ParticleSystem({
@@ -4089,12 +4394,12 @@ export class VfxSystem {
       worldSpace: true,
       emissionOverTime: new ConstantValue(0),
       emissionBursts: [
-        { time: 0, count: new ConstantValue(Math.max(10, Math.round(18 * this.particleScale))), cycle: 1, interval: 0.1, probability: 1 },
+        { time: 0, count: new ConstantValue(Math.max(10, Math.round(18 * countMul))), cycle: 1, interval: 0.1, probability: 1 },
       ],
-      shape: new SphereEmitter({ radius: 0.9, thickness: 0.8 }),
+      shape: new SphereEmitter({ radius: 0.9 * wMul, thickness: 0.8 }),
       startLife: new IntervalValue(0.38, 0.68),
-      startSpeed: new IntervalValue(4.5, 11.5),
-      startSize: new IntervalValue(1.5, 2.7),
+      startSpeed: new IntervalValue(4.5 * spdMul, 11.5 * spdMul),
+      startSize: new IntervalValue(1.5 * szMul, 2.7 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
       uTileCount: 4,
@@ -4105,7 +4410,7 @@ export class VfxSystem {
         new SizeOverLife(makeSmokeSizeCurve()),
         new FrameOverLife(makeLinearCurve(1, 15.9)),
         new RotationOverLife(new IntervalValue(-3.4, 3.4)),
-        new LimitSpeedOverLife(makeLinearCurve(1.8, 0.8), 0.16),
+        new LimitSpeedOverLife(makeLinearCurve(1.8 * wMul, 0.8 * wMul), 0.16 / dampDiv),
         new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.8)),
       ],
     });
@@ -4113,14 +4418,14 @@ export class VfxSystem {
     this.registerTransient(burst);
 
     // Sweeping wing-unfurl amber sparks shooting outward along the wingspan!
-    const sparkCount = Math.max(8, Math.round(16 * this.particleScale));
+    const sparkCount = Math.max(8, Math.round(16 * countMul));
     for (let i = 0; i < sparkCount; i++) {
       const side = i % 2 === 0 ? 1 : -1;
-      const spd = 6.5 + Math.random() * 9.0;
+      const spd = (6.5 + Math.random() * 9.0) * spdMul;
       this.emitDebris(
-        x + perpX * side * 0.65,
+        x + perpX * side * 0.65 * wMul,
         0.75 + Math.random() * 0.6,
-        z + perpZ * side * 0.65,
+        z + perpZ * side * 0.65 * wMul,
         perpX * side * spd - dirX * (2.5 + Math.random() * 3.5),
         2.5 + Math.random() * 4.5,
         perpZ * side * spd - dirZ * (2.5 + Math.random() * 3.5),
@@ -4130,41 +4435,77 @@ export class VfxSystem {
         10.0,
       );
     }
-    this.spawnHitDustPuff(x, 0.45, z, 8, 1.45);
+    this.spawnHitDustPuff(x, 0.45, z, Math.max(6, Math.round(8 * Math.min(2.2, wMul))), 1.45);
     if (!this.isNonBurnableSurface?.(x, z)) {
       this.spawnSmolderingPatch(x, z, 0.85, true);
     }
   }
 
   /**
-   * Phase 2 Wide-Wake Staggered Ground Fire & Sideways Grass/Dirt Kick across the 7.0u wingspan.
+   * Phase 2 Wide-Wake Staggered Ground Fire & Sideways Grass/Dirt Kick across the full upgraded wingspan.
    */
-  public spawnWingSkimWake(x: number, z: number, dirX: number, dirZ: number): void {
+  public spawnWingSkimWake(
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    wingWidthMult = 1.0,
+    burnRadiusMult = 1.0,
+  ): void {
+    const wMul = Math.max(0.75, wingWidthMult);
     const perpX = -dirZ;
     const perpZ = dirX;
-    // Stagger burning patches across left, center, and right wake (strictly respecting MAX_FIRE_PATCHES = 30 & 1.35u spacing!)
-    const offsets = [-2.2, 0, 2.2];
-    const pick = offsets[Math.floor(Math.random() * offsets.length)];
-    const px = x - dirX * 0.6 + perpX * (pick + (Math.random() - 0.5) * 0.8);
-    const pz = z - dirZ * 0.6 + perpZ * (pick + (Math.random() - 0.5) * 0.8);
-    if (!this.isNonBurnableSurface?.(px, pz)) {
-      this.spawnSmolderingPatch(px, pz, 0.85, true);
+    // Spread burning patches evenly across the full upgraded wingspan swath!
+    const patchAttempts = Math.min(3, Math.max(1, Math.round(wMul * 1.1)));
+    for (let i = 0; i < patchAttempts; i++) {
+      const frac = patchAttempts === 1 ? 0 : -1 + (2 * i) / (patchAttempts - 1);
+      const latOffset =
+        patchAttempts === 1
+          ? (Math.random() - 0.5) * 2 * (2.2 * wMul)
+          : frac * (2.4 * wMul) + (Math.random() - 0.5) * 0.7;
+      const px = x - dirX * 0.6 + perpX * latOffset;
+      const pz = z - dirZ * 0.6 + perpZ * latOffset;
+      if (!this.isNonBurnableSurface?.(px, pz)) {
+        this.spawnSmolderingPatch(px, pz, 0.85, true, burnRadiusMult);
+      }
     }
 
     // Fling mostly dark dirt/grass clods with sparse ember accents outward so rolling dark smoke dominates!
+    const sideClodCount = Math.min(4, Math.max(1, Math.round(wMul * 1.25)));
+    const clodSpdMul = Math.pow(wMul, 0.8);
     for (const side of [-1, 1]) {
-      this.emitDebris(
-        x + perpX * side * (1.6 + Math.random() * 1.4),
-        0.32,
-        z + perpZ * side * (1.6 + Math.random() * 1.4),
-        perpX * side * (6.2 + Math.random() * 4.5) - dirX * 2.0,
-        3.8 + Math.random() * 3.4,
-        perpZ * side * (6.2 + Math.random() * 4.5) - dirZ * 2.0,
-        Math.random() < 0.16 ? 0xff7a18 : Math.random() < 0.5 ? 0x28203d : Math.random() < 0.5 ? 0x6da83d : 0x9b7247,
-        0.62,
-        0.46,
-        16,
-      );
+      for (let k = 0; k < sideClodCount; k++) {
+        const lat = (1.2 + Math.random() * 2.0) * wMul;
+        this.emitDebris(
+          x + perpX * side * lat,
+          0.32,
+          z + perpZ * side * lat,
+          perpX * side * (6.2 + Math.random() * 4.5) * clodSpdMul - dirX * 2.0,
+          3.8 + Math.random() * 3.4,
+          perpZ * side * (6.2 + Math.random() * 4.5) * clodSpdMul - dirZ * 2.0,
+          Math.random() < 0.16 ? 0xff7a18 : Math.random() < 0.5 ? 0x28203d : Math.random() < 0.5 ? 0x6da83d : 0x9b7247,
+          0.62,
+          0.46,
+          16,
+        );
+      }
+    }
+
+    // Extra mid-wing dark smoke puffs filling the widened wingspan wake
+    if (wMul > 1.25) {
+      for (const side of [-1, 1]) {
+        const midLat = side * (0.45 + Math.random() * 0.2) * 3.0 * wMul;
+        this.emitSmokeDroplet(
+          x - dirX * 0.5 + perpX * midLat,
+          0.55,
+          z - dirZ * 0.5 + perpZ * midLat,
+          perpX * side * 1.4 - dirX * 1.6,
+          2.6,
+          perpZ * side * 1.4 - dirZ * 1.6,
+          0.85,
+          0.62,
+        );
+      }
     }
   }
 
@@ -4210,7 +4551,17 @@ export class VfxSystem {
     dirX: number,
     dirZ: number,
     blocked: boolean,
+    wingWidthMult = 1.0,
+    burnRadiusMult = 1.0,
   ): void {
+    const wMul = Math.max(0.75, wingWidthMult);
+    const bMul = Math.max(0.75, burnRadiusMult);
+    const szMul = Math.min(1.18, 1 + (wMul - 1) * 0.12);
+    const countMul = Math.min(2.2, Math.pow(wMul, 1.05)) * this.particleScale;
+    const spdMul = Math.pow(wMul, 0.8);
+    const limMul = Math.pow(wMul, 0.9);
+    const dampDiv = Math.pow(wMul, 0.35);
+    const angScale = Math.pow(wMul, 0.35);
     const perpX = -dirZ;
     const perpZ = dirX;
 
@@ -4224,16 +4575,20 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(Math.max(16, Math.round((blocked ? 30 : 26) * this.particleScale))),
+          count: new ConstantValue(Math.max(16, Math.round((blocked ? 30 : 26) * countMul))),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
-      shape: new ConeEmitter({ radius: 1.75, angle: 0.78, thickness: 0.88 }),
+      shape: new ConeEmitter({
+        radius: 1.75 * wMul,
+        angle: Math.min(1.18, 0.78 * angScale),
+        thickness: 0.88,
+      }),
       startLife: new IntervalValue(0.62, 1.12),
-      startSpeed: new IntervalValue(blocked ? 6.5 : 11.5, blocked ? 16.0 : 22.0),
-      startSize: new IntervalValue(2.35, 4.1),
+      startSpeed: new IntervalValue((blocked ? 6.5 : 11.5) * spdMul, (blocked ? 16.0 : 22.0) * spdMul),
+      startSize: new IntervalValue(2.35 * szMul, 4.1 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 1.0, 1.0, 1)),
       uTileCount: 6,
@@ -4249,7 +4604,7 @@ export class VfxSystem {
         ),
         new FrameOverLife(makeLinearCurve(7, 35.9)),
         new RotationOverLife(new IntervalValue(-3.0, 3.0)),
-        new LimitSpeedOverLife(makeLinearCurve(2.5, 0.75), 0.15),
+        new LimitSpeedOverLife(makeLinearCurve(2.5 * limMul, 0.75 * limMul), 0.15 / dampDiv),
         new Noise(new ConstantValue(0.68), new ConstantValue(2.2), new ConstantValue(0.95)),
         new TurbulenceField(
           new QVec3(1.45, 1.45, 1.45),
@@ -4274,16 +4629,20 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(Math.max(10, Math.round(16 * this.particleScale))),
+          count: new ConstantValue(Math.max(10, Math.round(16 * countMul))),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
-      shape: new ConeEmitter({ radius: 1.45, angle: 0.74, thickness: 0.85 }),
+      shape: new ConeEmitter({
+        radius: 1.45 * wMul,
+        angle: Math.min(1.18, 0.74 * angScale),
+        thickness: 0.85,
+      }),
       startLife: new IntervalValue(0.48, 0.86),
-      startSpeed: new IntervalValue(blocked ? 6.5 : 11.0, blocked ? 15.0 : 21.0),
-      startSize: new IntervalValue(1.4, 2.5),
+      startSpeed: new IntervalValue((blocked ? 6.5 : 11.0) * spdMul, (blocked ? 15.0 : 21.0) * spdMul),
+      startSize: new IntervalValue(1.4 * szMul, 2.5 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 0.98, 1.02, 1)),
       uTileCount: 4,
@@ -4294,7 +4653,7 @@ export class VfxSystem {
         new SizeOverLife(makeLinearCurve(1.1, 0.22)),
         new FrameOverLife(makeLinearCurve(8, 15.9)),
         new RotationOverLife(new IntervalValue(-3.6, 3.6)),
-        new LimitSpeedOverLife(makeLinearCurve(2.2, 0.75), 0.16),
+        new LimitSpeedOverLife(makeLinearCurve(2.2 * limMul, 0.75 * limMul), 0.16 / dampDiv),
         new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(3.8)),
       ],
     });
@@ -4312,23 +4671,27 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(Math.max(10, Math.round(18 * this.particleScale))),
+          count: new ConstantValue(Math.max(10, Math.round(18 * countMul))),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
-      shape: new ConeEmitter({ radius: 1.15, angle: 0.72, thickness: 0.85 }),
+      shape: new ConeEmitter({
+        radius: 1.15 * wMul,
+        angle: Math.min(1.18, 0.72 * angScale),
+        thickness: 0.85,
+      }),
       startLife: new IntervalValue(0.42, 0.76),
-      startSpeed: new IntervalValue(7.0, 15.0),
-      startSize: new IntervalValue(1.35, 2.4),
+      startSpeed: new IntervalValue(7.0 * spdMul, 15.0 * spdMul),
+      startSize: new IntervalValue(1.35 * szMul, 2.4 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(0.86, 0.7, 0.48, 1)),
       renderMode: RenderMode.BillBoard,
       material: this.dustSpriteMat,
       behaviors: [
         new SizeOverLife(makeLinearCurve(0.88, 0.1)),
-        new LimitSpeedOverLife(makeLinearCurve(1.8, 0.8), 0.16),
+        new LimitSpeedOverLife(makeLinearCurve(1.8 * limMul, 0.8 * limMul), 0.16 / dampDiv),
         new ApplyForce(new QVec3(0, 1, 0), new ConstantValue(2.4)),
       ],
     });
@@ -4336,7 +4699,7 @@ export class VfxSystem {
     dustFan.emitter.lookAt(x + dirX * 10, 0.65, z + dirZ * 10);
     this.registerTransient(dustFan);
 
-    // 30 crisp HDR pixel embers (#fff3b0, #ffd93b, #ff6a00) spraying forward in a blazing fan!
+    // Crisp HDR pixel embers (#fff3b0, #ffd93b, #ff6a00) spraying forward in a blazing fan!
     const emberFan = new ParticleSystem({
       autoDestroy: true,
       looping: false,
@@ -4346,23 +4709,27 @@ export class VfxSystem {
       emissionBursts: [
         {
           time: 0,
-          count: new ConstantValue(Math.max(18, Math.round((blocked ? 36 : 30) * this.particleScale))),
+          count: new ConstantValue(Math.max(18, Math.round((blocked ? 36 : 30) * countMul))),
           cycle: 1,
           interval: 0.1,
           probability: 1,
         },
       ],
-      shape: new ConeEmitter({ radius: 0.9, angle: blocked ? 1.05 : 0.74, thickness: 0.9 }),
+      shape: new ConeEmitter({
+        radius: 0.9 * wMul,
+        angle: Math.min(1.18, (blocked ? 1.05 : 0.74) * angScale),
+        thickness: 0.9,
+      }),
       startLife: new IntervalValue(0.48, 0.92),
-      startSpeed: new IntervalValue(9.0, 20.5),
-      startSize: new IntervalValue(0.24, 0.56),
+      startSpeed: new IntervalValue(9.0 * spdMul, 20.5 * spdMul),
+      startSize: new IntervalValue(0.24 * szMul, 0.56 * szMul),
       startRotation: new IntervalValue(0, Math.PI * 2),
       startColor: new ConstantColor(new QVec4(1.0, 0.94, 0.68, 1)),
       renderMode: RenderMode.BillBoard,
       material: this.sparkSpriteMat,
       behaviors: [
         new SizeOverLife(makeLinearCurve(1.0, 0.14)),
-        new LimitSpeedOverLife(makeLinearCurve(2.2, 0.8), 0.15),
+        new LimitSpeedOverLife(makeLinearCurve(2.2 * limMul, 0.8 * limMul), 0.15 / dampDiv),
         new ColorOverLife(
           new Gradient(
             [
@@ -4386,13 +4753,14 @@ export class VfxSystem {
     this.registerTransient(emberFan);
 
     // Extra fiery gravel clods & blazing sparks sprayed outward on braking slide
-    for (let i = 0; i < 10; i++) {
+    const clodCount = Math.min(24, Math.max(8, Math.round(10 * wMul)));
+    for (let i = 0; i < clodCount; i++) {
       const side = (Math.random() - 0.5) * 1.4;
-      const spd = 7.5 + Math.random() * 9.0;
+      const spd = (7.5 + Math.random() * 9.0) * spdMul;
       this.emitDebris(
-        x + perpX * side * 0.8,
+        x + perpX * side * 0.8 * wMul,
         0.38,
-        z + perpZ * side * 0.8,
+        z + perpZ * side * 0.8 * wMul,
         (dirX + perpX * side * 0.6) * spd,
         3.5 + Math.random() * 4.5,
         (dirZ + perpZ * side * 0.6) * spd,
@@ -4403,12 +4771,14 @@ export class VfxSystem {
       );
     }
 
-    // 2 staggered burning ground patches right at the braking skid trench
-    for (const s of [-1.1, 1.1]) {
+    // Staggered burning ground patches spread across the braking skid trench
+    const skidPatchCount = Math.min(4, Math.max(2, Math.round(2 * wMul)));
+    for (let i = 0; i < skidPatchCount; i++) {
+      const s = -1.2 * wMul + (2.4 * wMul * i) / Math.max(1, skidPatchCount - 1);
       const px = x + dirX * 1.1 + perpX * s;
       const pz = z + dirZ * 1.1 + perpZ * s;
       if (!this.isNonBurnableSurface?.(px, pz)) {
-        this.spawnSmolderingPatch(px, pz, 0.85, false);
+        this.spawnSmolderingPatch(px, pz, 0.85, false, bMul);
       }
     }
   }
@@ -4604,7 +4974,7 @@ export class VfxSystem {
       w.burnTimer -= dt;
       if (w.burnTimer <= 0 && p < 0.82) {
         w.burnTimer = 0.11;
-        this.spawnSmolderingPatch(w.x, w.z, 0.58);
+        this.spawnSmolderingPatch(w.x, w.z, 0.58, false, w.burnRadiusMult);
       }
 
       onSlashSweep(w.x, w.z, w.dirX, w.dirZ);

@@ -29,11 +29,11 @@ const HISTORY_CAPACITY = 40;
 const EYE_TRAIL_SEGMENTS = 18;
 const EYE_HISTORY_CAPACITY = 26;
 const LAUNCH_PUFF_COUNT = 6;
-const IMPACT_WAVE_PLUME_COUNT = 16;
-const IMPACT_ROLL_CLOUD_COUNT = 12;
+const IMPACT_WAVE_PLUME_COUNT = 28;
+const IMPACT_ROLL_CLOUD_COUNT = 20;
 const IMPACT_BILLOW_TOTAL = IMPACT_WAVE_PLUME_COUNT + IMPACT_ROLL_CLOUD_COUNT;
 const IMPACT_HEAT_GROUPS = 4;
-const AFTERSHOCK_PLUME_COUNT = 18;
+const AFTERSHOCK_PLUME_COUNT = 32;
 
 const _vA = new THREE.Vector3();
 const _vB = new THREE.Vector3();
@@ -615,6 +615,7 @@ interface ManePlumeSlot {
 }
 
 interface ImpactBillowSlot {
+  active: boolean;
   mesh: THREE.Mesh;
   isPlume: boolean;
   groupIndex: number;
@@ -744,6 +745,8 @@ export class SmokeMeteorForm {
   private activeCast = false;
   private isStage2 = false;
   private impactIsStage2 = false;
+  private impactRadiusMul = 1.0;
+  private aftershockRadiusMul = 1.0;
   private currentPhase = 0;
   private launchX = 0;
   private launchZ = 0;
@@ -1219,6 +1222,7 @@ export class SmokeMeteorForm {
       const angle = (ringIdx / ringTotal) * Math.PI * 2 + (isPlume ? 0 : 0.22) + jitterAng;
 
       this.billowPool.push({
+        active: false,
         mesh,
         isPlume,
         groupIndex,
@@ -1304,6 +1308,7 @@ export class SmokeMeteorForm {
 
       const angle = (i / AFTERSHOCK_PLUME_COUNT) * Math.PI * 2 + Math.sin(i * 11.3) * 0.1;
       this.aftershockPool.push({
+        active: false,
         mesh,
         isPlume: true,
         groupIndex,
@@ -1395,15 +1400,18 @@ export class SmokeMeteorForm {
     this.shadowMat.opacity = 0.65;
   }
 
-  public onSlamImpact(x: number, z: number, state: BeastState): void {
+  public onSlamImpact(x: number, z: number, state: BeastState, radiusMult = 1.0): void {
     this.currentPhase = 5;
     this.impactIsStage2 = state.slamStage === 2;
+    this.impactRadiusMul = Math.max(0.75, radiusMult);
     this.impactX = x;
     this.impactZ = z;
     this.impactActive = true;
     this.impactAge = 0;
 
     const s2 = this.impactIsStage2;
+    const rMul = this.impactRadiusMul;
+    const szMul = Math.min(1.22, 1 + (rMul - 1) * 0.14);
     // Lock the diagonal dark smoky dive column into the crater for top-to-bottom erosion
     this.frozenColumnBottom.set(x, 0.3, z);
     const dx = this.targetX - this.launchX;
@@ -1437,7 +1445,7 @@ export class SmokeMeteorForm {
     // Brief pale-yellow/white crater center glint (stronger searing hit-stop flash on Stage 2!)
     this.impactGlintGroup.visible = true;
     this.impactGlintGroup.position.set(x, 0.05, z);
-    this.impactGlintGroup.scale.setScalar(s2 ? 1.45 : 0.95);
+    this.impactGlintGroup.scale.setScalar((s2 ? 1.45 : 0.95) * rMul);
     this.glintOuterMat.opacity = 1.0;
     this.glintInnerMat.opacity = 1.0;
 
@@ -1445,10 +1453,10 @@ export class SmokeMeteorForm {
     if (s2) {
       this.stage2Wave1Group.visible = true;
       this.stage2Wave1Group.position.set(x, 0.05, z);
-      this.stage2Wave1RingMesh.scale.set(2.2, 1, 2.2);
+      this.stage2Wave1RingMesh.scale.set(2.2 * rMul, 1, 2.2 * rMul);
       this.stage2Wave1RingUniforms.uIntensity.value = 1.4;
       this.stage2Wave1RingUniforms.uErosion.value = 0.05;
-      this.stage2Wave1CoreMesh.scale.set(1.5, 1.1, 1.5);
+      this.stage2Wave1CoreMesh.scale.set(1.5 * rMul, 1.1 * szMul, 1.5 * rMul);
       this.stage2Wave1CoreUniforms.uIntensity.value = 1.45;
       this.stage2Wave1CoreUniforms.uErosion.value = 0.06;
     } else {
@@ -1465,15 +1473,44 @@ export class SmokeMeteorForm {
       this.billowMaterials[g].uniforms.uTurbulence.value = s2 ? 2.05 : 1.75;
     }
 
-    const speedMul = s2 ? 1.24 : 1.0;
-    const scaleMul = s2 ? 1.28 : 1.0;
+    const speedMul = (s2 ? 1.24 : 1.0) * rMul;
+    const scaleMul = (s2 ? 1.28 : 1.0) * szMul;
+    const activeWaves = Math.min(
+      IMPACT_WAVE_PLUME_COUNT,
+      Math.max(16, Math.round(16 * Math.pow(rMul, 0.9))),
+    );
+    const activeClouds = Math.min(
+      IMPACT_ROLL_CLOUD_COUNT,
+      Math.max(12, Math.round(12 * Math.pow(rMul, 0.9))),
+    );
     for (let i = 0; i < this.billowPool.length; i++) {
       const b = this.billowPool[i];
+      if (b.isPlume) {
+        const ringIdx = i;
+        if (ringIdx >= activeWaves) {
+          b.active = false;
+          b.mesh.visible = false;
+          continue;
+        }
+        b.angle = (ringIdx / activeWaves) * Math.PI * 2 + Math.sin(i * 19.7) * 0.11;
+      } else {
+        const ringIdx = i - IMPACT_WAVE_PLUME_COUNT;
+        if (ringIdx >= activeClouds) {
+          b.active = false;
+          b.mesh.visible = false;
+          continue;
+        }
+        b.angle = (ringIdx / activeClouds) * Math.PI * 2 + 0.22 + Math.sin(i * 19.7) * 0.11;
+      }
+      b.active = true;
       const speed =
         (b.isPlume
           ? 17.5 + ((i * 37) % 10) * 0.8
           : 12.0 + ((i * 29) % 10) * 0.65) * speedMul;
-      const startR = (b.isPlume ? 1.15 + (i % 3) * 0.25 : 0.65 + (i % 3) * 0.25) * (s2 ? 1.2 : 1.0);
+      const startR =
+        (b.isPlume ? 1.15 + (i % 3) * 0.25 : 0.65 + (i % 3) * 0.25) *
+        (s2 ? 1.2 : 1.0) *
+        rMul;
       const dirX = Math.sin(b.angle);
       const dirZ = Math.cos(b.angle);
 
@@ -1509,14 +1546,17 @@ export class SmokeMeteorForm {
   /**
    * Stage 2 Wave 2 — Rolling Aftershock Ring (triggered at t = 0.14s, expanding out to ~1.7x Stage 1 radius).
    */
-  public onSlamAftershock(x: number, z: number): void {
+  public onSlamAftershock(x: number, z: number, radiusMult = 1.0): void {
     this.aftershockActive = true;
     this.aftershockAge = 0;
+    this.aftershockRadiusMul = Math.max(0.75, radiusMult);
+    const rMul = this.aftershockRadiusMul;
+    const szMul = Math.min(1.22, 1 + (rMul - 1) * 0.14);
     this.smokeMeteorGroup.visible = true;
     this.stage2Wave2Group.visible = true;
     this.stage2Wave2Group.position.set(x, 0.04, z);
 
-    this.stage2Wave2RingMesh.scale.set(3.2, 1, 3.2);
+    this.stage2Wave2RingMesh.scale.set(3.2 * rMul, 1, 3.2 * rMul);
     this.stage2Wave2RingUniforms.uIntensity.value = 1.25;
     this.stage2Wave2RingUniforms.uErosion.value = 0.08;
 
@@ -1526,10 +1566,21 @@ export class SmokeMeteorForm {
       this.aftershockMaterials[g].uniforms.uTurbulence.value = 1.85;
     }
 
+    const activeAfter = Math.min(
+      AFTERSHOCK_PLUME_COUNT,
+      Math.max(18, Math.round(18 * Math.pow(rMul, 0.95))),
+    );
     for (let i = 0; i < this.aftershockPool.length; i++) {
       const b = this.aftershockPool[i];
-      const speed = 26.0 + ((i * 23) % 10) * 1.1;
-      const startR = 2.6 + (i % 3) * 0.35;
+      if (i >= activeAfter) {
+        b.active = false;
+        b.mesh.visible = false;
+        continue;
+      }
+      b.active = true;
+      b.angle = (i / activeAfter) * Math.PI * 2 + Math.sin(i * 11.3) * 0.08;
+      const speed = (26.0 + ((i * 23) % 10) * 1.1) * rMul;
+      const startR = (2.6 + (i % 3) * 0.35) * rMul;
       const dirX = Math.sin(b.angle);
       const dirZ = Math.cos(b.angle);
 
@@ -1547,7 +1598,7 @@ export class SmokeMeteorForm {
       b.mesh.position.set(b.x, b.y, b.z);
       b.mesh.rotation.order = 'YXZ';
       b.mesh.rotation.set(b.rotX, b.rotY, b.rotZ);
-      b.mesh.scale.setScalar(b.startScale);
+      b.mesh.scale.setScalar(b.startScale * szMul);
     }
   }
 
@@ -1691,7 +1742,7 @@ export class SmokeMeteorForm {
     }
   }
 
-  public update(state: BeastState, elapsed: number, dt: number): void {
+  public update(state: BeastState, elapsed: number, dt: number, slamRadiusMult = 1.0): void {
     this.coreSmoke.uniforms.uTime.value = elapsed;
     this.stage2InnerFireUniforms.uTime.value = elapsed;
     this.reticleUniforms.uTime.value = elapsed;
@@ -1728,8 +1779,8 @@ export class SmokeMeteorForm {
       const c = state.slamCharge;
       const ready = c >= 0.95 ? 1.0 : 0.0;
       const pulse = ready > 0.5 ? 1 + Math.sin(elapsed * 18.0) * 0.05 : 1.0;
-      // Plane is 2x2 units, so scale = radius (expands from 3.4 -> 10.2 units as Stage 2 charges!)
-      const rad = THREE.MathUtils.lerp(3.4, 10.2, c) * pulse;
+      // Plane is 2x2 units, so scale = radius (expands from 3.4 -> 10.2 units, scaled by Slam AoE!)
+      const rad = THREE.MathUtils.lerp(3.4, 10.2, c) * Math.max(0.75, slamRadiusMult) * pulse;
       this.reticleMesh.visible = true;
       this.reticleMesh.position.set(state.leapTargetX, 0.04, state.leapTargetZ);
       this.reticleMesh.scale.set(rad, 1, rad);
@@ -2263,11 +2314,16 @@ export class SmokeMeteorForm {
       const s2 = this.impactIsStage2;
 
       const glintDur = s2 ? 0.18 : 0.14;
+      const rMul = this.impactRadiusMul;
+      const szMul = Math.min(1.22, 1 + (rMul - 1) * 0.14);
       if (this.impactAge < glintDur) {
         const fp = this.impactAge / glintDur;
         this.impactGlintGroup.visible = true;
-        const baseS = s2 ? 1.45 : 0.9;
-        const pop = fp < 0.28 ? baseS + (fp / 0.28) * 0.7 : baseS + 0.7 - ((fp - 0.28) / 0.72) * 0.85;
+        const baseS = (s2 ? 1.45 : 0.9) * rMul;
+        const pop =
+          fp < 0.28
+            ? baseS + (fp / 0.28) * 0.7 * rMul
+            : baseS + (0.7 - ((fp - 0.28) / 0.72) * 0.85) * rMul;
         this.impactGlintGroup.scale.set(pop, 1, pop);
         this.impactGlintGroup.rotation.y = elapsed * 4.5;
         const fade = fp < 0.3 ? 1.0 : Math.max(0, 1 - (fp - 0.3) / 0.7);
@@ -2280,13 +2336,14 @@ export class SmokeMeteorForm {
       if (s2 && this.impactAge < 0.2) {
         const fp = this.impactAge / 0.2;
         this.stage2Wave1Group.visible = true;
-        const ringExpand = 2.2 + 6.4 * (1 - Math.pow(1 - fp, 2.5));
+        const ringExpand = (2.2 + 6.4 * (1 - Math.pow(1 - fp, 2.5))) * rMul;
         this.stage2Wave1RingMesh.scale.set(ringExpand, 1, ringExpand);
         this.stage2Wave1RingMesh.rotation.y = elapsed * 4.2;
         this.stage2Wave1RingUniforms.uIntensity.value = 1.45 * (1 - fp * 0.45);
         this.stage2Wave1RingUniforms.uErosion.value = 0.05 + Math.pow(fp, 1.35) * 0.94;
 
-        const corePop = fp < 0.26 ? 1.5 + (fp / 0.26) * 0.95 : 2.45 * (1 - (fp - 0.26) * 0.45);
+        const corePop =
+          (fp < 0.26 ? 1.5 + (fp / 0.26) * 0.95 : 2.45 * (1 - (fp - 0.26) * 0.45)) * szMul;
         this.stage2Wave1CoreMesh.scale.set(corePop, corePop * 0.74, corePop);
         this.stage2Wave1CoreUniforms.uIntensity.value = 1.45 * (1 - fp * 0.55);
         this.stage2Wave1CoreUniforms.uErosion.value = 0.06 + Math.pow(fp, 1.15) * 0.95;
@@ -2298,7 +2355,7 @@ export class SmokeMeteorForm {
       if (this.impactAge < burstDuration) {
         this.billowGroup.visible = true;
         const gt = this.impactAge / burstDuration;
-        const scaleMul = s2 ? 1.28 : 1.0;
+        const scaleMul = (s2 ? 1.28 : 1.0) * szMul;
 
         for (let g = 0; g < IMPACT_HEAT_GROUPS; g++) {
           const stagger = g * 0.04;
@@ -2317,6 +2374,7 @@ export class SmokeMeteorForm {
 
         for (let i = 0; i < this.billowPool.length; i++) {
           const b = this.billowPool[i];
+          if (!b.active) continue;
           const localAge = this.impactAge - b.delay;
           if (localAge < 0 || localAge >= b.maxAge) {
             b.mesh.visible = false;
@@ -2360,11 +2418,13 @@ export class SmokeMeteorForm {
     // -------------------------------------------------------------------------
     if (this.aftershockActive) {
       this.aftershockAge += dt;
+      const aMul = this.aftershockRadiusMul;
+      const aSzMul = Math.min(1.22, 1 + (aMul - 1) * 0.14);
       const ringDur = 0.28;
       if (this.aftershockAge < ringDur) {
         const rp = this.aftershockAge / ringDur;
         this.stage2Wave2RingMesh.visible = true;
-        const ringRad = 3.2 + 8.6 * (1 - Math.pow(1 - rp, 2.2));
+        const ringRad = (3.2 + 8.6 * (1 - Math.pow(1 - rp, 2.2))) * aMul;
         this.stage2Wave2RingMesh.scale.set(ringRad, 1, ringRad);
         this.stage2Wave2RingMesh.rotation.y = -elapsed * 3.5;
         this.stage2Wave2RingUniforms.uIntensity.value = 1.25 * (1 - rp * 0.55);
@@ -2385,6 +2445,7 @@ export class SmokeMeteorForm {
         }
         for (let i = 0; i < this.aftershockPool.length; i++) {
           const b = this.aftershockPool[i];
+          if (!b.active) continue;
           if (this.aftershockAge >= b.maxAge) {
             b.mesh.visible = false;
             continue;
@@ -2402,7 +2463,7 @@ export class SmokeMeteorForm {
           b.rotZ += b.vRotZ * dt * (1 - lt * 0.4);
 
           const swell = 1 - Math.pow(1 - Math.min(1, lt / 0.35), 2.2);
-          const sc = THREE.MathUtils.lerp(b.startScale, b.peakScale, swell);
+          const sc = THREE.MathUtils.lerp(b.startScale, b.peakScale, swell) * aSzMul;
           b.mesh.position.set(b.x, b.y, b.z);
           b.mesh.rotation.set(b.rotX, b.rotY, b.rotZ);
           b.mesh.scale.set(sc * 1.05, sc * 0.9, sc * 1.24);
@@ -2507,9 +2568,11 @@ export class SmokeMeteorForm {
     this.eyeTrailL.clear();
     this.eyeTrailR.clear();
     for (let i = 0; i < this.billowPool.length; i++) {
+      this.billowPool[i].active = false;
       this.billowPool[i].mesh.visible = false;
     }
     for (let i = 0; i < this.aftershockPool.length; i++) {
+      this.aftershockPool[i].active = false;
       this.aftershockPool[i].mesh.visible = false;
     }
   }

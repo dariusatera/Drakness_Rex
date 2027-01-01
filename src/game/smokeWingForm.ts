@@ -1196,8 +1196,9 @@ export class SmokeWingForm {
     this.trailsDissolveAge = 0;
   }
 
-  public update(state: BeastState, elapsed: number, dt: number): void {
+  public update(state: BeastState, elapsed: number, dt: number, wingWidthMult = 1.0): void {
     const isWingDash = state.action === 'wing_dash';
+    const wMul = Math.max(0.75, wingWidthMult);
 
     // Handle early external interruption cleanly
     if (this.wasWingDash && !isWingDash && !this.trailsDissolving) {
@@ -1262,7 +1263,7 @@ export class SmokeWingForm {
         this.bodyGroup.rotation.set(-0.14 * (1 - ease), state.facing, 0);
         this.bodyGroup.scale.set(0.75 + ease * 0.3, 0.5 + ease * 0.52, 0.72 + ease * 0.36);
 
-        const wingSpread = 0.2 + ease * 0.88;
+        const wingSpread = (0.2 + ease * 0.88) * wMul;
         const dihedral = (1 - ease) * 0.58;
         this.wingPivotL.scale.set(wingSpread, 0.65 + ease * 0.35, 0.65 + ease * 0.35);
         this.wingPivotR.scale.set(wingSpread, 0.65 + ease * 0.35, 0.65 + ease * 0.35);
@@ -1276,7 +1277,7 @@ export class SmokeWingForm {
 
         this.wingShadow.position.set(state.x, 0.025, state.z);
         this.wingShadow.rotation.y = state.facing;
-        this.wingShadow.scale.set(0.45 + ease * 0.62, 1, 0.55 + ease * 0.48);
+        this.wingShadow.scale.set((0.45 + ease * 0.62) * wMul, 1, 0.55 + ease * 0.48);
         this.shadowMat.opacity = 0.35 + ease * 0.24;
       } else {
         const skimU = THREE.MathUtils.clamp(
@@ -1293,8 +1294,8 @@ export class SmokeWingForm {
         this.bodyGroup.rotation.set(nosePitch, state.facing, bankRoll);
         this.bodyGroup.scale.set(1.04, 1.0, 1.12);
 
-        this.wingPivotL.scale.set(1.04, 1.0, 1.04);
-        this.wingPivotR.scale.set(1.04, 1.0, 1.04);
+        this.wingPivotL.scale.set(1.04 * wMul, 1.0, 1.04);
+        this.wingPivotR.scale.set(1.04 * wMul, 1.0, 1.04);
         this.wingPivotL.rotation.set(0.04, -0.1 + wingBeat * 0.25, wingBeat);
         this.wingPivotR.rotation.set(0.04, 0.1 - wingBeat * 0.25, -wingBeat);
 
@@ -1307,7 +1308,7 @@ export class SmokeWingForm {
         this.wingShadow.position.set(state.x, 0.025, state.z);
         this.wingShadow.rotation.y = state.facing;
         const shadowBreath = 1.04 + (1.2 - state.y) * 0.14;
-        this.wingShadow.scale.set(shadowBreath, 1, shadowBreath * 1.05);
+        this.wingShadow.scale.set(shadowBreath * wMul, 1, shadowBreath * 1.05);
         this.shadowMat.opacity = 0.56;
       }
 

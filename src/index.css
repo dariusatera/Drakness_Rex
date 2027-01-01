@@ -1,5 +1,10 @@
 @import "tailwindcss";
 
+:root {
+  --cursor-crosshair: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32' shape-rendering='crispEdges'%3E%3Crect x='14' y='2' width='4' height='9' fill='%2309080e'/%3E%3Crect x='14' y='21' width='4' height='9' fill='%2309080e'/%3E%3Crect x='2' y='14' width='9' height='4' fill='%2309080e'/%3E%3Crect x='21' y='14' width='9' height='4' fill='%2309080e'/%3E%3Crect x='15' y='3' width='2' height='7' fill='%23ffd93b'/%3E%3Crect x='15' y='8' width='2' height='2' fill='%23fff8dc'/%3E%3Crect x='15' y='22' width='2' height='7' fill='%23ffd93b'/%3E%3Crect x='15' y='22' width='2' height='2' fill='%23fff8dc'/%3E%3Crect x='3' y='15' width='7' height='2' fill='%23ffd93b'/%3E%3Crect x='8' y='15' width='2' height='2' fill='%23fff8dc'/%3E%3Crect x='22' y='15' width='7' height='2' fill='%23ffd93b'/%3E%3Crect x='22' y='15' width='2' height='2' fill='%23fff8dc'/%3E%3Crect x='5' y='5' width='5' height='3' fill='%2309080e'/%3E%3Crect x='5' y='5' width='3' height='5' fill='%2309080e'/%3E%3Crect x='6' y='6' width='3' height='1' fill='%23c084fc'/%3E%3Crect x='6' y='6' width='1' height='3' fill='%23c084fc'/%3E%3Crect x='22' y='5' width='5' height='3' fill='%2309080e'/%3E%3Crect x='24' y='5' width='3' height='5' fill='%2309080e'/%3E%3Crect x='23' y='6' width='3' height='1' fill='%23c084fc'/%3E%3Crect x='25' y='6' width='1' height='3' fill='%23c084fc'/%3E%3Crect x='5' y='24' width='5' height='3' fill='%2309080e'/%3E%3Crect x='5' y='22' width='3' height='5' fill='%2309080e'/%3E%3Crect x='6' y='25' width='3' height='1' fill='%23c084fc'/%3E%3Crect x='6' y='23' width='1' height='3' fill='%23c084fc'/%3E%3Crect x='22' y='24' width='5' height='3' fill='%2309080e'/%3E%3Crect x='24' y='22' width='3' height='5' fill='%2309080e'/%3E%3Crect x='23' y='25' width='3' height='1' fill='%23c084fc'/%3E%3Crect x='25' y='23' width='1' height='3' fill='%23c084fc'/%3E%3Crect x='14' y='14' width='4' height='4' fill='%2309080e'/%3E%3Crect x='15' y='15' width='2' height='2' fill='%23ffd93b'/%3E%3Crect x='15' y='15' width='1' height='1' fill='%23fff8dc'/%3E%3C/svg%3E") 16 16, crosshair;
+  --cursor-crosshair-active: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32' shape-rendering='crispEdges'%3E%3Crect x='14' y='2' width='4' height='9' fill='%2309080e'/%3E%3Crect x='14' y='21' width='4' height='9' fill='%2309080e'/%3E%3Crect x='2' y='14' width='9' height='4' fill='%2309080e'/%3E%3Crect x='21' y='14' width='9' height='4' fill='%2309080e'/%3E%3Crect x='15' y='3' width='2' height='7' fill='%23ffd93b'/%3E%3Crect x='15' y='8' width='2' height='2' fill='%23fff8dc'/%3E%3Crect x='15' y='22' width='2' height='7' fill='%23ffd93b'/%3E%3Crect x='15' y='22' width='2' height='2' fill='%23fff8dc'/%3E%3Crect x='3' y='15' width='7' height='2' fill='%23ffd93b'/%3E%3Crect x='8' y='15' width='2' height='2' fill='%23fff8dc'/%3E%3Crect x='22' y='15' width='7' height='2' fill='%23ffd93b'/%3E%3Crect x='22' y='15' width='2' height='2' fill='%23fff8dc'/%3E%3Crect x='6' y='6' width='5' height='3' fill='%2309080e'/%3E%3Crect x='6' y='6' width='3' height='5' fill='%2309080e'/%3E%3Crect x='7' y='7' width='3' height='1' fill='%23ffd93b'/%3E%3Crect x='7' y='7' width='1' height='3' fill='%23ffd93b'/%3E%3Crect x='21' y='6' width='5' height='3' fill='%2309080e'/%3E%3Crect x='23' y='6' width='3' height='5' fill='%2309080e'/%3E%3Crect x='22' y='7' width='3' height='1' fill='%23ffd93b'/%3E%3Crect x='24' y='7' width='1' height='3' fill='%23ffd93b'/%3E%3Crect x='6' y='23' width='5' height='3' fill='%2309080e'/%3E%3Crect x='6' y='21' width='3' height='5' fill='%2309080e'/%3E%3Crect x='7' y='24' width='3' height='1' fill='%23ffd93b'/%3E%3Crect x='7' y='22' width='1' height='3' fill='%23ffd93b'/%3E%3Crect x='21' y='23' width='5' height='3' fill='%2309080e'/%3E%3Crect x='23' y='21' width='3' height='5' fill='%2309080e'/%3E%3Crect x='22' y='24' width='3' height='1' fill='%23ffd93b'/%3E%3Crect x='24' y='22' width='1' height='3' fill='%23ffd93b'/%3E%3Crect x='14' y='14' width='4' height='4' fill='%2309080e'/%3E%3Crect x='15' y='15' width='2' height='2' fill='%23ff7a18'/%3E%3Crect x='15' y='15' width='1' height='1' fill='%23fff8dc'/%3E%3C/svg%3E") 16 16, crosshair;
+}
+
 @layer base {
   html,
   body,
@@ -11,11 +16,29 @@
     overflow: hidden;
     font-family: 'Chakra Petch', system-ui, sans-serif;
     background-color: #88b34c;
+    cursor: var(--cursor-crosshair);
     user-select: none;
     -webkit-user-select: none;
     -webkit-touch-callout: none;
     touch-action: none;
   }
+
+  canvas {
+    cursor: var(--cursor-crosshair);
+  }
+}
+
+.cursor-pointer,
+button:not(:disabled),
+a[href],
+[role='button']:not([aria-disabled='true']) {
+  cursor: var(--cursor-crosshair-active) !important;
+}
+
+input[type='text'],
+input[type='search'],
+textarea {
+  cursor: text !important;
 }
 
 .font-pixel {

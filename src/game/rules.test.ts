@@ -21,10 +21,21 @@ import {
   pointInWingSwath,
   registerDestruction,
   resolveBeastBuildingCollisions,
+  screenInputToCameraWorld,
   screenInputToIsoWorld,
   stepBeastSimulation,
   triggerWingSkidStop,
 } from './rules';
+import {
+  assignSkillToSlot,
+  autoEquipSkill,
+  clearLoadoutSlot,
+  createInitialLoadout,
+  isComboAvailable,
+  SHADOW_WING_COMBO,
+} from './skillRegistry';
+import { computeBeastModifiers, createInitialAllocatedNodes } from './skillTree';
+import { SlotInputRouter } from './slotInputRouter';
 import {
   BEAST_BITE_DURATION,
   BEAST_BITE_SNAP_TIME,
@@ -740,4 +751,108 @@ test('Wide wingspan swath hitbox covers ~7.0u width with left/right fling sides 
   assert.equal(blockedState.y, 0);
   assert.equal(blockedState.wingSkidBlocked, true);
   assert.ok(blockedState.wingSkidSpeed < 0);
+});
+
+test('5-slot loadout starts with Bite only, auto-equips unlocked skills, and gates Wing Combo on BOTH equipped', () => {
+  const lv1Alloc = createInitialAllocatedNodes();
+  const lv1Mods = computeBeastModifiers(lv1Alloc);
+  let loadout = createInitialLoadout();
+  assert.deepEqual(loadout, ['bite', null, null, null, null]);
+
+  // Locked skills in non-equipped/empty slots cannot trigger
+  const router = new SlotInputRouter();
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  router.onSlotDown(1, state, input, lv1Mods, loadout);
+  stepBeastSimulation(state, input, 0.02, undefined, lv1Mods);
+  assert.equal(state.action, 'idle');
+
+  // Auto-equip Slam -> Slot 2, Dash -> Slot 3
+  loadout = autoEquipSkill(loadout, 'meteor_slam');
+  loadout = autoEquipSkill(loadout, 'comet_dash');
+  assert.deepEqual(loadout, ['bite', 'meteor_slam', 'comet_dash', null, null]);
+
+  // Even with unlock_wing_combo allocated, combo requires BOTH meteor_slam AND comet_dash equipped
+  const fullAlloc = createInitialAllocatedNodes();
+  fullAlloc.add('unlock_slam');
+  fullAlloc.add('unlock_dash');
+  fullAlloc.add('unlock_wing_combo');
+  const comboMods = computeBeastModifiers(fullAlloc);
+  assert.equal(isComboAvailable(SHADOW_WING_COMBO, comboMods, loadout), true);
+
+  const withoutDash = clearLoadoutSlot(loadout, 2);
+  assert.equal(isComboAvailable(SHADOW_WING_COMBO, comboMods, withoutDash), false);
+});
+
+test('SlotInputRouter supports rebound Slam (Slot 1) + Dash (Slot 4) for Stage 2 Hold & Wing Skim without accidental slam', () => {
+  const alloc = createInitialAllocatedNodes();
+  alloc.add('unlock_slam');
+  alloc.add('unlock_slam_stage2');
+  alloc.add('unlock_dash');
+  alloc.add('unlock_wing_combo');
+  const mods = computeBeastModifiers(alloc);
+
+  // Rebind Meteor Slam to Slot 1 (index 1) and Comet Dash to Slot 4 (index 4)
+  let loadout = createInitialLoadout();
+  loadout = assignSkillToSlot(loadout, 'meteor_slam', 1);
+  loadout = assignSkillToSlot(loadout, 'comet_dash', 4);
+  assert.equal(loadout[1], 'meteor_slam');
+  assert.equal(loadout[4], 'comet_dash');
+
+  const router = new SlotInputRouter();
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+
+  // Hold Slot 1 (Meteor Slam) past Stage 2 hold threshold (0.25s) -> enters leap_charge
+  router.onSlotDown(1, state, input, mods, loadout);
+  for (let i = 0; i < 16; i++) {
+    router.step(0.02, input, mods, loadout);
+    stepBeastSimulation(state, input, 0.02, undefined, mods);
+  }
+  assert.equal(state.action, 'leap_charge');
+  assert.equal(router.isWingComboWindowActive(state, mods, loadout), true);
+
+  // Press Slot 4 (Comet Dash) while holding Slot 1 -> cancels into Blazing Shadow-Wing Skim!
+  const res = router.onSlotDown(4, state, input, mods, loadout, { x: 1, z: 0 });
+  assert.equal(res.triggeredCombo, true);
+  stepBeastSimulation(state, input, 0.02, undefined, mods);
+  assert.equal(state.action, 'wing_dash');
+  assert.equal(state.cooldowns.slam, 0, 'slam cooldown must NOT be consumed on Wing Skim cancel');
+
+  // Releasing Slot 1 (Meteor Slam) after combo cancel must NOT fire accidental Meteor Slam!
+  router.onSlotUp(1, input, loadout);
+  assert.equal(input.slamBuffered, 0);
+  assert.equal(input.slamReleased, false);
+  stepBeastSimulation(state, input, 0.02, undefined, mods);
+  assert.equal(state.action, 'wing_dash');
+});
+
+test('screenInputToCameraWorld matches ISO at 45° and aligns movement across 0°, 90°, 180°, 270°', () => {
+  const isoR = screenInputToIsoWorld(1, 0);
+  const camR = screenInputToCameraWorld(1, 0, Math.PI / 4);
+  const isoU = screenInputToIsoWorld(0, 1);
+  const camU = screenInputToCameraWorld(0, 1, Math.PI / 4);
+  assert.ok(Math.hypot(isoR.x - camR.x, isoR.z - camR.z) < 1e-6);
+  assert.ok(Math.hypot(isoU.x - camU.x, isoU.z - camU.z) < 1e-6);
+
+  for (const yaw of [0, Math.PI / 2, Math.PI, -Math.PI / 2]) {
+    const fwd = screenInputToCameraWorld(0, 1, yaw);
+    const right = screenInputToCameraWorld(1, 0, yaw);
+    assert.ok(Math.abs(Math.hypot(fwd.x, fwd.z) - 1) < 1e-6);
+    assert.ok(Math.abs(Math.hypot(right.x, right.z) - 1) < 1e-6);
+    assert.ok(Math.abs(fwd.x * right.x + fwd.z * right.z) < 1e-6);
+    // Camera sits at (+sin(yaw), +cos(yaw)), so W (forward) points toward (-sin(yaw), -cos(yaw))
+    assert.ok(Math.abs(fwd.x - -Math.sin(yaw)) < 1e-6);
+    assert.ok(Math.abs(fwd.z - -Math.cos(yaw)) < 1e-6);
+  }
+
+  // Simulation honors custom cameraYaw: at yaw = PI, camera is at -Z looking toward +Z, so W walks +Z
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+  input.up = true;
+  const startZ = state.z;
+  for (let i = 0; i < 20; i++) {
+    stepBeastSimulation(state, input, 0.025, undefined, undefined, Math.PI);
+  }
+  assert.ok(state.z > startZ + 1.5, `Expected W at yaw=PI to move +Z, got delta=${state.z - startZ}`);
 });

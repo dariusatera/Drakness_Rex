@@ -1,19 +1,28 @@
 import { PointerEvent as ReactPointerEvent, useRef, useState } from 'react';
+import { InputConfig } from '../game/inputConfig';
+import {
+  SKILL_REGISTRY_MAP,
+  SkillIconKind,
+  SLOT_INDICES,
+  SlotIndex,
+} from '../game/skillRegistry';
 import {
   BEAST_SLAM_STAGE2_COOLDOWN,
   BEAST_WING_DASH_COOLDOWN,
   HudSnapshot,
 } from '../game/types';
-import { BlackFlameIcon, CometIcon, MeteorIcon, SlashIcon } from './GameHud';
+import { LockIcon, SkillGlyph } from './GameHud';
 
 interface TouchControlsProps {
   hud: HudSnapshot;
+  inputConfig: InputConfig;
   onMove: (axisX: number, axisY: number, sprint: boolean) => void;
-  onAimedSkill: (skill: 'slash' | 'dash', axisX: number, axisY: number) => void;
-  onBreathHold: (held: boolean) => void;
-  onBreathAim: (axisX: number, axisY: number) => void;
-  onSlamHold: (held: boolean) => void;
-  onSlamAim: (axisX: number, axisY: number) => void;
+  onSlotHold: (slotIndex: SlotIndex, held: boolean) => void;
+  onSlotAim: (slotIndex: SlotIndex, axisX: number, axisY: number) => void;
+  onTriggerAimedSlot: (slotIndex: SlotIndex, axisX: number, axisY: number) => void;
+  onOpenSkillTree: () => void;
+  onCameraOrbit?: (deltaYaw: number, deltaPitch: number) => void;
+  onCameraZoom?: (scaleFactor: number) => void;
 }
 
 interface AimDragState {
@@ -60,7 +69,7 @@ function computeDragAim(
     x,
     y,
     axisX: (x / clamped) * scaled,
-    axisY: -(y / clamped) * scaled, // Invert Y so dragging thumb up aims screen-up
+    axisY: -(y / clamped) * scaled,
   };
 }
 
@@ -83,7 +92,6 @@ function AimRingOverlay({
       className={`pointer-events-none absolute rounded-full border-2 flex items-center justify-center transition-colors ${ringClass}`}
       style={{ width: sizePx, height: sizePx }}
     >
-      {/* Crisp directional pointer arrow when thumb is dragged off center */}
       {hasDir && (
         <span
           className="pointer-events-none absolute left-1/2 top-1/2 origin-left h-1 rounded-full bg-[#fff3b0]/85"
@@ -105,36 +113,48 @@ function AimRingOverlay({
 
 export function TouchControls({
   hud,
+  inputConfig,
   onMove,
-  onAimedSkill,
-  onBreathHold,
-  onBreathAim,
-  onSlamHold,
-  onSlamAim,
+  onSlotHold,
+  onSlotAim,
+  onTriggerAimedSlot,
+  onOpenSkillTree,
+  onCameraOrbit,
+  onCameraZoom,
 }: TouchControlsProps) {
   const padRef = useRef<HTMLDivElement | null>(null);
-  const slamBtnRef = useRef<HTMLButtonElement | null>(null);
-  const slashBtnRef = useRef<HTMLButtonElement | null>(null);
-  const dashBtnRef = useRef<HTMLButtonElement | null>(null);
-  const breathBtnRef = useRef<HTMLButtonElement | null>(null);
-
   const stickPointerId = useRef<number | null>(null);
-  const slamPointerId = useRef<number | null>(null);
-  const slashPointerId = useRef<number | null>(null);
-  const dashPointerId = useRef<number | null>(null);
-  const breathPointerId = useRef<number | null>(null);
+  const camPointers = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const lastPinchDist = useRef<number | null>(null);
 
-  // Latest drag aim refs so release reads exact final drag vector without stale closure
-  const slashAimRef = useRef({ axisX: 0, axisY: 0 });
-  const dashAimRef = useRef({ axisX: 0, axisY: 0 });
+  const slotBtnRefs = useRef<Array<HTMLButtonElement | null>>([null, null, null, null, null]);
+  const slotPointerIds = useRef<Array<number | null>>([null, null, null, null, null]);
+  const slotAimRefs = useRef<Array<{ axisX: number; axisY: number }>>([
+    { axisX: 0, axisY: 0 },
+    { axisX: 0, axisY: 0 },
+    { axisX: 0, axisY: 0 },
+    { axisX: 0, axisY: 0 },
+    { axisX: 0, axisY: 0 },
+  ]);
 
   const [knob, setKnob] = useState({ x: 0, y: 0, running: false, active: false });
-  const [slamDrag, setSlamDrag] = useState<AimDragState>(EMPTY_AIM);
-  const [slashDrag, setSlashDrag] = useState<AimDragState>(EMPTY_AIM);
-  const [dashDrag, setDashDrag] = useState<AimDragState>(EMPTY_AIM);
-  const [breathDrag, setBreathDrag] = useState<AimDragState>(EMPTY_AIM);
+  const [slotDrags, setSlotDrags] = useState<AimDragState[]>([
+    EMPTY_AIM,
+    EMPTY_AIM,
+    EMPTY_AIM,
+    EMPTY_AIM,
+    EMPTY_AIM,
+  ]);
 
-  // === LEFT ANALOG THUMBSTICK (WALK + PUSH RUN) ===
+  const setSlotDrag = (slot: SlotIndex, state: AimDragState) => {
+    setSlotDrags((prev) => {
+      const next = [...prev];
+      next[slot] = state;
+      return next;
+    });
+  };
+
+  // === LEFT ANALOG THUMBSTICK ===
   const updateStickFromEvent = (e: ReactPointerEvent<HTMLDivElement>) => {
     const el = padRef.current;
     if (!el) return;
@@ -194,216 +214,73 @@ export function TouchControls({
     resetStick();
   };
 
-  // === METEOR SLAM (TAP STAGE 1 / HOLD + DRAG-AIM STAGE 2) ===
-  const resetSlamHold = () => {
-    if (slamPointerId.current === null) return;
-    slamPointerId.current = null;
-    setSlamDrag(EMPTY_AIM);
-    onSlamHold(false);
-  };
-
-  const handleSlamDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (slamPointerId.current !== null) return;
-    slamPointerId.current = e.pointerId;
+  const handleCamDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (hud.cameraMode !== 'tpp') return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    setSlamDrag({ ...EMPTY_AIM, active: true });
-    onSlamAim(0, 0);
-    onSlamHold(true);
-  };
-
-  const handleSlamMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerId !== slamPointerId.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const next = computeDragAim(slamBtnRef.current, e.clientX, e.clientY, SKILL_AIM_MAX_RADIUS);
-    setSlamDrag(next);
-    onSlamAim(next.axisX, next.axisY);
-  };
-
-  const handleSlamUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerId !== slamPointerId.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    resetSlamHold();
-  };
-
-  // === SMOKE SLASH (TAP OR HOLD + DRAG-AIM 360°) ===
-  const finishSlashDrag = (fire: boolean) => {
-    if (slashPointerId.current === null) return;
-    slashPointerId.current = null;
-    const { axisX, axisY } = slashAimRef.current;
-    slashAimRef.current = { axisX: 0, axisY: 0 };
-    setSlashDrag(EMPTY_AIM);
-    if (fire) {
-      onAimedSkill('slash', axisX, axisY);
+    camPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (camPointers.current.size === 2) {
+      const pts = Array.from(camPointers.current.values());
+      lastPinchDist.current = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
     }
   };
 
-  const handleSlashDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (slashPointerId.current !== null) return;
-    slashPointerId.current = e.pointerId;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    slashAimRef.current = { axisX: 0, axisY: 0 };
-    setSlashDrag({ ...EMPTY_AIM, active: true });
-  };
+  const handleCamMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const prev = camPointers.current.get(e.pointerId);
+    if (!prev || hud.cameraMode !== 'tpp') return;
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    camPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-  const handleSlashMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerId !== slashPointerId.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const next = computeDragAim(slashBtnRef.current, e.clientX, e.clientY, SKILL_AIM_MAX_RADIUS);
-    slashAimRef.current = { axisX: next.axisX, axisY: next.axisY };
-    setSlashDrag(next);
-  };
-
-  const handleSlashUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerId !== slashPointerId.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    finishSlashDrag(true);
-  };
-
-  const handleSlashCancel = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerId !== slashPointerId.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    finishSlashDrag(false);
-  };
-
-  // === COMET DASH (TAP OR HOLD + DRAG-AIM 360°) ===
-  const finishDashDrag = (fire: boolean) => {
-    if (dashPointerId.current === null) return;
-    dashPointerId.current = null;
-    const { axisX, axisY } = dashAimRef.current;
-    dashAimRef.current = { axisX: 0, axisY: 0 };
-    setDashDrag(EMPTY_AIM);
-    if (fire) {
-      onAimedSkill('dash', axisX, axisY);
+    if (camPointers.current.size === 1) {
+      onCameraOrbit?.(dx * 0.0065, dy * 0.0045);
+    } else if (camPointers.current.size >= 2) {
+      const pts = Array.from(camPointers.current.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (lastPinchDist.current && lastPinchDist.current > 10 && dist > 10) {
+        onCameraZoom?.(lastPinchDist.current / dist);
+      }
+      lastPinchDist.current = dist;
     }
   };
 
-  const handleDashDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (dashPointerId.current !== null) return;
-    dashPointerId.current = e.pointerId;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dashAimRef.current = { axisX: 0, axisY: 0 };
-    setDashDrag({ ...EMPTY_AIM, active: true });
+  const handleCamUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    camPointers.current.delete(e.pointerId);
+    if (camPointers.current.size < 2) {
+      lastPinchDist.current = null;
+    }
   };
 
-  const handleDashMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerId !== dashPointerId.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const next = computeDragAim(dashBtnRef.current, e.clientX, e.clientY, SKILL_AIM_MAX_RADIUS);
-    dashAimRef.current = { axisX: next.axisX, axisY: next.axisY };
-    setDashDrag(next);
-  };
-
-  const handleDashUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerId !== dashPointerId.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    finishDashDrag(true);
-  };
-
-  const handleDashCancel = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerId !== dashPointerId.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    finishDashDrag(false);
-  };
-
-  // === FEROCIOUS BITE (TAP / FLICK-AIM) + BLACK FLAME BREATH (HOLD + DRAG-AIM 360°) ===
-  const resetBreathHold = () => {
-    if (breathPointerId.current === null) return;
-    breathPointerId.current = null;
-    setBreathDrag(EMPTY_AIM);
-    onBreathHold(false);
-  };
-
-  const handleBreathDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (breathPointerId.current !== null) return;
-    breathPointerId.current = e.pointerId;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setBreathDrag({ ...EMPTY_AIM, active: true });
-    onBreathAim(0, 0);
-    onBreathHold(true);
-  };
-
-  const handleBreathMove = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerId !== breathPointerId.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const next = computeDragAim(breathBtnRef.current, e.clientX, e.clientY, SKILL_AIM_MAX_RADIUS + 4);
-    setBreathDrag(next);
-    onBreathAim(next.axisX, next.axisY);
-  };
-
-  const handleBreathUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (e.pointerId !== breathPointerId.current) return;
-    e.preventDefault();
-    e.stopPropagation();
-    resetBreathHold();
-  };
-
-  // Live cooldown & charge visual states
-  const breathCharging = hud.breathCharging;
-  const breathFiring = hud.breathFiring;
-  const breathFull = breathCharging && hud.breathCharge >= 0.95;
-  const breathPct = Math.round(Math.min(1, Math.max(0, hud.breathCharge)) * 100);
-  const breathOnCd = !breathCharging && !breathFiring && hud.cooldowns.breath > 0.04;
-  const breathCdPct = breathOnCd
-    ? Math.min(100, (hud.cooldowns.breath / hud.maxCooldowns.breath) * 100)
-    : 0;
-
-  const slamCharging = hud.slamCharging;
-  const slamStage2Ready = slamCharging && hud.slamCharge >= 0.95;
-  const slamStage2Active =
-    hud.slamStage === 2 && (hud.action === 'leap_up' || hud.action === 'leap_slam');
-  const slamPct = Math.round(Math.min(1, Math.max(0, hud.slamCharge)) * 100);
-  const slamOnCd = !slamCharging && !slamStage2Active && hud.cooldowns.slam > 0.04;
-  const slamMaxCd =
-    hud.slamStage === 2
-      ? Math.max(hud.maxCooldowns.slam, BEAST_SLAM_STAGE2_COOLDOWN)
-      : hud.maxCooldowns.slam;
-  const slamCdPct = slamOnCd ? Math.min(100, (hud.cooldowns.slam / slamMaxCd) * 100) : 0;
-
-  const slashOnCd = hud.cooldowns.slash > 0.04;
-  const slashCdPct = slashOnCd
-    ? Math.min(100, (hud.cooldowns.slash / hud.maxCooldowns.slash) * 100)
-    : 0;
-
-  const wingComboPrompt = hud.wingComboReady;
-  const wingDashActive = hud.action === 'wing_dash' || hud.action === 'wing_skid';
-  const dashOnCd = !wingComboPrompt && !wingDashActive && hud.cooldowns.dash > 0.04;
-  const dashMaxCd =
-    hud.dashStage === 2
-      ? Math.max(hud.maxCooldowns.dash, BEAST_WING_DASH_COOLDOWN)
-      : hud.maxCooldowns.dash;
-  const dashCdPct = dashOnCd
-    ? Math.min(100, (hud.cooldowns.dash / dashMaxCd) * 100)
-    : 0;
+  const layout = inputConfig.touchLayout;
+  const unlocked = hud.unlockedSkills;
 
   return (
     <div
       data-testid="android-touch-controls"
-      className="fixed inset-x-0 bottom-0 z-20 pointer-events-none flex items-end justify-between px-4 pb-4 sm:px-6 sm:pb-6"
-      style={{
-        paddingBottom: 'max(1rem, env(safe-area-inset-bottom))',
-        paddingLeft: 'max(1rem, env(safe-area-inset-left))',
-        paddingRight: 'max(1rem, env(safe-area-inset-right))',
-      }}
+      className="fixed inset-0 z-20 pointer-events-none overflow-hidden"
     >
-      {/* Left Thumb: Virtual 360° Analog Joystick (Walk + Push Outer Ring to Run) */}
-      <div className="pointer-events-auto touch-none flex flex-col items-center gap-1">
+      {/* 1-Finger Orbit + 2-Finger Pinch Zoom Gesture Layer (active only in TPP 360° mode) */}
+      {hud.cameraMode === 'tpp' && (
+        <div
+          aria-label="Camera Orbit and Zoom Gesture Area"
+          onPointerDown={handleCamDown}
+          onPointerMove={handleCamMove}
+          onPointerUp={handleCamUp}
+          onPointerCancel={handleCamUp}
+          onLostPointerCapture={handleCamUp}
+          className="absolute inset-0 pointer-events-auto touch-none"
+        />
+      )}
+
+      {/* Customizable Left Thumbstick */}
+      <div
+        style={{
+          left: `${layout.joystick.xPct}%`,
+          top: `${layout.joystick.yPct}%`,
+          opacity: layout.opacity,
+          transform: `translate(-50%, -50%) scale(${layout.scale})`,
+        }}
+        className="absolute pointer-events-auto touch-none flex flex-col items-center gap-1"
+      >
         <div
           ref={padRef}
           onPointerDown={handleStickDown}
@@ -438,305 +315,281 @@ export function TouchControls({
           className="font-pixel text-[8px] tracking-wider text-[#faf6e8]"
           style={{ textShadow: '0 1px 0 #09080e, 0 -1px 0 #09080e' }}
         >
-          {knob.running ? 'RUN' : 'WALK / PUSH RUN'}
+          {knob.running ? 'RUN' : 'MOVE'}
         </span>
       </div>
 
-      {/* Right Thumb: All 4 Skill Buttons Support Hold + 360° Drag-to-Aim! */}
-      <div className="pointer-events-auto touch-none relative w-[160px] h-[150px] mr-1 mb-1">
-        {/* Top-Right: Meteor Slam (Tap Stage 1, Hold + Drag to Aim Stage 2!) */}
-        <div
-          className={`absolute top-0 right-1 w-[54px] h-[54px] flex items-center justify-center ${
-            slamDrag.active || slamCharging ? 'z-30' : 'z-10'
-          }`}
-        >
-          {(slamCharging || slamDrag.active) && !slamOnCd && (
-            <AimRingOverlay
-              drag={slamDrag}
-              sizePx={108}
-              ringClass={
-                slamStage2Ready
-                  ? 'bg-[#3c1b0c]/48 border-[#ff6a00] shadow-[0_0_14px_rgba(255,106,0,0.65)]'
-                  : 'bg-[#1a1329]/48 border-[#ffd93b]/85'
-              }
-              knobClass={
-                slamStage2Ready
-                  ? 'bg-[#ff6a00] border-[#fff3b0]'
-                  : 'bg-[#ffd93b] border-[#09080e]'
-              }
-            />
-          )}
+      {/* Customizable 5 Dynamic Skill Buttons */}
+      {SLOT_INDICES.map((slot) => {
+        const pos = layout.slots[slot];
+        const skillId = hud.equippedLoadout[slot];
+        const def = skillId ? SKILL_REGISTRY_MAP.get(skillId) : undefined;
+        const drag = slotDrags[slot];
+        const btnSize = slot === 0 ? 70 : 54;
 
-          <button
-            ref={slamBtnRef}
-            type="button"
-            tabIndex={-1}
-            data-testid="touch-slam-btn"
-            onPointerDown={handleSlamDown}
-            onPointerMove={handleSlamMove}
-            onPointerUp={handleSlamUp}
-            onPointerCancel={handleSlamUp}
-            onLostPointerCapture={resetSlamHold}
-            aria-label="Meteor Slam (Tap Stage 1, Hold and Drag to Aim Stage 2)"
-            className={`relative w-[54px] h-[54px] rounded-full overflow-hidden touch-none select-none flex flex-col items-center justify-center border-2 pixel-box cursor-pointer ${
-              slamStage2Ready || slamStage2Active
-                ? 'bg-[#3c1d10] border-[#ff6a00] text-[#fff8d6] animate-pulse shadow-[0_0_14px_rgba(255,106,0,0.85)]'
-                : slamCharging
-                  ? 'bg-[#2c1918] border-[#ffd93b] text-[#faf4e1]'
-                  : slamOnCd
-                    ? 'bg-[#171224]/85 border-[#32274d] text-[#8d82a8]'
-                    : 'bg-[#1e1730]/90 border-[#ffd93b]/85 text-[#faf4e1]'
-            }`}
-          >
-            {slamOnCd && (
-              <span
-                className="absolute inset-x-0 bottom-0 bg-[#09080e]/75 pointer-events-none"
-                style={{ height: `${slamCdPct}%` }}
-              />
-            )}
-            {(slamCharging || slamStage2Active) && (
-              <span
-                className="absolute inset-x-0 bottom-0 pointer-events-none"
-                style={{
-                  height: `${slamStage2Active ? 100 : slamPct}%`,
-                  backgroundColor:
-                    slamStage2Ready || slamStage2Active
-                      ? 'rgba(255, 106, 0, 0.45)'
-                      : 'rgba(255, 184, 46, 0.35)',
-                }}
-              />
-            )}
-            <span className="relative z-10 flex items-center justify-center">
-              {slamOnCd ? (
-                <span className="font-pixel tabular-nums text-[10px] text-[#ffd93b]">
-                  {hud.cooldowns.slam.toFixed(1)}
-                </span>
-              ) : (
-                <MeteorIcon className="w-4 h-4" />
-              )}
-            </span>
-            {!slamOnCd && (
-              <span
-                className="relative z-10 font-pixel text-[7px] leading-none mt-0.5"
-                style={{
-                  color: slamStage2Ready || slamStage2Active ? '#fff3b0' : '#ffd93b',
-                }}
-              >
-                {slamStage2Ready || slamStage2Active
-                  ? 'STG 2'
-                  : slamCharging
-                    ? `${slamPct}%`
-                    : 'SLAM'}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* Upper-Left: Smoke Slash (Tap or Hold + Drag to Aim 360°) */}
-        <div
-          className={`absolute top-8 left-5 w-12 h-12 flex items-center justify-center ${
-            slashDrag.active ? 'z-30' : 'z-10'
-          }`}
-        >
-          {slashDrag.active && !slashOnCd && (
-            <AimRingOverlay
-              drag={slashDrag}
-              sizePx={100}
-              ringClass="bg-[#211538]/50 border-[#c084fc] shadow-[0_0_12px_rgba(192,132,252,0.55)]"
-              knobClass="bg-[#c084fc] border-[#fff3b0]"
-            />
-          )}
-
-          <button
-            ref={slashBtnRef}
-            type="button"
-            tabIndex={-1}
-            data-testid="touch-slash-btn"
-            onPointerDown={handleSlashDown}
-            onPointerMove={handleSlashMove}
-            onPointerUp={handleSlashUp}
-            onPointerCancel={handleSlashCancel}
-            onLostPointerCapture={() => finishSlashDrag(false)}
-            aria-label="Smoke Slash (Tap or Hold and Drag to Aim)"
-            className={`relative w-12 h-12 rounded-full overflow-hidden touch-none select-none flex flex-col items-center justify-center border-2 pixel-box cursor-pointer ${
-              slashDrag.active && !slashOnCd
-                ? 'bg-[#2a1c47] border-[#c084fc] text-[#fff8d6]'
-                : slashOnCd
-                  ? 'bg-[#171224]/85 border-[#32274d] text-[#8d82a8]'
-                  : 'bg-[#1e1730]/90 border-[#ffd93b]/80 text-[#faf4e1]'
-            }`}
-          >
-            {slashOnCd && (
-              <span
-                className="absolute inset-x-0 bottom-0 bg-[#09080e]/75 pointer-events-none"
-                style={{ height: `${slashCdPct}%` }}
-              />
-            )}
-            <span className="relative z-10 flex items-center justify-center">
-              {slashOnCd ? (
-                <span className="font-pixel tabular-nums text-[10px] text-[#ffd93b]">
-                  {hud.cooldowns.slash.toFixed(1)}
-                </span>
-              ) : (
-                <SlashIcon className="w-4 h-4" />
-              )}
-            </span>
-            {!slashOnCd && (
-              <span className="relative z-10 font-pixel text-[7px] leading-none mt-0.5 text-[#ffd93b]">
-                {slashDrag.active ? 'AIM' : 'SLASH'}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* Bottom-Left: Comet Dash (Tap or Hold + Drag to Aim 360°) */}
-        <div
-          className={`absolute bottom-1 left-0 w-12 h-12 flex items-center justify-center ${
-            dashDrag.active ? 'z-30' : 'z-10'
-          }`}
-        >
-          {dashDrag.active && !dashOnCd && (
-            <AimRingOverlay
-              drag={dashDrag}
-              sizePx={100}
-              ringClass="bg-[#34161e]/50 border-[#ff7a59] shadow-[0_0_12px_rgba(255,122,89,0.55)]"
-              knobClass="bg-[#ffd93b] border-[#ff6b6b]"
-            />
-          )}
-
-          <button
-            ref={dashBtnRef}
-            type="button"
-            tabIndex={-1}
-            data-testid="touch-dash-btn"
-            onPointerDown={handleDashDown}
-            onPointerMove={handleDashMove}
-            onPointerUp={handleDashUp}
-            onPointerCancel={handleDashCancel}
-            onLostPointerCapture={() => finishDashDrag(false)}
-            aria-label="Comet Dash (Tap or Hold and Drag to Aim)"
-            className={`relative w-12 h-12 rounded-full overflow-hidden touch-none select-none flex flex-col items-center justify-center border-2 pixel-box cursor-pointer ${
-              wingComboPrompt || wingDashActive
-                ? 'bg-[#3c1d10] border-[#ff6a00] text-[#fff8d6] animate-pulse shadow-[0_0_14px_rgba(255,106,0,0.85)]'
-                : dashDrag.active && !dashOnCd
-                  ? 'bg-[#361b26] border-[#ff7a59] text-[#fff8d6]'
-                  : dashOnCd
-                    ? 'bg-[#171224]/85 border-[#32274d] text-[#8d82a8]'
-                    : 'bg-[#1e1730]/90 border-[#ffd93b]/80 text-[#faf4e1]'
-            }`}
-          >
-            {dashOnCd && (
-              <span
-                className="absolute inset-x-0 bottom-0 bg-[#09080e]/75 pointer-events-none"
-                style={{ height: `${dashCdPct}%` }}
-              />
-            )}
-            <span className="relative z-10 flex items-center justify-center">
-              {dashOnCd ? (
-                <span className="font-pixel tabular-nums text-[10px] text-[#ffd93b]">
-                  {hud.cooldowns.dash.toFixed(1)}
-                </span>
-              ) : (
-                <CometIcon className="w-4 h-4" />
-              )}
-            </span>
-            {!dashOnCd && (
-              <span
-                className="relative z-10 font-pixel text-[7px] leading-none mt-0.5"
-                style={{ color: wingComboPrompt || wingDashActive ? '#fff3b0' : '#ffd93b' }}
-              >
-                {wingComboPrompt ? 'WING!' : wingDashActive ? 'STG 2' : dashDrag.active ? 'AIM' : 'DASH'}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* Primary Bottom-Right: Tap/Flick = Ferocious Bite, Hold + Drag = Aim Black Flame Breath! */}
-        <div
-          className={`absolute bottom-0 right-0 w-[72px] h-[72px] flex items-center justify-center ${
-            breathDrag.active || breathCharging ? 'z-30' : 'z-10'
-          }`}
-        >
-          {(breathDrag.active || breathCharging) && !breathOnCd && (
-            <AimRingOverlay
-              drag={breathDrag}
-              sizePx={116}
-              ringClass={
-                breathFull
-                  ? 'bg-[#2c1d4a]/52 border-[#ffd93b] shadow-[0_0_16px_rgba(255,217,59,0.65)]'
-                  : 'bg-[#201438]/48 border-[#a855f7]/85'
-              }
-              knobClass={
-                breathFull
-                  ? 'bg-[#fff3b0] border-[#a855f7]'
-                  : 'bg-[#c084fc] border-[#09080e]'
-              }
-            />
-          )}
-
-          <button
-            ref={breathBtnRef}
-            type="button"
-            tabIndex={-1}
-            data-testid="touch-breath-btn"
-            onPointerDown={handleBreathDown}
-            onPointerMove={handleBreathMove}
-            onPointerUp={handleBreathUp}
-            onPointerCancel={handleBreathUp}
-            onLostPointerCapture={resetBreathHold}
-            aria-label="Tap Bite or Hold and Drag to Aim Black Flame Breath"
-            className={`relative w-[72px] h-[72px] rounded-full overflow-hidden touch-none select-none flex flex-col items-center justify-center border-2 pixel-box cursor-pointer ${
-              breathFull || breathFiring
-                ? 'bg-[#2e2048] border-[#ffd93b] text-[#fff8d6] animate-pulse shadow-[0_0_14px_rgba(255,217,59,0.8)]'
-                : breathCharging
-                  ? 'bg-[#261a40] border-[#a855f7] text-[#faf4e1]'
-                  : breathOnCd
-                    ? 'bg-[#171224]/85 border-[#32274d] text-[#8d82a8]'
-                    : 'bg-[#221938]/92 border-[#c084fc] text-[#faf4e1]'
-            }`}
-          >
-            {breathOnCd && (
-              <span
-                className="absolute inset-x-0 bottom-0 bg-[#09080e]/75 pointer-events-none"
-                style={{ height: `${breathCdPct}%` }}
-              />
-            )}
-            {(breathCharging || breathFiring) && (
-              <span
-                className="absolute inset-x-0 bottom-0 pointer-events-none"
-                style={{
-                  height: `${breathFiring ? 100 : breathPct}%`,
-                  backgroundColor:
-                    breathFull || breathFiring
-                      ? 'rgba(255, 217, 59, 0.35)'
-                      : 'rgba(168, 85, 247, 0.38)',
-                }}
-              />
-            )}
-            <span className="relative z-10 flex items-center justify-center">
-              {breathOnCd ? (
-                <span className="font-pixel tabular-nums text-xs text-[#ffd93b]">
-                  {hud.cooldowns.breath.toFixed(1)}
-                </span>
-              ) : (
-                <BlackFlameIcon className="w-5 h-5" />
-              )}
-            </span>
-            <span
-              className="relative z-10 font-pixel text-[8px] leading-none mt-0.5"
-              style={{ color: breathFull || breathFiring ? '#fff3b0' : '#ffd93b' }}
+        if (!def) {
+          return (
+            <button
+              key={slot}
+              type="button"
+              tabIndex={-1}
+              data-testid={`touch-slot-${slot}`}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onOpenSkillTree();
+              }}
+              style={{
+                left: `${pos.xPct}%`,
+                top: `${pos.yPct}%`,
+                width: btnSize,
+                height: btnSize,
+                opacity: layout.opacity * 0.6,
+                transform: `translate(-50%, -50%) scale(${layout.scale})`,
+              }}
+              aria-label={`Touch Slot ${slot + 1} Empty`}
+              className="absolute pointer-events-auto rounded-full bg-[#120e1c]/75 border-2 border-[#2b2242] flex flex-col items-center justify-center text-[#6d628a] cursor-pointer"
             >
-              {breathFiring
+              <LockIcon className="w-4 h-4 text-[#6d628a]" />
+              <span className="font-pixel text-[6px] mt-0.5">S{slot + 1}</span>
+            </button>
+          );
+        }
+
+        const isHoldSkill = def.id === 'bite' || def.id === 'meteor_slam';
+        const isBite = def.id === 'bite';
+        const isSlam = def.id === 'meteor_slam';
+        const isDash = def.id === 'comet_dash';
+
+        const breathCharging = isBite && unlocked.breath && hud.breathCharging;
+        const breathFiring = isBite && unlocked.breath && hud.breathFiring;
+        const breathFull = breathCharging && hud.breathCharge >= 0.95;
+        const slamCharging = isSlam && hud.slamCharging;
+        const slamStage2Ready = slamCharging && hud.slamCharge >= 0.95;
+        const slamStage2Active =
+          isSlam && hud.slamStage === 2 && (hud.action === 'leap_up' || hud.action === 'leap_slam');
+        const wingComboPrompt = isDash && hud.wingComboReady;
+        const wingDashActive = isDash && (hud.action === 'wing_dash' || hud.action === 'wing_skid');
+        const charging = breathCharging || slamCharging;
+        const firing = breathFiring || slamStage2Active || wingDashActive;
+        const chargePct = isBite
+          ? Math.round(Math.min(1, Math.max(0, hud.breathCharge)) * 100)
+          : isSlam
+            ? Math.round(Math.min(1, Math.max(0, hud.slamCharge)) * 100)
+            : 0;
+
+        const baseRemaining = hud.cooldowns[def.cooldownKey];
+        const holdRemaining =
+          isBite && unlocked.breath && def.holdCooldownKey ? hud.cooldowns[def.holdCooldownKey] : 0;
+        const showingHoldCd = isBite && holdRemaining > baseRemaining;
+        const remaining = showingHoldCd ? holdRemaining : baseRemaining;
+        const maxCd = showingHoldCd && def.holdCooldownKey
+          ? hud.maxCooldowns[def.holdCooldownKey]
+          : isSlam && hud.slamStage === 2
+            ? Math.max(hud.maxCooldowns.slam, BEAST_SLAM_STAGE2_COOLDOWN)
+            : isDash && hud.dashStage === 2
+              ? Math.max(hud.maxCooldowns.dash, BEAST_WING_DASH_COOLDOWN)
+              : hud.maxCooldowns[def.cooldownKey];
+        const onCd = !charging && !firing && !wingComboPrompt && remaining > 0.04;
+        const cdPct = onCd ? Math.min(100, (remaining / Math.max(0.1, maxCd)) * 100) : 0;
+
+        const canShowAimRing =
+          drag.active &&
+          !onCd &&
+          (isBite ? unlocked.breath : true);
+
+        const onDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (slotPointerIds.current[slot] !== null) return;
+          slotPointerIds.current[slot] = e.pointerId;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          slotAimRefs.current[slot] = { axisX: 0, axisY: 0 };
+          setSlotDrag(slot, { ...EMPTY_AIM, active: true });
+          if (isHoldSkill) {
+            onSlotAim(slot, 0, 0);
+            onSlotHold(slot, true);
+          }
+        };
+
+        const onMoveBtn = (e: ReactPointerEvent<HTMLButtonElement>) => {
+          if (e.pointerId !== slotPointerIds.current[slot]) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const next = computeDragAim(
+            slotBtnRefs.current[slot],
+            e.clientX,
+            e.clientY,
+            SKILL_AIM_MAX_RADIUS,
+          );
+          slotAimRefs.current[slot] = { axisX: next.axisX, axisY: next.axisY };
+          setSlotDrag(slot, next);
+          if (isHoldSkill && (!isBite || unlocked.breath)) {
+            onSlotAim(slot, next.axisX, next.axisY);
+          }
+        };
+
+        const finishBtn = (fire: boolean) => {
+          if (slotPointerIds.current[slot] === null) return;
+          slotPointerIds.current[slot] = null;
+          const { axisX, axisY } = slotAimRefs.current[slot];
+          slotAimRefs.current[slot] = { axisX: 0, axisY: 0 };
+          setSlotDrag(slot, EMPTY_AIM);
+          if (isHoldSkill) {
+            onSlotHold(slot, false);
+          } else if (fire) {
+            onTriggerAimedSlot(slot, axisX, axisY);
+          }
+        };
+
+        const onUp = (e: ReactPointerEvent<HTMLButtonElement>) => {
+          if (e.pointerId !== slotPointerIds.current[slot]) return;
+          e.preventDefault();
+          e.stopPropagation();
+          finishBtn(true);
+        };
+
+        const onCancel = (e: ReactPointerEvent<HTMLButtonElement>) => {
+          if (e.pointerId !== slotPointerIds.current[slot]) return;
+          e.preventDefault();
+          e.stopPropagation();
+          finishBtn(false);
+        };
+
+        const iconKind: SkillIconKind =
+          isBite && (breathCharging || breathFiring) ? 'flame' : def.icon;
+
+        const label = isSlam
+          ? slamStage2Ready || slamStage2Active
+            ? 'STG 2'
+            : slamCharging
+              ? `${chargePct}%`
+              : 'SLAM'
+          : isDash
+            ? wingComboPrompt
+              ? 'WING!'
+              : wingDashActive
+                ? 'STG 2'
+                : drag.active
+                  ? 'AIM'
+                  : 'DASH'
+            : isBite
+              ? breathFiring
                 ? 'FIRE!'
                 : breathFull
                   ? 'MAX!'
                   : breathCharging
-                    ? `${breathPct}%`
-                    : 'BITE/HOLD'}
-            </span>
-          </button>
-        </div>
-      </div>
+                    ? `${chargePct}%`
+                    : unlocked.breath
+                      ? 'HOLD'
+                      : 'BITE'
+              : drag.active
+                ? 'AIM'
+                : def.shortLabel;
+
+        return (
+          <div
+            key={slot}
+            style={{
+              left: `${pos.xPct}%`,
+              top: `${pos.yPct}%`,
+              width: btnSize,
+              height: btnSize,
+              opacity: layout.opacity,
+              transform: `translate(-50%, -50%) scale(${layout.scale})`,
+            }}
+            className={`absolute pointer-events-auto flex items-center justify-center ${
+              drag.active || charging ? 'z-30' : 'z-10'
+            }`}
+          >
+            {canShowAimRing && (
+              <AimRingOverlay
+                drag={drag}
+                sizePx={btnSize + 46}
+                ringClass={
+                  slamStage2Ready
+                    ? 'bg-[#3c1b0c]/48 border-[#ff6a00]'
+                    : breathFull
+                      ? 'bg-[#2c1d4a]/52 border-[#ffd93b]'
+                      : 'bg-[#1a1329]/48 border-[#c084fc]/85'
+                }
+                knobClass={
+                  slamStage2Ready
+                    ? 'bg-[#ff6a00] border-[#fff3b0]'
+                    : 'bg-[#ffd93b] border-[#09080e]'
+                }
+              />
+            )}
+
+            <button
+              ref={(el) => {
+                slotBtnRefs.current[slot] = el;
+              }}
+              type="button"
+              tabIndex={-1}
+              data-testid={`touch-slot-${slot}`}
+              onPointerDown={onDown}
+              onPointerMove={onMoveBtn}
+              onPointerUp={onUp}
+              onPointerCancel={onCancel}
+              onLostPointerCapture={() => finishBtn(false)}
+              aria-label={`${def.name} (Touch Slot ${slot + 1})`}
+              style={{ width: btnSize, height: btnSize }}
+              className={`relative rounded-full overflow-hidden touch-none select-none flex flex-col items-center justify-center border-2 pixel-box cursor-pointer ${
+                slamStage2Ready || slamStage2Active || wingComboPrompt || wingDashActive
+                  ? 'bg-[#3c1d10] border-[#ff6a00] text-[#fff8d6] animate-pulse shadow-[0_0_14px_rgba(255,106,0,0.85)]'
+                  : breathFull || breathFiring
+                    ? 'bg-[#2e2048] border-[#ffd93b] text-[#fff8d6] animate-pulse shadow-[0_0_14px_rgba(255,217,59,0.8)]'
+                    : charging
+                      ? 'bg-[#261a40] border-[#a855f7] text-[#faf4e1]'
+                      : onCd
+                        ? 'bg-[#171224]/85 border-[#32274d] text-[#8d82a8]'
+                        : 'bg-[#211a34]/92 border-[#ffd93b]/85 text-[#faf4e1]'
+              }`}
+            >
+              {onCd && (
+                <span
+                  className="absolute inset-x-0 bottom-0 bg-[#09080e]/75 pointer-events-none"
+                  style={{ height: `${cdPct}%` }}
+                />
+              )}
+              {(charging || firing) && (
+                <span
+                  className="absolute inset-x-0 bottom-0 pointer-events-none"
+                  style={{
+                    height: `${firing ? 100 : chargePct}%`,
+                    backgroundColor:
+                      slamStage2Ready || slamStage2Active
+                        ? 'rgba(255, 106, 0, 0.45)'
+                        : 'rgba(168, 85, 247, 0.38)',
+                  }}
+                />
+              )}
+              <span className="relative z-10 flex items-center justify-center">
+                {onCd ? (
+                  <span className="font-pixel tabular-nums text-[10px] text-[#ffd93b]">
+                    {remaining.toFixed(1)}
+                  </span>
+                ) : (
+                  <SkillGlyph kind={iconKind} className={slot === 0 ? 'w-5 h-5' : 'w-4 h-4'} />
+                )}
+              </span>
+              {!onCd && (
+                <span
+                  className="relative z-10 font-pixel text-[7px] leading-none mt-0.5"
+                  style={{
+                    color:
+                      slamStage2Ready || slamStage2Active || wingComboPrompt || breathFull || breathFiring
+                        ? '#fff3b0'
+                        : '#ffd93b',
+                  }}
+                >
+                  {label}
+                </span>
+              )}
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 }

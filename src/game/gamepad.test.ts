@@ -2,11 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyRadialDeadzone,
+  detectPressedXboxButton,
   GamepadButtonLike,
   GamepadLike,
   pickActiveGamepad,
+  pollConfiguredSlots,
   XboxGamepadController,
 } from './gamepad';
+import {
+  getDefaultInputConfig,
+  loadInputConfig,
+  rebindPcSlot,
+  rebindXboxSlot,
+  saveInputConfig,
+} from './inputConfig';
+import { createEmptyInput, createInitialBeastState, stepBeastSimulation } from './rules';
+import { assignSkillToSlot, createInitialLoadout } from './skillRegistry';
+import { computeBeastModifiers, createInitialAllocatedNodes } from './skillTree';
+import { SlotInputRouter } from './slotInputRouter';
 
 function makeButtons(overrides: Record<number, Partial<GamepadButtonLike>> = {}): GamepadButtonLike[] {
   const arr: GamepadButtonLike[] = Array.from({ length: 16 }, () => ({
@@ -179,4 +192,92 @@ test('XboxGamepadController guards active high-priority rumble against weaker fo
   // Another equal/higher priority rumble or after expiry should play
   assert.equal(ctrl.triggerRumble('step_walk', 1400, pad), true);
   assert.deepEqual(calls, [360, 55]);
+});
+
+test('inputConfig supports conflict-swap rebinding, persistence, and reset defaults', () => {
+  const def = getDefaultInputConfig();
+  assert.equal(def.pc.slots[0].primary, 'MouseLeft');
+  assert.equal(def.pc.slots[1].primary, 'KeyE');
+
+  // Rebinding Slot 1 primary to MouseLeft must cleanly swap MouseLeft <-> KeyE
+  const swappedPc = rebindPcSlot(def, 1, 'primary', 'MouseLeft');
+  assert.equal(swappedPc.pc.slots[1].primary, 'MouseLeft');
+  assert.equal(swappedPc.pc.slots[0].primary, 'KeyE');
+
+  // Xbox conflict-swap: bind Slot 1 primary to LT (taken by Slot 4 primary)
+  const swappedXbox = rebindXboxSlot(swappedPc, 1, 'primary', 'LT');
+  assert.equal(swappedXbox.xbox.slots[1].primary, 'LT');
+  assert.equal(swappedXbox.xbox.slots[4].primary, 'Y');
+
+  // Persistence round-trip using an in-memory Storage mock
+  const mem = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      mem.set(k, v);
+    },
+  };
+  saveInputConfig(swappedXbox, mockStorage);
+  const loaded = loadInputConfig(mockStorage);
+  assert.equal(loaded.pc.slots[1].primary, 'MouseLeft');
+  assert.equal(loaded.xbox.slots[1].primary, 'LT');
+  assert.equal(loaded.xbox.slots[4].primary, 'Y');
+});
+
+test('custom Xbox button remapping drives SlotInputRouter Stage 2 Hold and Wing Skim combo', () => {
+  const ctrl = new XboxGamepadController();
+  const cfg = getDefaultInputConfig();
+
+  // Map Meteor Slam to Slot 1 (Y) and Comet Dash to Slot 4 (LT)
+  let loadout = createInitialLoadout();
+  loadout = assignSkillToSlot(loadout, 'meteor_slam', 1);
+  loadout = assignSkillToSlot(loadout, 'comet_dash', 4);
+
+  const alloc = createInitialAllocatedNodes();
+  alloc.add('unlock_slam');
+  alloc.add('unlock_slam_stage2');
+  alloc.add('unlock_dash');
+  alloc.add('unlock_wing_combo');
+  const mods = computeBeastModifiers(alloc);
+
+  const router = new SlotInputRouter();
+  const state = createInitialBeastState();
+  const input = createEmptyInput();
+
+  // Verify live button detection picks analog trigger LT (> 0.5)
+  const detected = detectPressedXboxButton([makePad({ buttons: { 6: { value: 0.85, pressed: false } } })]);
+  assert.equal(detected, 'LT');
+
+  // Press Y (Slot 1 -> Meteor Slam) and hold past 0.25s
+  const f1 = ctrl.poll([makePad({ buttons: { 3: { pressed: true } } })]);
+  const s1 = pollConfiguredSlots(f1, cfg.xbox);
+  assert.equal(s1.slots[1].justPressed, true);
+  router.onSlotDown(1, state, input, mods, loadout);
+
+  for (let i = 0; i < 16; i++) {
+    const fh = ctrl.poll([makePad({ buttons: { 3: { pressed: true } } })]);
+    assert.equal(pollConfiguredSlots(fh, cfg.xbox).slots[1].pressed, true);
+    router.step(0.02, input, mods, loadout);
+    stepBeastSimulation(state, input, 0.02, undefined, mods);
+  }
+  assert.equal(state.action, 'leap_charge');
+
+  // Pull LT (Slot 4 -> Comet Dash) while holding Y -> triggers Blazing Shadow-Wing Skim!
+  const fCombo = ctrl.poll([
+    makePad({ buttons: { 3: { pressed: true }, 6: { value: 0.9, pressed: false } } }),
+  ]);
+  const sCombo = pollConfiguredSlots(fCombo, cfg.xbox);
+  assert.equal(sCombo.slots[4].justPressed, true);
+  const res = router.onSlotDown(4, state, input, mods, loadout);
+  assert.equal(res.triggeredCombo, true);
+  stepBeastSimulation(state, input, 0.02, undefined, mods);
+  assert.equal(state.action, 'wing_dash');
+  assert.equal(state.cooldowns.slam, 0);
+
+  // Release Y -> must NOT fire accidental Meteor Slam!
+  const fRel = ctrl.poll([makePad({ buttons: { 6: { value: 0.9, pressed: false } } })]);
+  assert.equal(pollConfiguredSlots(fRel, cfg.xbox).slots[1].justReleased, true);
+  router.onSlotUp(1, input, loadout);
+  stepBeastSimulation(state, input, 0.02, undefined, mods);
+  assert.equal(state.action, 'wing_dash');
 });
