@@ -13,6 +13,7 @@ import {
   circleIntersectsCollider,
   circleOverlap,
   clampWorldPos,
+  computeTppPitchAimDistance,
   createEmptyInput,
   createInitialBeastState,
   createInitialDestructionStats,
@@ -855,4 +856,22 @@ test('screenInputToCameraWorld matches ISO at 45Â° and aligns movement across 0Â
     stepBeastSimulation(state, input, 0.025, undefined, undefined, Math.PI);
   }
   assert.ok(state.z > startZ + 1.5, `Expected W at yaw=PI to move +Z, got delta=${state.z - startZ}`);
+});
+
+test('computeTppPitchAimDistance maps pitch monotonically without horizon snap-back', () => {
+  const maxRange = 37.6;
+  const minRange = 3.8;
+
+  const atHorizon = computeTppPitchAimDistance(0.14, maxRange, minRange);
+  assert.equal(atHorizon, maxRange, 'Looking toward horizon must reach full maxRange');
+
+  const atSteep = computeTppPitchAimDistance(1.12, maxRange, minRange);
+  assert.equal(atSteep, minRange, 'Looking steeply down must clamp to minRange');
+
+  let prev = Infinity;
+  for (const pitch of [0.16, 0.3, 0.45, 0.6, 0.78, 0.92, 1.05]) {
+    const d = computeTppPitchAimDistance(pitch, maxRange, minRange);
+    assert.ok(d <= prev + 1e-6, `Expected distance to decrease monotonically at pitch=${pitch}`);
+    prev = d;
+  }
 });

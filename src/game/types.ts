@@ -102,6 +102,7 @@ export interface HudSnapshot {
   equippedLoadout: EquippedLoadout;
   cameraMode: CameraMode;
   pointerLocked: boolean;
+  cataclysmCinematic: number;
 }
 
 export interface InputState {

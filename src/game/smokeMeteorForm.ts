@@ -15,7 +15,9 @@ import {
   TargetReticleUniforms,
 } from './shaders';
 import {
+  BEAST_LEAP_HEIGHT,
   BEAST_LEAP_SLAM_DURATION,
+  BEAST_LEAP_STAGE2_HEIGHT,
   BeastState,
   METEOR_ASCENT_END,
   METEOR_MELT_END,
@@ -34,6 +36,13 @@ const IMPACT_ROLL_CLOUD_COUNT = 20;
 const IMPACT_BILLOW_TOTAL = IMPACT_WAVE_PLUME_COUNT + IMPACT_ROLL_CLOUD_COUNT;
 const IMPACT_HEAT_GROUPS = 4;
 const AFTERSHOCK_PLUME_COUNT = 32;
+const ARC_BEAD_COUNT = 18;
+
+const _arcMat4 = new THREE.Matrix4();
+const _arcPos = new THREE.Vector3();
+const _arcQuat = new THREE.Quaternion();
+const _arcScale = new THREE.Vector3();
+const _arcEuler = new THREE.Euler();
 
 const _vA = new THREE.Vector3();
 const _vB = new THREE.Vector3();
@@ -680,6 +689,10 @@ export class SmokeMeteorForm {
   // 1b. Dynamic Ground Target Reticle (active ONLY during Hold SPACE Meteor Charge)
   private readonly reticleMesh: THREE.Mesh;
   private readonly reticleUniforms: TargetReticleUniforms;
+  private readonly arcBeadsMesh: THREE.InstancedMesh;
+  private readonly arcBeadsMat: THREE.MeshBasicMaterial;
+  private readonly targetSpireMesh: THREE.Mesh;
+  private readonly targetSpireMat: THREE.MeshBasicMaterial;
 
   // 2. Blazing animated golden predator eyes (#fff9d1 / #ffd93b / #ff7a0f) + dynamic dual eye trails
   private readonly eyesGroup = new THREE.Group();
@@ -840,6 +853,41 @@ export class SmokeMeteorForm {
     this.reticleMesh.frustumCulled = false;
     this.reticleMesh.visible = false;
     this.smokeMeteorGroup.add(this.reticleMesh);
+
+    // 3D parabolic jump-arc beads & vertical landing spire beacon (active ONLY while charging Meteor Slam)
+    const arcBeadGeo = new THREE.OctahedronGeometry(0.24, 0);
+    this.ownedGeometries.push(arcBeadGeo);
+    this.arcBeadsMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color().setRGB(1.8, 1.45, 0.45),
+      transparent: true,
+      opacity: 0.92,
+      toneMapped: false,
+      depthWrite: false,
+    });
+    this.ownedMaterials.push(this.arcBeadsMat);
+    this.arcBeadsMesh = new THREE.InstancedMesh(arcBeadGeo, this.arcBeadsMat, ARC_BEAD_COUNT);
+    this.arcBeadsMesh.frustumCulled = false;
+    this.arcBeadsMesh.visible = false;
+    this.arcBeadsMesh.renderOrder = 7;
+    this.smokeMeteorGroup.add(this.arcBeadsMesh);
+
+    const spireGeo = new THREE.CylinderGeometry(0.08, 0.34, 4.4, 8, 1, true);
+    spireGeo.translate(0, 2.2, 0);
+    this.ownedGeometries.push(spireGeo);
+    this.targetSpireMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color().setRGB(1.7, 1.25, 0.35),
+      transparent: true,
+      opacity: 0.48,
+      toneMapped: false,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.ownedMaterials.push(this.targetSpireMat);
+    this.targetSpireMesh = new THREE.Mesh(spireGeo, this.targetSpireMat);
+    this.targetSpireMesh.frustumCulled = false;
+    this.targetSpireMesh.visible = false;
+    this.targetSpireMesh.renderOrder = 6;
+    this.smokeMeteorGroup.add(this.targetSpireMesh);
 
     // 7 overlapping smooth curved smoke-tongue plumes sculpting the exact silhouette of
     // Ref Image 2 (feathered swept-back rocket) AND Ref Image 1 (wide flared beast-head crest)!
@@ -1742,7 +1790,13 @@ export class SmokeMeteorForm {
     }
   }
 
-  public update(state: BeastState, elapsed: number, dt: number, slamRadiusMult = 1.0): void {
+  public update(
+    state: BeastState,
+    elapsed: number,
+    dt: number,
+    slamRadiusMult = 1.0,
+    previewPeakY = BEAST_LEAP_STAGE2_HEIGHT,
+  ): void {
     this.coreSmoke.uniforms.uTime.value = elapsed;
     this.stage2InnerFireUniforms.uTime.value = elapsed;
     this.reticleUniforms.uTime.value = elapsed;
@@ -1786,8 +1840,56 @@ export class SmokeMeteorForm {
       this.reticleMesh.scale.set(rad, 1, rad);
       this.reticleUniforms.uCharge.value = c;
       this.reticleUniforms.uReady.value = ready;
+
+      // Update flowing 3D parabolic jump-arc beads (zero allocation!)
+      if (ready > 0.5) {
+        this.arcBeadsMat.color.setRGB(2.15, 1.45, 0.35);
+        this.targetSpireMat.color.setRGB(2.1, 1.15, 0.28);
+      } else {
+        this.arcBeadsMat.color.setRGB(
+          THREE.MathUtils.lerp(1.25, 1.85, c),
+          THREE.MathUtils.lerp(0.82, 1.5, c),
+          THREE.MathUtils.lerp(1.75, 0.45, c),
+        );
+        this.targetSpireMat.color.setRGB(
+          THREE.MathUtils.lerp(1.15, 1.75, c),
+          THREE.MathUtils.lerp(0.72, 1.32, c),
+          THREE.MathUtils.lerp(1.65, 0.38, c),
+        );
+      }
+
+      this.arcBeadsMesh.visible = true;
+      const startY = 1.9;
+      const arcPeakY = THREE.MathUtils.lerp(BEAST_LEAP_HEIGHT * 0.45, previewPeakY * 0.52, c);
+      const flowOffset = (elapsed * 3.8) % 1;
+      for (let i = 0; i < ARC_BEAD_COUNT; i++) {
+        const t = (i + flowOffset) / ARC_BEAD_COUNT;
+        const px = THREE.MathUtils.lerp(state.x, state.leapTargetX, t);
+        const pz = THREE.MathUtils.lerp(state.z, state.leapTargetZ, t);
+        const py = THREE.MathUtils.lerp(startY, 0.14, t) + 4 * t * (1 - t) * arcPeakY;
+        const s = (0.72 + Math.sin(t * Math.PI) * 0.55) * (ready > 0.5 ? 1.18 : 1.0);
+        _arcPos.set(px, py, pz);
+        _arcEuler.set(elapsed * 4 + i * 0.5, elapsed * 3.2 + i * 0.35, 0);
+        _arcQuat.setFromEuler(_arcEuler);
+        _arcScale.setScalar(s);
+        _arcMat4.compose(_arcPos, _arcQuat, _arcScale);
+        this.arcBeadsMesh.setMatrixAt(i, _arcMat4);
+      }
+      this.arcBeadsMesh.instanceMatrix.needsUpdate = true;
+
+      this.targetSpireMesh.visible = true;
+      this.targetSpireMesh.position.set(state.leapTargetX, 0.04, state.leapTargetZ);
+      this.targetSpireMesh.rotation.y = elapsed * 2.4;
+      this.targetSpireMesh.scale.set(
+        (0.85 + c * 0.55) * pulse,
+        (0.7 + c * 0.85) * pulse,
+        (0.85 + c * 0.55) * pulse,
+      );
+      this.targetSpireMat.opacity = 0.34 + c * 0.34;
     } else {
       this.reticleMesh.visible = false;
+      this.arcBeadsMesh.visible = false;
+      this.targetSpireMesh.visible = false;
     }
 
     // -------------------------------------------------------------------------
@@ -2522,6 +2624,8 @@ export class SmokeMeteorForm {
     this.eyeTrailFadeAge = 0;
 
     this.reticleMesh.visible = false;
+    this.arcBeadsMesh.visible = false;
+    this.targetSpireMesh.visible = false;
     this.coreGroup.visible = false;
     this.stage2InnerFireMesh.visible = false;
     this.launchCloudGroup.visible = false;
@@ -2552,6 +2656,8 @@ export class SmokeMeteorForm {
 
     this.smokeMeteorGroup.visible = false;
     this.reticleMesh.visible = false;
+    this.arcBeadsMesh.visible = false;
+    this.targetSpireMesh.visible = false;
     this.coreGroup.visible = false;
     this.stage2InnerFireMesh.visible = false;
     this.primaryRibbon.mesh.visible = false;

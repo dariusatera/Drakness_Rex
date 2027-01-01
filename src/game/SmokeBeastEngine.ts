@@ -45,6 +45,7 @@ import {
 import {
   applyWingStructureHitPunch,
   clampWorldPos,
+  computeTppPitchAimDistance,
   createEmptyInput,
   createInitialBeastState,
   createInitialDestructionStats,
@@ -61,6 +62,7 @@ import {
   computeProgressionFromDestruction,
   createInitialAllocatedNodes,
   getEffectiveSlamAftershockMult,
+  getEffectiveSlamHeightMult,
   getEffectiveSlamRadiusMult,
   SKILL_TREE_NODES,
 } from './skillTree';
@@ -72,6 +74,7 @@ import {
   BEAST_BREATH_MIN_CHARGE,
   BEAST_BREATH_MIN_LENGTH,
   BEAST_COLLISION_RADIUS,
+  BEAST_LEAP_STAGE2_HEIGHT,
   BEAST_SLAM_MAX_AIM_RANGE,
   BEAST_WING_HALF_WIDTH,
   BeastState,
@@ -82,6 +85,7 @@ import {
   INPUT_BUFFER_WINDOW,
   InputDevice,
   InputState,
+  METEOR_ASCENT_END,
   SKILL_COOLDOWNS,
   SkillId,
 } from './types';
@@ -215,8 +219,16 @@ export class SmokeBeastEngine {
   private comboTimer = 0;
 
   private camTargetX = -2.0;
+  private camTargetY = 0;
   private camTargetZ = 1.5;
   private camZoomFactor = 1.0;
+  private cinematicFovOffset = 0;
+  private cinematicPitchOffset = 0;
+  private cinematicYawOffset = 0;
+  private cinematicYawSign = 1;
+  private cinematicBloomBoost = 0;
+  private cataclysmCinematic = 0;
+  private cataclysmImpactHoldTimer = 0;
   private cameraMode: CameraMode = 'iso';
   private pointerLocked = false;
   private tppYaw = Math.PI * 0.25;
@@ -347,9 +359,9 @@ export class SmokeBeastEngine {
       ISO_FRUSTUM_HEIGHT / 2,
       -ISO_FRUSTUM_HEIGHT / 2,
       1,
-      200,
+      260,
     );
-    this.tppCamera = new THREE.PerspectiveCamera(52, aspect, 0.4, 260);
+    this.tppCamera = new THREE.PerspectiveCamera(52, aspect, 0.4, 340);
     this.activeCamera = this.isoCamera;
 
     // 4. Selective HDR Bloom Post-Processing Pipeline (HalfFloatType + NearestFilter pixel-art safe)
@@ -1125,9 +1137,39 @@ export class SmokeBeastEngine {
     _ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     _ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     _raycaster.setFromCamera(_ndc, this.activeCamera);
-    if (_raycaster.ray.intersectPlane(_groundPlane, _hitPoint)) {
-      this.cursorWorldX = _hitPoint.x;
-      this.cursorWorldZ = _hitPoint.z;
+    const maxAimDist = BEAST_SLAM_MAX_AIM_RANGE * this.skillModifiers.slamRangeMult;
+    const hit = _raycaster.ray.intersectPlane(_groundPlane, _hitPoint);
+    if (hit) {
+      if (this.cameraMode !== 'tpp') {
+        this.cursorWorldX = _hitPoint.x;
+        this.cursorWorldZ = _hitPoint.z;
+        this.hasCursorWorld = true;
+        return true;
+      }
+      const distFromBeast = Math.hypot(
+        _hitPoint.x - this.beastState.x,
+        _hitPoint.z - this.beastState.z,
+      );
+      if (distFromBeast <= maxAimDist * 1.4) {
+        this.cursorWorldX = _hitPoint.x;
+        this.cursorWorldZ = _hitPoint.z;
+        this.hasCursorWorld = true;
+        return true;
+      }
+    }
+    if (this.cameraMode === 'tpp') {
+      // Cursor pointing above horizon or wildly far away in TPP: project along ray XZ at maxRange
+      const rx = _raycaster.ray.direction.x;
+      const rz = _raycaster.ray.direction.z;
+      const rLen = Math.hypot(rx, rz);
+      const dirX = rLen > 1e-4 ? rx / rLen : -Math.sin(this.tppYaw);
+      const dirZ = rLen > 1e-4 ? rz / rLen : -Math.cos(this.tppYaw);
+      const clamped = clampWorldPos(
+        this.beastState.x + dirX * maxAimDist,
+        this.beastState.z + dirZ * maxAimDist,
+      );
+      this.cursorWorldX = clamped.x;
+      this.cursorWorldZ = clamped.z;
       this.hasCursorWorld = true;
       return true;
     }
@@ -1135,22 +1177,17 @@ export class SmokeBeastEngine {
   }
 
   private updateTppCrosshairAim(): void {
-    _ndc.set(0, 0.06);
-    _raycaster.setFromCamera(_ndc, this.tppCamera);
-    const hit = _raycaster.ray.intersectPlane(_groundPlane, _hitPoint);
-    if (hit) {
-      const dist = Math.hypot(_hitPoint.x - this.beastState.x, _hitPoint.z - this.beastState.z);
-      if (dist <= 75) {
-        this.cursorWorldX = _hitPoint.x;
-        this.cursorWorldZ = _hitPoint.z;
-        this.hasCursorWorld = true;
-        return;
-      }
-    }
+    // Decoupled from camera raycast & cinematic offsets: raw tppPitch maps smoothly to distance!
     const fwdX = -Math.sin(this.tppYaw);
     const fwdZ = -Math.cos(this.tppYaw);
-    this.cursorWorldX = this.beastState.x + fwdX * 14;
-    this.cursorWorldZ = this.beastState.z + fwdZ * 14;
+    const maxAimDist = BEAST_SLAM_MAX_AIM_RANGE * this.skillModifiers.slamRangeMult;
+    const desiredDist = computeTppPitchAimDistance(this.tppPitch, maxAimDist, 3.8);
+    const clamped = clampWorldPos(
+      this.beastState.x + fwdX * desiredDist,
+      this.beastState.z + fwdZ * desiredDist,
+    );
+    this.cursorWorldX = clamped.x;
+    this.cursorWorldZ = clamped.z;
     this.hasCursorWorld = true;
   }
 
@@ -1268,6 +1305,23 @@ export class SmokeBeastEngine {
       this.tppOrbitDragging = false;
       this.exitPointerLockSafe();
     }
+    if (next === 'title') {
+      this.camTargetY = 0;
+      this.cinematicFovOffset = 0;
+      this.cinematicPitchOffset = 0;
+      this.cinematicYawOffset = 0;
+      this.cinematicYawSign = 1;
+      this.cinematicBloomBoost = 0;
+      this.cataclysmCinematic = 0;
+      this.cataclysmImpactHoldTimer = 0;
+      if (Math.abs(this.tppCamera.fov - 52) > 0.04) {
+        this.tppCamera.fov = 52;
+        this.tppCamera.updateProjectionMatrix();
+      }
+      if (this.bloomPass.enabled) {
+        this.bloomPass.strength = BLOOM_STRENGTHS[this.graphicsSettings.bloom];
+      }
+    }
     // Freeze shadow-map re-renders while paused to eliminate unnecessary 2K/4K depth passes behind modals
     this.renderer.shadowMap.autoUpdate = next !== 'paused';
     if (next !== 'paused' && this.renderer.shadowMap.enabled) {
@@ -1376,8 +1430,23 @@ export class SmokeBeastEngine {
     this.fireLightA.intensity = 0;
     this.fireLightB.intensity = 0;
     this.camZoomFactor = 1.0;
+    this.camTargetY = 0;
+    this.cinematicFovOffset = 0;
+    this.cinematicPitchOffset = 0;
+    this.cinematicYawOffset = 0;
+    this.cinematicYawSign = 1;
+    this.cinematicBloomBoost = 0;
+    this.cataclysmCinematic = 0;
+    this.cataclysmImpactHoldTimer = 0;
     this.isoCamera.zoom = this.isoUserZoom;
     this.isoCamera.updateProjectionMatrix();
+    if (Math.abs(this.tppCamera.fov - 52) > 0.04) {
+      this.tppCamera.fov = 52;
+      this.tppCamera.updateProjectionMatrix();
+    }
+    if (this.bloomPass.enabled) {
+      this.bloomPass.strength = BLOOM_STRENGTHS[this.graphicsSettings.bloom];
+    }
     this.camTargetX = this.beastState.x;
     this.camTargetZ = this.beastState.z;
     this.emitHud();
@@ -1547,12 +1616,23 @@ export class SmokeBeastEngine {
   private applyCameraTransform(shakeX: number, shakeY: number): void {
     if (this.cameraMode === 'tpp') {
       const dist = this.tppDistance * this.camZoomFactor;
-      const pivotY = 2.1 + this.beastState.y * 0.42;
-      const cosP = Math.cos(this.tppPitch);
-      const sinP = Math.sin(this.tppPitch);
-      const camX = this.camTargetX + Math.sin(this.tppYaw) * cosP * dist + shakeX;
+      const pivotY = 2.1 + this.beastState.y * 0.42 + this.camTargetY * 0.35;
+      const effYaw = this.tppYaw + this.cinematicYawOffset;
+      const effPitch = THREE.MathUtils.clamp(
+        this.tppPitch + this.cinematicPitchOffset,
+        0.08,
+        1.32,
+      );
+      const targetFov = 52 + this.cinematicFovOffset;
+      if (Math.abs(this.tppCamera.fov - targetFov) > 0.04) {
+        this.tppCamera.fov = targetFov;
+        this.tppCamera.updateProjectionMatrix();
+      }
+      const cosP = Math.cos(effPitch);
+      const sinP = Math.sin(effPitch);
+      const camX = this.camTargetX + Math.sin(effYaw) * cosP * dist + shakeX;
       const camY = Math.max(1.15, pivotY + sinP * dist + shakeY);
-      const camZ = this.camTargetZ + Math.cos(this.tppYaw) * cosP * dist - shakeX * 0.5;
+      const camZ = this.camTargetZ + Math.cos(effYaw) * cosP * dist - shakeX * 0.5;
       this.tppCamera.position.set(camX, camY, camZ);
       this.tppCamera.lookAt(
         this.camTargetX + shakeX * 0.25,
@@ -1562,10 +1642,14 @@ export class SmokeBeastEngine {
     } else {
       this.isoCamera.position.set(
         this.camTargetX + ISO_CAMERA_DIST + shakeX,
-        ISO_CAMERA_DIST + shakeY,
+        ISO_CAMERA_DIST + this.camTargetY + shakeY,
         this.camTargetZ + ISO_CAMERA_DIST - shakeX * 0.5,
       );
-      this.isoCamera.lookAt(this.camTargetX + shakeX * 0.35, 0, this.camTargetZ - shakeX * 0.25);
+      this.isoCamera.lookAt(
+        this.camTargetX + shakeX * 0.35,
+        this.camTargetY,
+        this.camTargetZ - shakeX * 0.25,
+      );
     }
 
     // Tight camera-following directional shadow frustum with exact light-space texel snapping
@@ -1738,10 +1822,14 @@ export class SmokeBeastEngine {
 
       // Keep cursor / crosshair / Android drag-pad aiming synced for Bite, Black Flame sweep, & Meteor Charge reticle
       const activeYaw = this.getActiveCameraYaw();
-      if (this.cameraMode === 'tpp' && this.pointerLocked) {
+      if (this.cameraMode === 'tpp' && (this.pointerLocked || this.inputDevice === 'xbox')) {
         this.updateTppCrosshairAim();
       }
-      if (this.inputDevice === 'keyboard' && this.hasCursorWorld) {
+      if (
+        (this.inputDevice === 'keyboard' ||
+          (this.inputDevice === 'xbox' && this.cameraMode === 'tpp')) &&
+        this.hasCursorWorld
+      ) {
         this.input.cursorAimX = this.cursorWorldX - this.beastState.x;
         this.input.cursorAimZ = this.cursorWorldZ - this.beastState.z;
         this.input.slamTargetX = this.cursorWorldX;
@@ -1754,7 +1842,7 @@ export class SmokeBeastEngine {
             this.touchSlamAimY,
             activeYaw,
           );
-          const aimDist = 4.0 + dragMag * (BEAST_SLAM_MAX_AIM_RANGE - 4.0);
+          const aimDist = 4.0 + dragMag * (BEAST_SLAM_MAX_AIM_RANGE * mods.slamRangeMult - 4.0);
           this.input.slamTargetX = this.beastState.x + camAim.x * aimDist;
           this.input.slamTargetZ = this.beastState.z + camAim.z * aimDist;
         } else if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.12) {
@@ -1776,10 +1864,25 @@ export class SmokeBeastEngine {
         this.input.slamTargetZ = null;
       }
 
+      // Dramatic mini slow-motion hang beat at the apex of Cataclysmic Aftershock Stage 2 leaps
+      let simDt = dt;
+      if (
+        mods.ksStage2Cataclysm &&
+        this.beastState.action === 'leap_up' &&
+        this.beastState.slamStage === 2 &&
+        this.beastState.actionTimer >= METEOR_ASCENT_END
+      ) {
+        const apexDur = Math.max(0.01, this.beastState.actionDuration - METEOR_ASCENT_END);
+        const u = (this.beastState.actionTimer - METEOR_ASCENT_END) / apexDur;
+        if (u >= 0.48 && u <= 0.96) {
+          simDt = dt * 0.52;
+        }
+      }
+
       const events = stepBeastSimulation(
         this.beastState,
         this.input,
-        dt,
+        simDt,
         this.farm.buildings,
         mods,
         activeYaw,
@@ -1899,6 +2002,7 @@ export class SmokeBeastEngine {
       }
 
       if (events.leapStarted) {
+        this.cinematicYawSign *= -1;
         this.sound.stopSlamCharge();
         this.sound.playLeapStart();
         this.meteorForm.onLeapStart(this.beastState);
@@ -1907,6 +2011,9 @@ export class SmokeBeastEngine {
 
       if (events.slamApexFlare) {
         this.sound.playStage2ApexFlare();
+        if (mods.ksStage2Cataclysm) {
+          this.cinematicBloomBoost = Math.max(this.cinematicBloomBoost, 0.28);
+        }
       }
 
       if (events.slamImpact) {
@@ -1916,6 +2023,11 @@ export class SmokeBeastEngine {
         this.meteorForm.onSlamImpact(x, z, this.beastState, impactRadiusMult);
         if (stage === 2) {
           // Stage 2 Wave 1 — Blazing Core Starburst (full skill tree AoE & Damage!)
+          if (mods.ksStage2Cataclysm) {
+            this.cataclysmImpactHoldTimer = 0.72;
+            this.stompCamVel += 10.5;
+            this.cinematicBloomBoost = Math.max(this.cinematicBloomBoost, 0.42);
+          }
           const slam2Dmg = 5 + mods.slamDamageBonus + mods.globalDamageBonus;
           this.sound.playStage2ImpactWave1();
           this.vfx.spawnMeteorCrater(x, z, 2, impactRadiusMult, mods.burnRadiusMult);
@@ -1970,6 +2082,11 @@ export class SmokeBeastEngine {
       if (events.slamAftershock) {
         // Stage 2 (Hold) Wave 2 — Rolling Aftershock Ring (empowered by Cataclysmic Aftershock keystone!)
         const { x, z } = events.slamAftershock;
+        if (mods.ksStage2Cataclysm) {
+          this.cataclysmImpactHoldTimer = Math.max(this.cataclysmImpactHoldTimer, 0.62);
+          this.stompCamVel += 14.0;
+          this.cinematicBloomBoost = Math.max(this.cinematicBloomBoost, 0.55);
+        }
         const aftershockRadiusMult = getEffectiveSlamAftershockMult(mods);
         const aftershockDmg =
           5 + (mods.ksStage2Cataclysm ? 3 : 0) + mods.slamDamageBonus + mods.globalDamageBonus;
@@ -2217,7 +2334,8 @@ export class SmokeBeastEngine {
     });
     this.beastRig.root.updateMatrixWorld(true);
     const previewSlamRadiusMult = getEffectiveSlamAftershockMult(mods);
-    this.meteorForm.update(this.beastState, this.elapsed, dt, previewSlamRadiusMult);
+    const previewPeakY = BEAST_LEAP_STAGE2_HEIGHT * getEffectiveSlamHeightMult(mods, 2);
+    this.meteorForm.update(this.beastState, this.elapsed, dt, previewSlamRadiusMult, previewPeakY);
     this.wingForm.update(this.beastState, this.elapsed, dt, mods.wingWidthMult);
     const meteorTel = this.meteorForm.getFlightTelemetry(_meteorCorePos, _meteorVelDir);
     const wingTel = this.wingForm.getTelemetry(this.beastState, _wingCorePos, _wingTipL, _wingTipR);
@@ -2434,43 +2552,136 @@ export class SmokeBeastEngine {
       this.emitHud();
     }
 
-    // Smooth damped orthographic camera follow with slight velocity lead + Meteor Charge aim preview
+    // Smooth damped camera follow with velocity lead, stratospheric leap tracking & Cataclysmic cinematics
+    this.cataclysmImpactHoldTimer = Math.max(0, this.cataclysmImpactHoldTimer - dt);
+    const isAirborneMeteor =
+      this.beastState.action === 'leap_up' || this.beastState.action === 'leap_slam';
+    const isStage2Leap = isAirborneMeteor && this.beastState.slamStage === 2;
+    const isCataclysmFlight = mods.ksStage2Cataclysm && isStage2Leap;
+    const isCataclysmAfter =
+      mods.ksStage2Cataclysm &&
+      (this.cataclysmImpactHoldTimer > 0 ||
+        (this.beastState.action === 'leap_recover' &&
+          this.beastState.slamStage === 2 &&
+          this.beastState.actionTimer < 0.42));
+
     let desiredX = this.beastState.x + this.beastState.vx * 0.16;
     let desiredZ = this.beastState.z + this.beastState.vz * 0.16;
+    let desiredTargetY = 0;
     if (this.beastState.action === 'leap_charge') {
-      desiredX = THREE.MathUtils.lerp(this.beastState.x, this.beastState.leapTargetX, 0.24);
-      desiredZ = THREE.MathUtils.lerp(this.beastState.z, this.beastState.leapTargetZ, 0.24);
+      const aimLead = Math.min(0.42, 0.24 + Math.max(0, mods.slamRangeMult - 1) * 0.16);
+      desiredX = THREE.MathUtils.lerp(this.beastState.x, this.beastState.leapTargetX, aimLead);
+      desiredZ = THREE.MathUtils.lerp(this.beastState.z, this.beastState.leapTargetZ, aimLead);
+    } else if (this.beastState.action === 'leap_up') {
+      const upLead = isCataclysmFlight ? 0.36 : 0.28;
+      desiredX = THREE.MathUtils.lerp(this.beastState.x, this.beastState.leapTargetX, upLead);
+      desiredZ = THREE.MathUtils.lerp(this.beastState.z, this.beastState.leapTargetZ, upLead);
+      desiredTargetY = Math.min(6.8, this.beastState.y * 0.22);
+    } else if (this.beastState.action === 'leap_slam') {
+      desiredX = THREE.MathUtils.lerp(this.beastState.x, this.beastState.leapTargetX, 0.65);
+      desiredZ = THREE.MathUtils.lerp(this.beastState.z, this.beastState.leapTargetZ, 0.65);
+      desiredTargetY = Math.min(3.0, this.beastState.y * 0.12);
     } else if (this.phase === 'title') {
       // Frame the Smoke Beast alongside the crossroads, barn, orange tractor, utility pole, and crops
       desiredX = this.beastState.x - 1.8 + Math.sin(this.elapsed * 0.45) * 0.65;
       desiredZ = this.beastState.z - 3.0 + Math.cos(this.elapsed * 0.35) * 0.45;
     }
 
-    const camBlend = 1 - Math.exp(-5.5 * dt);
+    const camBlend = 1 - Math.exp(-(isCataclysmFlight ? 6.8 : 5.5) * dt);
     this.camTargetX += (desiredX - this.camTargetX) * camBlend;
     this.camTargetZ += (desiredZ - this.camTargetZ) * camBlend;
+    this.camTargetY += (desiredTargetY - this.camTargetY) * (1 - Math.exp(-6.5 * dt));
 
-    // Dynamic Orthographic Camera Zoom Framing (fixes Apex clipping & frames Stage 2 double-shockwave!)
+    // Dynamic Camera Zoom Framing (scales with leap height, target radius & Cataclysmic Aftershock!)
     let targetZoomFactor = 1.0;
-    const isAirborneMeteor =
-      this.beastState.action === 'leap_up' || this.beastState.action === 'leap_slam';
     if (isAirborneMeteor) {
-      targetZoomFactor = this.beastState.slamStage === 2 ? 1.21 : 1.1;
+      const heightZoomExtra = Math.min(0.28, Math.max(0, this.beastState.leapPeakY - 15.2) * 0.014);
+      const cataclysmExtra = isCataclysmFlight ? 0.18 : 0;
+      targetZoomFactor = Math.min(
+        1.65,
+        this.beastState.slamStage === 2
+          ? 1.21 + heightZoomExtra + cataclysmExtra
+          : 1.1 + heightZoomExtra * 0.45,
+      );
     } else if (this.beastState.action === 'wing_dash') {
       targetZoomFactor = 1.16;
     } else if (this.beastState.action === 'wing_skid') {
       targetZoomFactor = 1.07;
     } else if (this.beastState.action === 'leap_charge') {
-      targetZoomFactor = 1.0 + this.beastState.slamCharge * 0.09;
+      targetZoomFactor =
+        1.0 +
+        this.beastState.slamCharge *
+          Math.min(0.36, 0.09 + Math.max(0, previewSlamRadiusMult - 1) * 0.14);
+    } else if (isCataclysmAfter) {
+      targetZoomFactor = Math.min(
+        1.62,
+        1.36 + Math.max(0, previewSlamRadiusMult - 1.5) * 0.18,
+      );
     } else if (
       this.beastState.action === 'leap_recover' &&
       this.beastState.slamStage === 2 &&
       (this.beastState.hitstop > 0 || this.beastState.actionTimer < 0.26)
     ) {
-      targetZoomFactor = 1.18;
+      targetZoomFactor = Math.min(
+        1.4,
+        1.18 + Math.min(0.22, Math.max(0, previewSlamRadiusMult - 1) * 0.14),
+      );
     }
     const zoomLambda = targetZoomFactor > this.camZoomFactor ? 7.5 : 3.6;
     this.camZoomFactor += (targetZoomFactor - this.camZoomFactor) * (1 - Math.exp(-zoomLambda * dt));
+
+    // Cataclysmic Aftershock cinematic FOV warp, heroic pitch/orbit sweep, letterbox & bloom surge
+    let targetFovOffset = 0;
+    let targetPitchOffset = 0;
+    let targetYawOffset = 0;
+    let targetCataclysmBar = 0;
+    if (this.beastState.action === 'leap_charge') {
+      if (this.cameraMode === 'tpp') {
+        // Tactical over-the-shoulder lift so the landing reticle & 3D arc stay clearly visible
+        targetPitchOffset = 0.18 * (0.35 + 0.65 * this.beastState.slamCharge);
+      }
+      if (mods.ksStage2Cataclysm && this.beastState.slamCharge > 0.35) {
+        targetFovOffset = -2.2 * this.beastState.slamCharge;
+        targetCataclysmBar = Math.max(0, (this.beastState.slamCharge - 0.5) * 0.7);
+      }
+    } else if (isCataclysmFlight && this.beastState.action === 'leap_up') {
+      const inApex = this.beastState.actionTimer >= METEOR_ASCENT_END;
+      targetFovOffset = inApex ? 3.5 : 9.5;
+      targetPitchOffset = inApex ? -0.13 : -0.22;
+      targetYawOffset = (inApex ? 0.28 : 0.16) * this.cinematicYawSign;
+      targetCataclysmBar = 1.0;
+    } else if (isCataclysmFlight && this.beastState.action === 'leap_slam') {
+      targetFovOffset = 13.0;
+      targetPitchOffset = 0.24;
+      targetYawOffset = 0.24 * this.cinematicYawSign;
+      targetCataclysmBar = 1.0;
+    } else if (isCataclysmAfter) {
+      const holdFrac = THREE.MathUtils.clamp(this.cataclysmImpactHoldTimer / 0.72, 0, 1);
+      targetFovOffset = 7.5 * holdFrac;
+      targetPitchOffset = 0.14 * holdFrac;
+      targetYawOffset = 0.1 * holdFrac * this.cinematicYawSign;
+      targetCataclysmBar = Math.min(1, holdFrac * 1.25);
+    }
+
+    const cineLambda = targetCataclysmBar > this.cataclysmCinematic ? 8.5 : 4.2;
+    const cineStep = 1 - Math.exp(-cineLambda * dt);
+    this.cinematicFovOffset += (targetFovOffset - this.cinematicFovOffset) * cineStep;
+    this.cinematicPitchOffset += (targetPitchOffset - this.cinematicPitchOffset) * cineStep;
+    this.cinematicYawOffset += (targetYawOffset - this.cinematicYawOffset) * cineStep;
+    this.cataclysmCinematic += (targetCataclysmBar - this.cataclysmCinematic) * cineStep;
+    if (this.cataclysmCinematic < 0.005 && targetCataclysmBar === 0) {
+      this.cataclysmCinematic = 0;
+    }
+
+    if (this.cinematicBloomBoost > 0) {
+      this.cinematicBloomBoost *= Math.exp(-5.2 * dt);
+      if (this.cinematicBloomBoost < 0.004) this.cinematicBloomBoost = 0;
+      if (this.bloomPass.enabled) {
+        this.bloomPass.strength =
+          BLOOM_STRENGTHS[this.graphicsSettings.bloom] + this.cinematicBloomBoost;
+      }
+    }
+
     this.tppDistance += (this.tppTargetDistance - this.tppDistance) * (1 - Math.exp(-10 * dt));
     this.isoUserZoom += (this.isoTargetUserZoom - this.isoUserZoom) * (1 - Math.exp(-10 * dt));
     const desiredCamZoom = this.isoUserZoom / this.camZoomFactor;
@@ -2489,11 +2700,13 @@ export class SmokeBeastEngine {
     const shakeY = shakeMag > 0.001 ? Math.cos(this.elapsed * 77) * shakeMag * 0.75 : 0;
     this.applyCameraTransform(shakeX, shakeY - this.stompCamDip);
 
-    // Throttle React HUD updates to ~12 Hz (or ~30 Hz during Black Flame / Meteor charge gauge fill)
+    // Throttle React HUD updates to ~12 Hz (or ~30 Hz during charge / Cataclysmic cinematic bars)
     this.hudThrottle -= dt;
     if (this.hudThrottle <= 0) {
       this.hudThrottle =
-        this.beastState.action === 'breath_charge' || this.beastState.action === 'leap_charge'
+        this.beastState.action === 'breath_charge' ||
+        this.beastState.action === 'leap_charge' ||
+        this.cataclysmCinematic > 0.01
           ? 0.033
           : 0.08;
       this.emitHud();
@@ -2616,6 +2829,7 @@ export class SmokeBeastEngine {
       equippedLoadout: [...this.equippedLoadout] as EquippedLoadout,
       cameraMode: this.cameraMode,
       pointerLocked: this.pointerLocked,
+      cataclysmCinematic: this.cataclysmCinematic,
     });
   }
 

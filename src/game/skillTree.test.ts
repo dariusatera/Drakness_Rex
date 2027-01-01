@@ -9,7 +9,9 @@ import {
   createInitialAllocatedNodes,
   getAdjacentNodeIds,
   getEffectiveSlamAftershockMult,
+  getEffectiveSlamHeightMult,
   getEffectiveSlamRadiusMult,
+  getEffectiveSlamRangeMult,
   getMissingPrerequisites,
   ORIGIN_NODE_ID,
   SKILL_NODE_MAP,
@@ -237,4 +239,58 @@ test('Cataclysmic Aftershock never fires on Tap (Stage 1) and fires on Hold (Sta
   }
   assert.equal(holdImpacted, true, 'Hold slam should impact as Stage 2');
   assert.equal(holdAftershock, true, 'Hold Stage 2 slam MUST trigger rolling aftershock');
+});
+
+test('Earthshaker and Cataclysmic Aftershock scale leap range and height progressively', () => {
+  const baseAlloc = createInitialAllocatedNodes();
+  baseAlloc.add('unlock_slam');
+  baseAlloc.add('unlock_slam_stage2');
+  const baseMods = computeBeastModifiers(baseAlloc);
+
+  const earthAlloc = new Set(baseAlloc);
+  earthAlloc.add('slam_not3'); // Earthshaker
+  const earthMods = computeBeastModifiers(earthAlloc);
+
+  const catAlloc = new Set(earthAlloc);
+  catAlloc.add('ks_slam_aftershock'); // Cataclysmic Aftershock
+  const catMods = computeBeastModifiers(catAlloc);
+
+  assert.ok(earthMods.slamRangeMult > baseMods.slamRangeMult);
+  assert.ok(earthMods.slamHeightMult > baseMods.slamHeightMult);
+  assert.ok(catMods.slamRangeMult > earthMods.slamRangeMult);
+  assert.ok(catMods.slamHeightMult > earthMods.slamHeightMult);
+
+  assert.ok(getEffectiveSlamRangeMult(catMods, 1) < getEffectiveSlamRangeMult(catMods, 2));
+  assert.ok(getEffectiveSlamHeightMult(catMods, 1) < getEffectiveSlamHeightMult(catMods, 2));
+
+  // Verify simulated Stage 2 jump peak & horizontal distance grow substantially with Cataclysmic build
+  const runStage2Leap = (mods: typeof baseMods) => {
+    const s = createInitialBeastState();
+    const inp = createEmptyInput();
+    inp.slamHeld = true;
+    inp.slamTargetX = s.x + 60;
+    inp.slamTargetZ = s.z;
+    for (let i = 0; i < 160; i++) {
+      if (s.action === 'leap_charge' && s.slamCharge >= 0.99) {
+        inp.slamHeld = false;
+        inp.slamReleased = true;
+        stepBeastSimulation(s, inp, 0.01, undefined, mods);
+        break;
+      }
+      stepBeastSimulation(s, inp, 0.01, undefined, mods);
+    }
+    return {
+      peakY: s.leapPeakY,
+      dist: Math.hypot(s.leapTargetX - s.leapStartX, s.leapTargetZ - s.leapStartZ),
+    };
+  };
+
+  const baseLeap = runStage2Leap(baseMods);
+  const earthLeap = runStage2Leap(earthMods);
+  const catLeap = runStage2Leap(catMods);
+
+  assert.ok(earthLeap.peakY > baseLeap.peakY, 'Earthshaker must leap higher than base Stage 2');
+  assert.ok(earthLeap.dist > baseLeap.dist, 'Earthshaker must leap farther than base Stage 2');
+  assert.ok(catLeap.peakY > earthLeap.peakY, 'Cataclysmic Aftershock must leap higher than Earthshaker');
+  assert.ok(catLeap.dist > earthLeap.dist, 'Cataclysmic Aftershock must leap farther than Earthshaker');
 });

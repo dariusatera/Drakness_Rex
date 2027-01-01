@@ -256,6 +256,28 @@ export function GameHud({
         paddingRight: 'max(0.625rem, env(safe-area-inset-right))',
       }}
     >
+      {/* Cataclysmic Aftershock Cinematic Letterbox & Molten Edge Pulse */}
+      {hud.cataclysmCinematic > 0.01 && (
+        <div aria-hidden="true" className="fixed inset-0 pointer-events-none z-[18]">
+          <div
+            className="absolute inset-0"
+            style={{
+              opacity: hud.cataclysmCinematic * 0.35,
+              background:
+                'radial-gradient(ellipse at center, rgba(255,140,36,0) 52%, rgba(255,106,0,0.42) 86%, rgba(16,8,24,0.78) 100%)',
+            }}
+          />
+          <div
+            className="absolute top-0 left-0 right-0 bg-[#09070f]/92 border-b border-[#ffd93b]/55"
+            style={{ height: `${Math.round(hud.cataclysmCinematic * 30)}px` }}
+          />
+          <div
+            className="absolute bottom-0 left-0 right-0 bg-[#09070f]/92 border-t border-[#ffd93b]/55"
+            style={{ height: `${Math.round(hud.cataclysmCinematic * 30)}px` }}
+          />
+        </div>
+      )}
+
       {/* TPP Free-Cursor Helper Pill */}
       {isTpp && !hud.pointerLocked && !touchControlsEnabled && (
         <div className="fixed top-3 left-1/2 -translate-x-1/2 pointer-events-none z-20 hidden md:flex items-center gap-1.5 bg-[#120e1c]/88 border border-[#38bdf8]/70 px-3 py-1 text-[9px] font-pixel text-[#bfe9ff] tracking-wide whitespace-nowrap">

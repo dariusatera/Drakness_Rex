@@ -31,6 +31,7 @@ export interface SkillNodeEffects {
   slamRadiusPct?: number;
   slamDamageBonus?: number;
   slamRangePct?: number;
+  slamHeightPct?: number;
 
   slashCooldownPct?: number;
   slashRadiusPct?: number;
@@ -96,6 +97,7 @@ export interface BeastModifiers {
   slamRadiusMult: number;
   slamDamageBonus: number;
   slamRangeMult: number;
+  slamHeightMult: number;
 
   slashCooldownMult: number;
   slashRadiusMult: number;
@@ -155,6 +157,7 @@ export const DEFAULT_BEAST_MODIFIERS: BeastModifiers = {
   slamRadiusMult: 1,
   slamDamageBonus: 0,
   slamRangeMult: 1,
+  slamHeightMult: 1,
 
   slashCooldownMult: 1,
   slashRadiusMult: 1,
@@ -315,8 +318,8 @@ export const SKILL_TREE_NODES: ReadonlyArray<SkillTreeNode> = [
     tier: 'minor',
     branch: 'slam',
     ...polar(225, -13),
-    description: ['+12% Meteor Slam AoE'],
-    effects: { slamRadiusPct: 12 },
+    description: ['+12% Meteor Slam AoE', '+6% Meteor Leap Height'],
+    effects: { slamRadiusPct: 12, slamHeightPct: 6 },
   },
   {
     id: 'slam_m2',
@@ -338,8 +341,9 @@ export const SKILL_TREE_NODES: ReadonlyArray<SkillTreeNode> = [
       'UNLOCKS EVOLUTION: Hold Space to charge & aim Meteor Slam.',
       'Full charge unleashes Stage 2 Blazing Cataclysm double-shockwave (5+5 dmg).',
       '+10% Meteor Slam AoE.',
+      '+10% Meteor Leap Range & Height.',
     ],
-    effects: { unlockSlamStage2: true, slamRadiusPct: 10 },
+    effects: { unlockSlamStage2: true, slamRadiusPct: 10, slamRangePct: 10, slamHeightPct: 10 },
   },
   {
     id: 'slam_m3',
@@ -356,8 +360,8 @@ export const SKILL_TREE_NODES: ReadonlyArray<SkillTreeNode> = [
     tier: 'minor',
     branch: 'slam',
     ...polar(405, 14),
-    description: ['+18% Meteor Aim Range'],
-    effects: { slamRangePct: 18 },
+    description: ['+18% Meteor Leap Range', '+16% Meteor Leap Height'],
+    effects: { slamRangePct: 18, slamHeightPct: 16 },
   },
   {
     id: 'slam_not1',
@@ -369,8 +373,15 @@ export const SKILL_TREE_NODES: ReadonlyArray<SkillTreeNode> = [
       '+20% Meteor Slam AoE',
       '+1 Meteor Slam Damage',
       '+15% Ground Scorch Radius',
+      '+14% Meteor Leap Range & Height',
     ],
-    effects: { slamRadiusPct: 20, slamDamageBonus: 1, burnRadiusPct: 15 },
+    effects: {
+      slamRadiusPct: 20,
+      slamDamageBonus: 1,
+      burnRadiusPct: 15,
+      slamRangePct: 14,
+      slamHeightPct: 14,
+    },
   },
   {
     id: 'slam_not3',
@@ -382,8 +393,15 @@ export const SKILL_TREE_NODES: ReadonlyArray<SkillTreeNode> = [
       '+22% Meteor Slam AoE',
       '+25% Trample Radius',
       '+12% Destruction Score & XP',
+      '+22% Meteor Leap Range & +24% Leap Height',
     ],
-    effects: { slamRadiusPct: 22, trampleRadiusPct: 25, scorePct: 12 },
+    effects: {
+      slamRadiusPct: 22,
+      trampleRadiusPct: 25,
+      scorePct: 12,
+      slamRangePct: 22,
+      slamHeightPct: 24,
+    },
   },
   {
     id: 'slam_not2',
@@ -400,8 +418,12 @@ export const SKILL_TREE_NODES: ReadonlyArray<SkillTreeNode> = [
     tier: 'minor',
     branch: 'slam',
     ...polar(570, -8),
-    description: ['+12% Meteor Slam AoE', '+12% Ground Scorch Radius'],
-    effects: { slamRadiusPct: 12, burnRadiusPct: 12 },
+    description: [
+      '+12% Meteor Slam AoE',
+      '+12% Ground Scorch Radius',
+      '+10% Leap Range & +12% Leap Height',
+    ],
+    effects: { slamRadiusPct: 12, burnRadiusPct: 12, slamRangePct: 10, slamHeightPct: 12 },
   },
   {
     id: 'slam_m6',
@@ -422,11 +444,14 @@ export const SKILL_TREE_NODES: ReadonlyArray<SkillTreeNode> = [
     description: [
       'Stage 2 (Hold) Cataclysm: Aftershock Wave gains +25% extra radius and +3 bonus damage.',
       '+35% Meteor Slam AoE (full effect on Hold Stage 2, 35% effect on Tap Stage 1).',
+      '+35% Leap Range, +40% Leap Height & Cinematic Cataclysm Camera on Stage 2!',
     ],
     drawback: '+30% Meteor Slam Cooldown.',
     effects: {
       ksStage2Cataclysm: true,
       slamRadiusPct: 35,
+      slamRangePct: 35,
+      slamHeightPct: 40,
       slamCooldownPct: 30,
     },
   },
@@ -1373,6 +1398,7 @@ export function computeBeastModifiers(allocated: ReadonlySet<string>): BeastModi
   let slamRadiusPct = 0;
   let slamDamageBonus = 0;
   let slamRangePct = 0;
+  let slamHeightPct = 0;
 
   let slashCooldownPct = 0;
   let slashRadiusPct = 0;
@@ -1425,6 +1451,7 @@ export function computeBeastModifiers(allocated: ReadonlySet<string>): BeastModi
     if (e.slamRadiusPct) slamRadiusPct += e.slamRadiusPct;
     if (e.slamDamageBonus) slamDamageBonus += e.slamDamageBonus;
     if (e.slamRangePct) slamRangePct += e.slamRangePct;
+    if (e.slamHeightPct) slamHeightPct += e.slamHeightPct;
 
     if (e.slashCooldownPct) slashCooldownPct += e.slashCooldownPct;
     if (e.slashRadiusPct) slashRadiusPct += e.slashRadiusPct;
@@ -1475,7 +1502,8 @@ export function computeBeastModifiers(allocated: ReadonlySet<string>): BeastModi
     slamChargeSpeedMult: clampMult(1 + slamChargeSpeedPct / 100, 0.5, 3.0),
     slamRadiusMult: clampMult(1 + slamRadiusPct / 100, 0.6, 2.8),
     slamDamageBonus,
-    slamRangeMult: clampMult(1 + slamRangePct / 100, 0.7, 2.2),
+    slamRangeMult: clampMult(1 + slamRangePct / 100, 0.7, 2.8),
+    slamHeightMult: clampMult(1 + slamHeightPct / 100, 0.8, 2.6),
 
     slashCooldownMult: clampMult(1 + slashCooldownPct / 100, 0.35, 2.2),
     slashRadiusMult: clampMult(1 + slashRadiusPct / 100, 0.6, 2.6),
@@ -1525,4 +1553,30 @@ export function getEffectiveSlamRadiusMult(mods: BeastModifiers, stage: 1 | 2): 
  */
 export function getEffectiveSlamAftershockMult(mods: BeastModifiers): number {
   return Math.min(3.0, mods.slamRadiusMult * (mods.ksStage2Cataclysm ? 1.25 : 1.0));
+}
+
+/**
+ * Returns the effective Meteor Slam horizontal leap range multiplier for the given stage.
+ * - Stage 1 (Tap): scales gently (45% of bonus, capped at 1.55x) so Tap stays snappy.
+ * - Stage 2 (Hold): receives 100% of all Meteor Leap Range nodes.
+ */
+export function getEffectiveSlamRangeMult(mods: BeastModifiers, stage: 1 | 2): number {
+  if (stage === 1) {
+    const bonus = mods.slamRangeMult - 1;
+    return Math.min(1.55, Math.max(0.75, 1 + bonus * 0.45));
+  }
+  return mods.slamRangeMult;
+}
+
+/**
+ * Returns the effective Meteor Slam launch peak height multiplier for the given stage.
+ * - Stage 1 (Tap): scales gently (40% of bonus, capped at 1.48x).
+ * - Stage 2 (Hold): receives 100% of all Meteor Leap Height nodes.
+ */
+export function getEffectiveSlamHeightMult(mods: BeastModifiers, stage: 1 | 2): number {
+  if (stage === 1) {
+    const bonus = mods.slamHeightMult - 1;
+    return Math.min(1.48, Math.max(0.8, 1 + bonus * 0.4));
+  }
+  return mods.slamHeightMult;
 }

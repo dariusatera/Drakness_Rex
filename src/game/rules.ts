@@ -1,4 +1,9 @@
-import { BeastModifiers, DEFAULT_BEAST_MODIFIERS } from './skillTree';
+import {
+  BeastModifiers,
+  DEFAULT_BEAST_MODIFIERS,
+  getEffectiveSlamHeightMult,
+  getEffectiveSlamRangeMult,
+} from './skillTree';
 import {
   BEAST_BITE_DURATION,
   BEAST_BITE_SNAP_TIME,
@@ -292,6 +297,22 @@ export function screenInputToCameraWorld(
   return { x: wx / len, z: wz / len };
 }
 
+/**
+ * Maps TPP 360° camera pitch (`tppPitch`, radians) monotonically onto Meteor Slam aim distance.
+ * - Looking up toward horizon (`~0.16`) reaches full `maxRange` smoothly (zero snap-back).
+ * - Looking steeply downward (`>= 1.05`) pulls landing point smoothly close (`minRange`).
+ */
+export function computeTppPitchAimDistance(
+  tppPitch: number,
+  maxRange: number,
+  minRange = 3.8,
+): number {
+  const safeMax = Math.max(minRange, maxRange);
+  const pitchNorm = Math.max(0, Math.min(1, (1.05 - tppPitch) / (1.05 - 0.16)));
+  const eased = Math.pow(pitchNorm, 1.12);
+  return minRange + (safeMax - minRange) * eased;
+}
+
 export function stepBeastSimulation(
   state: BeastState,
   input: InputState,
@@ -483,15 +504,18 @@ export function stepBeastSimulation(
       state.slamApexFlared = false;
       state.slamRoarFired = false;
       state.cooldowns.slam = SKILL_COOLDOWNS.slam * mods.cooldownMult * mods.slamCooldownMult;
+      const tapRangeMul = getEffectiveSlamRangeMult(mods, 1);
+      const tapHeightMul = getEffectiveSlamHeightMult(mods, 1);
       state.action = 'leap_up';
       state.actionTimer = 0;
-      state.actionDuration = BEAST_LEAP_UP_DURATION;
+      state.actionDuration =
+        BEAST_LEAP_UP_DURATION * Math.min(1.16, 1 + Math.max(0, tapHeightMul - 1) * 0.18);
       state.slamImpacted = false;
       state.leapStartX = state.x;
       state.leapStartZ = state.z;
       const dirX = hasMove ? moveVec.x : Math.sin(state.facing);
       const dirZ = hasMove ? moveVec.z : Math.cos(state.facing);
-      const leapDist = hasMove ? 8.5 : 4.5;
+      const leapDist = (hasMove ? 8.5 : 4.5) * tapRangeMul;
       const clampedTarget = clampWorldPos(
         state.x + dirX * leapDist,
         state.z + dirZ * leapDist,
@@ -500,7 +524,7 @@ export function stepBeastSimulation(
       state.leapTargetZ = clampedTarget.z;
       state.facing = Math.atan2(dirX, dirZ);
       state.targetFacing = state.facing;
-      state.leapPeakY = BEAST_LEAP_HEIGHT;
+      state.leapPeakY = BEAST_LEAP_HEIGHT * tapHeightMul;
       events.leapStarted = true;
     } else if (
       (input.slamHeld || input.slamReleased) &&
@@ -716,10 +740,17 @@ export function stepBeastSimulation(
         (isStage2 ? BEAST_SLAM_STAGE2_COOLDOWN : SKILL_COOLDOWNS.slam) *
         mods.cooldownMult *
         mods.slamCooldownMult;
+      const stageForMul: 1 | 2 = isStage2 ? 2 : 1;
+      const heightMul = getEffectiveSlamHeightMult(mods, stageForMul);
+      const basePeak = isStage2 ? BEAST_LEAP_STAGE2_HEIGHT : BEAST_LEAP_HEIGHT;
+      const upDurScale = isStage2
+        ? Math.min(1.38, 1 + Math.max(0, heightMul - 1) * 0.28)
+        : Math.min(1.16, 1 + Math.max(0, heightMul - 1) * 0.18);
       state.action = 'leap_up';
       state.actionTimer = 0;
-      state.actionDuration = isStage2 ? BEAST_LEAP_STAGE2_UP_DURATION : BEAST_LEAP_UP_DURATION;
-      state.leapPeakY = isStage2 ? BEAST_LEAP_STAGE2_HEIGHT : BEAST_LEAP_HEIGHT;
+      state.actionDuration =
+        (isStage2 ? BEAST_LEAP_STAGE2_UP_DURATION : BEAST_LEAP_UP_DURATION) * upDurScale;
+      state.leapPeakY = basePeak * heightMul;
       state.leapStartX = state.x;
       state.leapStartZ = state.z;
       const finalTarget = clampWorldPos(state.leapTargetX, state.leapTargetZ);
@@ -774,9 +805,11 @@ export function stepBeastSimulation(
     state.vz = 0;
 
     if (state.actionTimer >= state.actionDuration) {
+      const basePeakRef = state.slamStage === 2 ? BEAST_LEAP_STAGE2_HEIGHT : BEAST_LEAP_HEIGHT;
+      const extraH = Math.max(0, state.leapPeakY / basePeakRef - 1);
       state.action = 'leap_slam';
       state.actionTimer = 0;
-      state.actionDuration = BEAST_LEAP_SLAM_DURATION;
+      state.actionDuration = BEAST_LEAP_SLAM_DURATION * Math.min(1.42, 1 + extraH * 0.3);
     }
   } else if (state.action === 'leap_slam') {
     state.actionTimer += dt;
@@ -1220,7 +1253,7 @@ function computeClampedSlamTarget(
     }
     return clampWorldPos(input.slamTargetX, input.slamTargetZ);
   }
-  const dist = 5.5 + charge * 6.5;
+  const dist = (5.5 + charge * 6.5) * rangeMult;
   return clampWorldPos(
     state.x + Math.sin(state.facing) * dist,
     state.z + Math.cos(state.facing) * dist,

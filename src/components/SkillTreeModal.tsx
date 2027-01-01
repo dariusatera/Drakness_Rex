@@ -766,6 +766,10 @@ export function SkillTreeModal({
               <span className="text-right text-[#ffd93b]">{formatPct(modifiers.scoreMult)}</span>
               <span className="text-[#b9add4]">Slam AoE</span>
               <span className="text-right text-[#ff964f]">{formatPct(modifiers.slamRadiusMult)}</span>
+              <span className="text-[#b9add4]">Slam Leap</span>
+              <span className="text-right text-[#fbbf24]">{formatPct(modifiers.slamRangeMult)}</span>
+              <span className="text-[#b9add4]">Leap Height</span>
+              <span className="text-right text-[#fde68a]">{formatPct(modifiers.slamHeightMult)}</span>
               <span className="text-[#b9add4]">Slash AoE</span>
               <span className="text-right text-[#cfa6ff]">{formatPct(modifiers.slashRadiusMult)}</span>
               <span className="text-[#b9add4]">Wing Width</span>

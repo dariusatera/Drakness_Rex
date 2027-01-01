@@ -112,6 +112,7 @@ export default function App() {
     equippedLoadout: createInitialLoadout(),
     cameraMode: 'iso',
     pointerLocked: false,
+    cataclysmCinematic: 0,
   }));
 
   const touchControlsEnabled =
