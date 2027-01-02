@@ -333,9 +333,17 @@ export class VfxSystem {
   private readonly scorchPatchGeo: THREE.PlaneGeometry;
   private readonly footprintGeo: THREE.PlaneGeometry;
   private readonly firePatches: SmolderingPatch[] = [];
+  private readonly delayedFirePatches: Array<{
+    x: number;
+    z: number;
+    power: number;
+    burnRadiusMult: number;
+    delay: number;
+  }> = [];
   private readonly biteJawArcGeo: THREE.ShapeGeometry;
   private readonly biteSnapFxs: BiteSnapFx[] = [];
   private breathScorchEmitTimer = 0;
+  private breathBurnSampleOffset = 0;
   private breathCropCharCooldown = 0;
   private grassIgniteWispCooldown = 0;
   private wingTier1BlastCooldown = 0;
@@ -514,15 +522,9 @@ export class VfxSystem {
           ),
           new RotationOverLife(new IntervalValue(-1.6, 1.6)),
           new Noise(
-            new ConstantValue(0.45),
-            new ConstantValue(0.9),
-            new ConstantValue(0.65),
-          ),
-          new TurbulenceField(
-            new QVec3(1.2, 1.2, 1.2),
-            2,
-            new QVec3(0.65, 0.85, 0.65),
-            new QVec3(0.4, 0.5, 0.4),
+            new ConstantValue(0.62),
+            new ConstantValue(1.05),
+            new ConstantValue(0.72),
           ),
           backForce,
         ],
@@ -1288,6 +1290,25 @@ export class VfxSystem {
     this.root.add(this.slamChargeSmokeSystem.emitter);
     this.batchRenderer.addSystem(this.slamChargeSmokeSystem);
 
+    // Pause dormant zero-rate emitters immediately so three.quarks skips empty simulation loops
+    this.cometWakeSystem.pause();
+    this.cometCoreSystem.pause();
+    this.breathStreamSystem.pause();
+    this.breathSparkSystem.pause();
+    this.breathAshSystem.pause();
+    this.breathSmokeSystem.pause();
+    this.breathMistSystem.pause();
+    this.breathChargeSmokeSystem.pause();
+    this.meteorTrailSmokeSystem.pause();
+    this.meteorTrailEmberSystem.pause();
+    this.meteorTrailFlameSystem.pause();
+    this.wingtipSparkL.pause();
+    this.wingtipSparkR.pause();
+    this.wingWakeSmokeL.pause();
+    this.wingWakeSmokeR.pause();
+    this.wingWakeSmokeCenter.pause();
+    this.slamChargeSmokeSystem.pause();
+
     const slamVortexGeo = new THREE.OctahedronGeometry(0.22, 0);
     const slamVortexMat = new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false });
     this.slamVortexInstanced = new THREE.InstancedMesh(
@@ -1401,6 +1422,15 @@ export class VfxSystem {
       _mat4.makeScale(0, 0, 0);
       this.buildingDebrisInstanced.setMatrixAt(i, _mat4);
       this.buildingDebrisInstanced.setColorAt(i, this.buildingDebrisPool[i].color);
+    }
+  }
+
+  private setEmitterRate(sys: ParticleSystem, rate: number): void {
+    (sys.emissionOverTime as ConstantValue).value = rate;
+    if (rate > 0) {
+      if (sys.paused) sys.play();
+    } else if (sys.particleNum === 0 && !sys.paused) {
+      sys.pause();
     }
   }
 
@@ -1541,12 +1571,8 @@ export class VfxSystem {
     // Toggle Preset #3: Comet Dash turbulent wake & roaring shoulder shroud (eyes stay unobstructed)
     const dMul = Math.max(0.75, dashRadiusMult);
     const dRateMul = Math.min(2.2, Math.pow(dMul, 1.05)) * qScale;
-    (this.cometWakeSystem.emissionOverTime as ConstantValue).value = isDash
-      ? Math.round(125 * dRateMul)
-      : 0;
-    (this.cometCoreSystem.emissionOverTime as ConstantValue).value = isDash
-      ? Math.round(72 * dRateMul)
-      : 0;
+    this.setEmitterRate(this.cometWakeSystem, isDash ? Math.round(125 * dRateMul) : 0);
+    this.setEmitterRate(this.cometCoreSystem, isDash ? Math.round(72 * dRateMul) : 0);
     if (isDash) {
       (this.cometWakeSystem.emitterShape as SphereEmitter).radius = 0.95 * Math.min(2.0, dMul);
       (this.cometCoreSystem.emitterShape as SphereEmitter).radius =
@@ -1577,8 +1603,9 @@ export class VfxSystem {
       const rateScale = Math.min(2.0, 0.6 + 0.4 * rMul) * this.particleScale;
       (this.slamChargeSmokeSystem.emitterShape as CircleEmitter).radius =
         3.1 * Math.min(2.0, Math.pow(rMul, 0.7));
-      (this.slamChargeSmokeSystem.emissionOverTime as ConstantValue).value = Math.round(
-        (ready ? 58 : 22 + c * 32) * rateScale,
+      this.setEmitterRate(
+        this.slamChargeSmokeSystem,
+        Math.round((ready ? 58 : 22 + c * 32) * rateScale),
       );
       this.slamChargeSmokeSystem.emitter.position.set(state.x, 0.24, state.z);
 
@@ -1599,7 +1626,7 @@ export class VfxSystem {
         p.spinSpeed = 5.5 + c * 5.0;
       }
     } else {
-      (this.slamChargeSmokeSystem.emissionOverTime as ConstantValue).value = 0;
+      this.setEmitterRate(this.slamChargeSmokeSystem, 0);
     }
 
     let vortexDirty = false;
@@ -1657,21 +1684,18 @@ export class VfxSystem {
       const trailZ = corePos.z - velDir.z * trailOffset;
 
       if (s2) {
-        (this.meteorTrailSmokeSystem.emissionOverTime as ConstantValue).value = telemetry.diving
-          ? 128
-          : telemetry.apex
-            ? 86
-            : 108;
-        (this.meteorTrailEmberSystem.emissionOverTime as ConstantValue).value = telemetry.diving
-          ? 140
-          : telemetry.apex
-            ? 145
-            : 95;
-        (this.meteorTrailFlameSystem.emissionOverTime as ConstantValue).value = telemetry.diving
-          ? 64
-          : telemetry.apex
-            ? 74
-            : 38;
+        this.setEmitterRate(
+          this.meteorTrailSmokeSystem,
+          telemetry.diving ? 128 : telemetry.apex ? 86 : 108,
+        );
+        this.setEmitterRate(
+          this.meteorTrailEmberSystem,
+          telemetry.diving ? 140 : telemetry.apex ? 145 : 95,
+        );
+        this.setEmitterRate(
+          this.meteorTrailFlameSystem,
+          telemetry.diving ? 64 : telemetry.apex ? 74 : 38,
+        );
         this.meteorTrailSmokeSystem.emitter.position.set(trailX, trailY, trailZ);
         this.meteorTrailEmberSystem.emitter.position.copy(corePos);
         this.meteorTrailFlameSystem.emitter.position.set(
@@ -1680,25 +1704,24 @@ export class VfxSystem {
           corePos.z - velDir.z * 0.55,
         );
       } else {
-        (this.meteorTrailSmokeSystem.emissionOverTime as ConstantValue).value = telemetry.diving
-          ? 28
-          : telemetry.apex
-            ? 14
-            : 24;
-        (this.meteorTrailEmberSystem.emissionOverTime as ConstantValue).value = 0;
-        (this.meteorTrailFlameSystem.emissionOverTime as ConstantValue).value = 0;
+        this.setEmitterRate(
+          this.meteorTrailSmokeSystem,
+          telemetry.diving ? 28 : telemetry.apex ? 14 : 24,
+        );
+        this.setEmitterRate(this.meteorTrailEmberSystem, 0);
+        this.setEmitterRate(this.meteorTrailFlameSystem, 0);
         this.meteorTrailSmokeSystem.emitter.position.set(trailX, trailY, trailZ);
       }
     } else if (telemetry.melt) {
-      (this.meteorTrailSmokeSystem.emissionOverTime as ConstantValue).value = s2 ? 56 : 26;
-      (this.meteorTrailEmberSystem.emissionOverTime as ConstantValue).value = s2 ? 48 : 0;
-      (this.meteorTrailFlameSystem.emissionOverTime as ConstantValue).value = 0;
+      this.setEmitterRate(this.meteorTrailSmokeSystem, s2 ? 56 : 26);
+      this.setEmitterRate(this.meteorTrailEmberSystem, s2 ? 48 : 0);
+      this.setEmitterRate(this.meteorTrailFlameSystem, 0);
       this.meteorTrailSmokeSystem.emitter.position.set(corePos.x, 0.42, corePos.z);
       this.meteorTrailEmberSystem.emitter.position.set(corePos.x, 0.55, corePos.z);
     } else {
-      (this.meteorTrailSmokeSystem.emissionOverTime as ConstantValue).value = 0;
-      (this.meteorTrailEmberSystem.emissionOverTime as ConstantValue).value = 0;
-      (this.meteorTrailFlameSystem.emissionOverTime as ConstantValue).value = 0;
+      this.setEmitterRate(this.meteorTrailSmokeSystem, 0);
+      this.setEmitterRate(this.meteorTrailEmberSystem, 0);
+      this.setEmitterRate(this.meteorTrailFlameSystem, 0);
     }
 
     // Layer D: Shed floating ragged dark ink shreds along the eroding top-to-bottom dive stream
@@ -1759,8 +1782,7 @@ export class VfxSystem {
 
       // Boil steaming dark smoke off the open jaws while inhaling
       const chargeRateScale = Math.min(2.2, Math.pow(lenScale * angScale, 0.55)) * this.particleScale;
-      (this.breathChargeSmokeSystem.emissionOverTime as ConstantValue).value =
-        (16 + c * 28) * chargeRateScale;
+      this.setEmitterRate(this.breathChargeSmokeSystem, (16 + c * 28) * chargeRateScale);
       this.breathChargeSmokeSystem.emitter.position.copy(mouthPos);
 
       this.chargeWispEmitTimer -= dt;
@@ -1782,7 +1804,7 @@ export class VfxSystem {
       }
     } else {
       this.breathChargeOrb.visible = false;
-      (this.breathChargeSmokeSystem.emissionOverTime as ConstantValue).value = 0;
+      this.setEmitterRate(this.breathChargeSmokeSystem, 0);
     }
 
     // Update active inward charge wisps (bounded pool of 28)
@@ -1954,11 +1976,11 @@ export class VfxSystem {
       const ashRate = fade > 0.15 ? (24 + power * 22) * densityMul : 0;
       const smokeRate = fade > 0.12 ? (38 + power * 30) * densityMul : 0;
       const mistRate = fade > 0.12 ? (14 + power * 12) * densityMul : 0;
-      (this.breathStreamSystem.emissionOverTime as ConstantValue).value = streamRate;
-      (this.breathSparkSystem.emissionOverTime as ConstantValue).value = sparkRate;
-      (this.breathAshSystem.emissionOverTime as ConstantValue).value = ashRate;
-      (this.breathSmokeSystem.emissionOverTime as ConstantValue).value = smokeRate;
-      (this.breathMistSystem.emissionOverTime as ConstantValue).value = mistRate;
+      this.setEmitterRate(this.breathStreamSystem, streamRate);
+      this.setEmitterRate(this.breathSparkSystem, sparkRate);
+      this.setEmitterRate(this.breathAshSystem, ashRate);
+      this.setEmitterRate(this.breathSmokeSystem, smokeRate);
+      this.setEmitterRate(this.breathMistSystem, mistRate);
 
       const aimX = mouthPos.x + state.breathDirX * 10;
       const aimY = mouthPos.y - 1.05 / Math.pow(lenScale, 0.45);
@@ -1975,16 +1997,19 @@ export class VfxSystem {
       this.breathMistSystem.emitter.position.copy(mouthPos);
       this.breathMistSystem.emitter.lookAt(aimX, aimY, aimZ);
 
-      // Layer 3 — Active smoldering ground fire patches spread across the FULL widened fan!
+      // Layer 3 — Active smoldering ground fire patches spread across the FULL widened fan,
+      // clamped safely behind the live particle front so ground flames never spawn ahead of the stream!
       const maxPatchDist =
-        breathBurnFront !== undefined ? Math.min(beamLen, breathBurnFront) : beamLen;
+        breathBurnFront !== undefined
+          ? Math.max(0, Math.min(beamLen, breathBurnFront - 0.55))
+          : beamLen;
       this.breathScorchEmitTimer -= dt;
-      if (this.breathScorchEmitTimer <= 0 && fade > 0.25 && maxPatchDist >= 1.75) {
+      if (this.breathScorchEmitTimer <= 0 && fade > 0.25 && maxPatchDist >= 1.5) {
         this.breathScorchEmitTimer = 0.075;
         const patchCount = Math.min(3, Math.max(1, Math.round(lenScale * angScale * 0.85)));
         const tanHalf = Math.tan(halfAngleRad);
         for (let k = 0; k < patchCount; k++) {
-          const minDist = Math.min(1.5, maxPatchDist * 0.45);
+          const minDist = Math.min(1.2, maxPatchDist * 0.4);
           const rollBias = 0.25 + 0.75 * Math.sqrt(Math.random());
           const dist = minDist + (maxPatchDist - minDist) * rollBias;
           const fanHalfW = 0.65 + dist * tanHalf * 0.78;
@@ -1998,12 +2023,127 @@ export class VfxSystem {
       }
     } else {
       this.breathBeamGroup.visible = false;
-      (this.breathStreamSystem.emissionOverTime as ConstantValue).value = 0;
-      (this.breathSparkSystem.emissionOverTime as ConstantValue).value = 0;
-      (this.breathAshSystem.emissionOverTime as ConstantValue).value = 0;
-      (this.breathSmokeSystem.emissionOverTime as ConstantValue).value = 0;
-      (this.breathMistSystem.emissionOverTime as ConstantValue).value = 0;
+      this.setEmitterRate(this.breathStreamSystem, 0);
+      this.setEmitterRate(this.breathSparkSystem, 0);
+      this.setEmitterRate(this.breathAshSystem, 0);
+      this.setEmitterRate(this.breathSmokeSystem, 0);
+      this.setEmitterRate(this.breathMistSystem, 0);
     }
+  }
+
+  public hasActiveBlackFlameParticles(): boolean {
+    return this.breathStreamSystem.particleNum > 0 || this.breathSmokeSystem.particleNum > 0;
+  }
+
+  /**
+   * Drives `WorldBurnMask` scorching directly from the live world-space `three.quarks`
+   * Black Flame particles (zero per-frame allocations, strided cap <= 32 brushes/frame)
+   * and returns the exact leading forward reach of the current cast's flame stream.
+   */
+  public stampBlackFlameFromParticles(
+    originX: number,
+    originZ: number,
+    dirX: number,
+    dirZ: number,
+    dt: number,
+    maxCastAge: number,
+    maxLen: number,
+    lengthMult: number,
+    burnRadiusMult: number,
+    onBrush: (
+      x: number,
+      z: number,
+      radius: number,
+      heatDelta: number,
+      charDelta: number,
+      maxHeat: number,
+      maxChar: number,
+    ) => void,
+  ): number {
+    const lenScale = Math.max(0.75, lengthMult);
+    const burnScale = Math.min(1.45, Math.sqrt(Math.max(0.6, burnRadiusMult)));
+    const maxY = 5.6 * Math.pow(Math.max(1, lenScale), 0.25);
+    this.breathBurnSampleOffset = (this.breathBurnSampleOffset + 1) & 0x3fff;
+
+    let maxProj = 0;
+
+    // 1. Track live leading edge from breathStreamSystem particles belonging to the current cast
+    const streamCount = this.breathStreamSystem.particleNum;
+    const streamParticles = this.breathStreamSystem.particles;
+    for (let i = 0; i < streamCount; i++) {
+      const p = streamParticles[i];
+      if (p.died || p.life <= 0.01 || p.age < 0.025 || p.age > maxCastAge) continue;
+      const proj = (p.position.x - originX) * dirX + (p.position.z - originZ) * dirZ;
+      if (proj > maxProj) {
+        maxProj = proj;
+      }
+    }
+
+    // 2. Stamp ground scorching directly beneath live breathStreamSystem puffs (<= 24 samples/frame)
+    if (streamCount > 0) {
+      const stride = Math.max(1, Math.ceil(streamCount / 24));
+      const startIdx = this.breathBurnSampleOffset % stride;
+      for (let i = startIdx; i < streamCount; i += stride) {
+        const p = streamParticles[i];
+        if (p.died || p.life <= 0.01 || p.age < 0.035 || p.position.y > maxY) continue;
+        const ageRatio = p.age / p.life;
+        if (ageRatio > 0.72) continue;
+        const ageRamp = Math.min(1, (p.age - 0.035) / 0.12);
+        const brushR =
+          Math.max(0.55, Math.min(1.45, p.size.x * 0.34)) * burnScale * (0.55 + 0.45 * ageRamp);
+        const vx = p.velocity.x;
+        const vz = p.velocity.z;
+        const speedHoriz = Math.hypot(vx, vz);
+        let bx = p.position.x;
+        let bz = p.position.z;
+        if (speedHoriz > 1.2) {
+          const trailBack = Math.min(0.65, brushR * 0.42);
+          bx -= (vx / speedHoriz) * trailBack;
+          bz -= (vz / speedHoriz) * trailBack;
+        }
+        const coolFactor = ageRatio < 0.45 ? 1.0 : Math.max(0, 1 - (ageRatio - 0.45) / 0.27);
+        onBrush(bx, bz, brushR, 2.8 * dt * coolFactor, 2.3 * dt * coolFactor, 1.0, 0.96);
+      }
+    }
+
+    // 3. Secondary softer scorch beneath rolling outer breathSmokeSystem puffs (<= 8 samples/frame)
+    const smokeCount = this.breathSmokeSystem.particleNum;
+    const smokeParticles = this.breathSmokeSystem.particles;
+    if (smokeCount > 0) {
+      const stride = Math.max(1, Math.ceil(smokeCount / 8));
+      const startIdx = this.breathBurnSampleOffset % stride;
+      for (let i = startIdx; i < smokeCount; i += stride) {
+        const p = smokeParticles[i];
+        if (p.died || p.life <= 0.01 || p.age < 0.035 || p.position.y > maxY) continue;
+        const ageRatio = p.age / p.life;
+        if (ageRatio > 0.72) continue;
+        const ageRamp = Math.min(1, (p.age - 0.035) / 0.12);
+        const brushR =
+          Math.max(0.55, Math.min(1.45, p.size.x * 0.34)) * burnScale * (0.55 + 0.45 * ageRamp);
+        const vx = p.velocity.x;
+        const vz = p.velocity.z;
+        const speedHoriz = Math.hypot(vx, vz);
+        let bx = p.position.x;
+        let bz = p.position.z;
+        if (speedHoriz > 1.2) {
+          const trailBack = Math.min(0.65, brushR * 0.42);
+          bx -= (vx / speedHoriz) * trailBack;
+          bz -= (vz / speedHoriz) * trailBack;
+        }
+        const coolFactor = ageRatio < 0.45 ? 1.0 : Math.max(0, 1 - (ageRatio - 0.45) / 0.27);
+        onBrush(
+          bx,
+          bz,
+          brushR,
+          2.8 * dt * coolFactor * 0.65,
+          2.3 * dt * coolFactor * 0.65,
+          1.0,
+          0.96,
+        );
+      }
+    }
+
+    return Math.max(0, Math.min(maxLen, maxProj));
   }
 
   public setGroundBurnCallback(
@@ -3102,6 +3242,83 @@ export class VfxSystem {
     this.spawnHitDustPuff(x, 0.7, z, 5, 0.95);
   }
 
+  public spawnTreeSnapVfx(
+    x: number,
+    canopyY: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    scale = 1,
+  ): void {
+    const palette = [0x3d2817, 0x1c1522, 0x2f5a20, 0xff6a00, 0xffb82e];
+    const count = Math.max(5, Math.round(10 * this.particleScale));
+    for (let i = 0; i < count; i++) {
+      const spread = (Math.random() - 0.5) * 1.6;
+      const spd = (3.8 + Math.random() * 5.8) * Math.min(1.4, Math.sqrt(scale));
+      this.emitDebris(
+        x + (Math.random() - 0.5) * 1.1 * scale,
+        (0.9 + Math.random() * 1.6) * scale,
+        z + (Math.random() - 0.5) * 1.1 * scale,
+        (dirX - dirZ * spread) * spd,
+        4.2 + Math.random() * 4.5,
+        (dirZ + dirX * spread) * spd,
+        palette[i % palette.length],
+        (0.75 + Math.random() * 0.45) * Math.min(1.25, scale),
+        0.72 + Math.random() * 0.35,
+        18,
+        i % 3 === 0,
+      );
+    }
+    for (let i = 0; i < 6; i++) {
+      this.emitSmokeDroplet(
+        x + (Math.random() - 0.5) * 2.2 * scale,
+        canopyY * (0.6 + Math.random() * 0.45),
+        z + (Math.random() - 0.5) * 2.2 * scale,
+        dirX * 1.4 + (Math.random() - 0.5) * 1.4,
+        1.6 + Math.random() * 1.5,
+        dirZ * 1.4 + (Math.random() - 0.5) * 1.4,
+        1.15 * Math.min(1.3, scale),
+        1.05,
+      );
+    }
+  }
+
+  public spawnTreeFallSlamVfx(x: number, z: number, scale = 1): void {
+    const palette = [0x3d2817, 0x1c1522, 0x2f5a20, 0xff6a00, 0xffb82e];
+    const count = Math.max(6, Math.round(12 * this.particleScale));
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
+      const spd = 3.2 + Math.random() * 5.8;
+      this.emitDebris(
+        x + Math.cos(a) * 0.6,
+        0.45 + Math.random() * 0.4,
+        z + Math.sin(a) * 0.6,
+        Math.cos(a) * spd,
+        4.0 + Math.random() * 4.2,
+        Math.sin(a) * spd,
+        palette[i % palette.length],
+        (0.7 + Math.random() * 0.45) * Math.min(1.25, scale),
+        0.65 + Math.random() * 0.35,
+        19,
+        i % 3 === 0,
+      );
+    }
+    for (let i = 0; i < 5; i++) {
+      const a = Math.random() * Math.PI * 2;
+      this.emitSmokeDroplet(
+        x + Math.cos(a) * 0.9 * scale,
+        0.55 + Math.random() * 0.4,
+        z + Math.sin(a) * 0.9 * scale,
+        Math.cos(a) * 1.5,
+        1.8 + Math.random() * 1.3,
+        Math.sin(a) * 1.5,
+        1.25 * Math.min(1.3, scale),
+        1.0,
+      );
+    }
+    this.spawnSmolderingPatch(x, z, 0.72, false, 1.0);
+  }
+
   public spawnElectricSparks(x: number, y: number, z: number): void {
     const sparkCount = Math.max(7, Math.round(16 * this.particleScale));
     for (let i = 0; i < sparkCount; i++) {
@@ -3266,16 +3483,22 @@ export class VfxSystem {
     const dampDiv = Math.pow(rMul, 0.35);
     const countMul = Math.min(2.6, Math.pow(rMul, 1.15)) * this.particleScale;
     const rimFireCount = Math.min(12, Math.round((isStage2 ? 7 : 5) * Math.min(2.0, rMul)));
+    const waveStartR = (isStage2 ? 1.7 : 1.4) * rMul;
+    const waveEndR = (isStage2 ? 6.8 : 5.4) * rMul;
+    const waveExp = 1 - Math.exp(-3.8 * 0.34);
+    const patchBurnMul = Math.min(1.3, 1 + (bMul - 1) * 0.16);
     for (let i = 0; i < rimFireCount; i++) {
       const ang = (i / rimFireCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
       const rad = ((isStage2 ? 2.1 : 1.7) + Math.random() * (isStage2 ? 2.4 : 1.8)) * rMul;
-      this.spawnSmolderingPatch(
-        x + Math.cos(ang) * rad,
-        z + Math.sin(ang) * rad,
-        isStage2 ? 1.0 : 0.72,
-        false,
-        bMul,
-      );
+      const normR = Math.max(0, Math.min(0.95, (rad - waveStartR) / Math.max(0.5, waveEndR - waveStartR)));
+      const delay = normR <= 0.02 ? 0 : Math.min(0.32, -Math.log(Math.max(0.05, 1 - normR * waveExp)) / 3.8);
+      const px = x + Math.cos(ang) * rad;
+      const pz = z + Math.sin(ang) * rad;
+      if (delay <= 0.01) {
+        this.spawnSmolderingPatch(px, pz, isStage2 ? 1.0 : 0.72, false, patchBurnMul);
+      } else if (this.delayedFirePatches.length < 32) {
+        this.delayedFirePatches.push({ x: px, z: pz, power: isStage2 ? 1.0 : 0.72, burnRadiusMult: patchBurnMul, delay });
+      }
     }
 
     // Stage 2 Wave 1 — Blazing Ember Fountain + Charred Tumbling Debris (scales count & travel radius!)
@@ -3750,12 +3973,26 @@ export class VfxSystem {
       );
     }
 
-    // Outer smoldering black-flame patches ignited across the Stage 2 Wave 2 Aftershock perimeter!
+    // Outer smoldering black-flame patches ignited as the Stage 2 Wave 2 Aftershock ring passes!
     const afterPatchCount = Math.min(12, Math.round(6 * Math.min(2.0, rMul)));
+    const afterStartR = 2.8 * rMul;
+    const afterEndR = 10.0 * rMul;
+    const afterExp = 1 - Math.exp(-3.1 * 0.44);
+    const afterPatchBurnMul = Math.min(1.3, 1 + (bMul - 1) * 0.16);
     for (let i = 0; i < afterPatchCount; i++) {
       const ang = (i / afterPatchCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.38;
       const rad = (5.4 + Math.random() * 3.2) * rMul;
-      this.spawnSmolderingPatch(x + Math.cos(ang) * rad, z + Math.sin(ang) * rad, 0.88, false, bMul);
+      const normR = Math.max(0, Math.min(0.95, (rad - afterStartR) / Math.max(0.5, afterEndR - afterStartR)));
+      const delay = Math.min(0.42, -Math.log(Math.max(0.05, 1 - normR * afterExp)) / 3.1);
+      if (this.delayedFirePatches.length < 32) {
+        this.delayedFirePatches.push({
+          x: x + Math.cos(ang) * rad,
+          z: z + Math.sin(ang) * rad,
+          power: 0.88,
+          burnRadiusMult: afterPatchBurnMul,
+          delay,
+        });
+      }
     }
   }
 
@@ -4071,11 +4308,11 @@ export class VfxSystem {
         ? Math.round(32 * centerMul * this.particleScale)
         : 0;
 
-    (this.wingtipSparkL.emissionOverTime as ConstantValue).value = sparkRate;
-    (this.wingtipSparkR.emissionOverTime as ConstantValue).value = sparkRate;
-    (this.wingWakeSmokeL.emissionOverTime as ConstantValue).value = tipSmokeRate;
-    (this.wingWakeSmokeR.emissionOverTime as ConstantValue).value = tipSmokeRate;
-    (this.wingWakeSmokeCenter.emissionOverTime as ConstantValue).value = centerSmokeRate;
+    this.setEmitterRate(this.wingtipSparkL, sparkRate);
+    this.setEmitterRate(this.wingtipSparkR, sparkRate);
+    this.setEmitterRate(this.wingWakeSmokeL, tipSmokeRate);
+    this.setEmitterRate(this.wingWakeSmokeR, tipSmokeRate);
+    this.setEmitterRate(this.wingWakeSmokeCenter, centerSmokeRate);
 
     if (tipSmokeRate > 0) {
       const tipRScale = 0.58 * Math.min(1.6, 0.7 + 0.3 * wMul);
@@ -5002,7 +5239,19 @@ export class VfxSystem {
       }
     }
 
-    // 5. Update Layer 3 active smoldering ground fire patches (flickering tongues + rising smoke wisps)
+    // 5. Update Layer 3 active smoldering ground fire patches (flush wave-synced spawns first!)
+    for (let i = this.delayedFirePatches.length - 1; i >= 0; i--) {
+      const pending = this.delayedFirePatches[i];
+      pending.delay -= dt;
+      if (pending.delay <= 0) {
+        this.spawnSmolderingPatch(pending.x, pending.z, pending.power, false, pending.burnRadiusMult);
+        const last = this.delayedFirePatches.length - 1;
+        if (i !== last) {
+          this.delayedFirePatches[i] = this.delayedFirePatches[last];
+        }
+        this.delayedFirePatches.pop();
+      }
+    }
     this.groundFlameUniforms.uTime.value = this.elapsed;
     for (let i = this.firePatches.length - 1; i >= 0; i--) {
       const patch = this.firePatches[i];
@@ -5192,6 +5441,8 @@ export class VfxSystem {
     (this.cometCoreSystem.emissionOverTime as ConstantValue).value = 0;
     this.cometWakeSystem.restart();
     this.cometCoreSystem.restart();
+    this.cometWakeSystem.pause();
+    this.cometCoreSystem.pause();
 
     // Reset Meteor Slam smoky-fiery flight emitters & smoldering craters
     (this.meteorTrailSmokeSystem.emissionOverTime as ConstantValue).value = 0;
@@ -5212,6 +5463,15 @@ export class VfxSystem {
     this.wingWakeSmokeR.restart();
     this.wingWakeSmokeCenter.restart();
     this.slamChargeSmokeSystem.restart();
+    this.meteorTrailSmokeSystem.pause();
+    this.meteorTrailEmberSystem.pause();
+    this.meteorTrailFlameSystem.pause();
+    this.wingtipSparkL.pause();
+    this.wingtipSparkR.pause();
+    this.wingWakeSmokeL.pause();
+    this.wingWakeSmokeR.pause();
+    this.wingWakeSmokeCenter.pause();
+    this.slamChargeSmokeSystem.pause();
     this.wingTier1BlastCooldown = 0;
     this.slamVortexEmitTimer = 0;
     for (let i = 0; i < MAX_SLAM_VORTEX_PARTICLES; i++) {
@@ -5243,8 +5503,16 @@ export class VfxSystem {
     this.breathSmokeSystem.restart();
     this.breathMistSystem.restart();
     this.breathChargeSmokeSystem.restart();
+    this.breathStreamSystem.pause();
+    this.breathSparkSystem.pause();
+    this.breathAshSystem.pause();
+    this.breathSmokeSystem.pause();
+    this.breathMistSystem.pause();
+    this.breathChargeSmokeSystem.pause();
     this.breathScorchEmitTimer = 0;
+    this.breathBurnSampleOffset = 0;
     this.breathCropCharCooldown = 0;
+    this.delayedFirePatches.length = 0;
     this.grassIgniteWispCooldown = 0;
     this.chargeWispEmitTimer = 0;
     for (const patch of this.firePatches) {

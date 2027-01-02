@@ -168,7 +168,7 @@ export function SettingsModal({
     { value: 'low', label: '512' },
     { value: 'medium', label: '1024' },
     { value: 'high', label: '2048' },
-    { value: 'ultra', label: '4096' },
+    { value: 'ultra', label: '2048+' },
   ];
 
   const bloomOptions: ReadonlyArray<{ value: BloomOption; label: string }> = [
@@ -179,9 +179,10 @@ export function SettingsModal({
   ];
 
   const grassOptions: ReadonlyArray<{ value: GrassDensityOption; label: string }> = [
-    { value: 'low', label: '40%' },
-    { value: 'medium', label: '70%' },
-    { value: 'high', label: '100%' },
+    { value: 'low', label: 'LOW' },
+    { value: 'medium', label: 'MED' },
+    { value: 'high', label: 'HIGH' },
+    { value: 'ultra', label: 'ULTRA' },
   ];
 
   const vfxOptions: ReadonlyArray<{ value: VfxParticlesOption; label: string }> = [
@@ -361,7 +362,7 @@ export function SettingsModal({
               />
               <SegmentedRow
                 label="Grass Density"
-                hint="Instanced fibrous meadow & wildflower density"
+                hint="Chunky pixel-art voxel grass & wildflower density"
                 value={graphicsSettings.grassDensity}
                 options={grassOptions}
                 onSelect={(grassDensity) =>

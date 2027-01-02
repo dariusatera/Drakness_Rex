@@ -278,21 +278,6 @@ export function GameHud({
         </div>
       )}
 
-      {/* TPP Free-Cursor Helper Pill */}
-      {isTpp && !hud.pointerLocked && !touchControlsEnabled && (
-        <div className="fixed top-3 left-1/2 -translate-x-1/2 pointer-events-none z-20 hidden md:flex items-center gap-1.5 bg-[#120e1c]/88 border border-[#38bdf8]/70 px-3 py-1 text-[9px] font-pixel text-[#bfe9ff] tracking-wide whitespace-nowrap">
-          <span>TPP 360°</span>
-          <span className="text-[#ffd93b]">·</span>
-          <span>Click to lock mouse</span>
-          <span className="text-[#ffd93b]">·</span>
-          <span>MMB/Alt orbit</span>
-          <span className="text-[#ffd93b]">·</span>
-          <span>Scroll Zoom</span>
-          <span className="text-[#ffd93b]">·</span>
-          <span>[{camKeyLabel}] Iso</span>
-        </div>
-      )}
-
       {/* Top Perimeter Row */}
       <div className="flex items-start justify-between gap-1.5 sm:gap-4">
         <div className="flex flex-col items-start gap-1">
@@ -366,7 +351,8 @@ export function GameHud({
           )}
         </div>
 
-        {/* Top-Right Compact Utility Actions */}
+        {/* Top-Right Compact Utility Actions + TPP Helper Pill */}
+        <div className="flex flex-col items-end gap-1.5 min-w-0">
         <div className="flex items-center gap-1 sm:gap-1.5 pointer-events-auto">
           {isXbox && (
             <div
@@ -546,6 +532,21 @@ export function GameHud({
               <rect x="14" y="5" width="4" height="14" />
             </svg>
           </button>
+        </div>
+
+        {isTpp && !hud.pointerLocked && !touchControlsEnabled && (
+          <div className="pointer-events-none hidden md:flex flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5 bg-[#120e1c]/88 border border-[#38bdf8]/70 px-2.5 py-1 text-[8px] lg:text-[9px] font-pixel text-[#bfe9ff] tracking-wide max-w-full">
+            <span>TPP 360°</span>
+            <span className="text-[#ffd93b]">·</span>
+            <span>Click to lock mouse</span>
+            <span className="text-[#ffd93b]">·</span>
+            <span>MMB/Alt orbit</span>
+            <span className="text-[#ffd93b]">·</span>
+            <span>Scroll Zoom</span>
+            <span className="text-[#ffd93b]">·</span>
+            <span>[{camKeyLabel}] Iso</span>
+          </div>
+        )}
         </div>
       </div>
 

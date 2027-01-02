@@ -1,10 +1,7 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { FastSelectiveBloom } from './fastBloom';
 import { SoundEngine } from './audio';
+import { computeTppFogBounds } from './chunkManager';
 import { BuildingDamageEvent, FarmWorld } from './farmWorld';
 import {
   pickActiveGamepad,
@@ -36,6 +33,8 @@ import { SlotInputRouter } from './slotInputRouter';
 import {
   BLOOM_RADII,
   BLOOM_STRENGTHS,
+  detectMobileGraphicsDefault,
+  getTppDrawRadiusChunks,
   GRASS_DENSITY_FACTORS,
   GraphicsSettings,
   loadGraphicsSettings,
@@ -157,13 +156,13 @@ export class SmokeBeastEngine {
   private readonly fireLightA: THREE.PointLight;
   private readonly fireLightB: THREE.PointLight;
 
-  // Selective HDR Bloom post-processing pipeline (HalfFloatType + NearestFilter pixel-art safe)
-  private readonly composer: EffectComposer;
-  private readonly renderPass: RenderPass;
-  private readonly bloomPass: UnrealBloomPass;
-  private readonly outputPass: OutputPass;
+  // Fused Dual-Kawase Selective HDR Bloom pipeline (single HalfFloat RT + 4 mip RTs + fused ACES/sRGB)
+  private readonly isMobileDevice: boolean = detectMobileGraphicsDefault();
+  private readonly bloomPipeline: FastSelectiveBloom;
   private graphicsSettings: GraphicsSettings;
   private lastShadowHalfSize = BASE_SHADOW_HALF_EXTENT;
+  private lastShadowCenterX = 0;
+  private lastShadowCenterZ = 0;
 
   // Pooled dynamic combat fire light animation state
   private craterLightX = 0;
@@ -246,7 +245,49 @@ export class SmokeBeastEngine {
   private elapsed = 0;
   private lastTime = 0;
   private hudThrottle = 0;
-  private breathBurnFront = 1.2;
+  private breathBurnFront = 0;
+  private lastBreathOriginX = 0;
+  private lastBreathOriginZ = 0;
+  private lastBreathDirX = 0;
+  private lastBreathDirZ = 1;
+  private lastBreathBeamLen = 4.6;
+  private lastBreathCastAge = 0;
+  private readonly breathParticleBrushCb = (
+    bx: number,
+    bz: number,
+    r: number,
+    heatDelta: number,
+    charDelta: number,
+    maxHeat: number,
+    maxChar: number,
+  ): void => {
+    this.farm.burnMask.addBurnBrush(bx, bz, r, heatDelta, charDelta, maxHeat, maxChar);
+  };
+  private readonly meteorBurnWaves: Array<{
+    active: boolean;
+    x: number;
+    z: number;
+    startR: number;
+    endR: number;
+    prevR: number;
+    drag: number;
+    age: number;
+    duration: number;
+    heat: number;
+    char: number;
+  }> = Array.from({ length: 4 }, () => ({
+    active: false,
+    x: 0,
+    z: 0,
+    startR: 0,
+    endR: 0,
+    prevR: 0,
+    drag: 3.8,
+    age: 0,
+    duration: 0.34,
+    heat: 0,
+    char: 0,
+  }));
   private frameId = 0;
   private disposed = false;
 
@@ -275,12 +316,13 @@ export class SmokeBeastEngine {
       antialias: false,
       powerPreference: 'high-performance',
       alpha: false,
+      stencil: false,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.06;
     this.renderer.setPixelRatio(1);
-    const initialShadowSize = SHADOW_MAP_SIZES[this.graphicsSettings.shadowQuality];
+    const initialShadowSize = Math.min(2048, SHADOW_MAP_SIZES[this.graphicsSettings.shadowQuality]);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && initialShadowSize > 0;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -293,15 +335,10 @@ export class SmokeBeastEngine {
     canvas.dataset.testid = 'smoke-beast-canvas';
     this.container.appendChild(canvas);
 
-    // 2. Golden-Afternoon Pastel Countryside Scene & Restrained Environment Map
+    // 2. Golden-Afternoon Pastel Countryside Scene (zero PMREM/IBL overhead — matte Lambert/Phong lighting!)
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#7aa647');
     this.scene.fog = new THREE.Fog('#b4cd92', 92, 165);
-
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.24; // Keeps matte .glb buildings pastel & strictly < 1.05 bloom threshold
-    pmrem.dispose();
 
     // 3-Layer Golden-Afternoon vs. Cool Pastel-Shadow Lighting Rig:
     // Layer 2: Cool sky-blue-lavender top light + warm grassy meadow bounce
@@ -365,42 +402,18 @@ export class SmokeBeastEngine {
     this.tppCamera = new THREE.PerspectiveCamera(52, aspect, 0.4, 340);
     this.activeCamera = this.isoCamera;
 
-    // 4. Selective HDR Bloom Post-Processing Pipeline (HalfFloatType + NearestFilter pixel-art safe)
+    // 4. Fused Dual-Kawase Selective HDR Bloom Pipeline (single HalfFloat RT + 4 tiny mip targets)
     const { renderW, renderH } = this.computeRenderDimensions(width, height);
-    const supportsHalfFloat =
-      !this.isSoftwareGl &&
-      (this.renderer.capabilities.isWebGL2 ||
-        this.renderer.extensions.has('EXT_color_buffer_half_float'));
-    const composerTarget = new THREE.WebGLRenderTarget(renderW, renderH, {
-      type: supportsHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
-      minFilter: THREE.NearestFilter,
-      magFilter: THREE.NearestFilter,
-      format: THREE.RGBAFormat,
-      generateMipmaps: false,
-      depthBuffer: true,
-    });
+    const { bloomW, bloomH } = this.computeBloomDimensions(renderW, renderH);
     this.renderer.setSize(renderW, renderH, false);
 
-    this.composer = new EffectComposer(this.renderer, composerTarget);
-    this.composer.setPixelRatio(1);
-    this.composer.setSize(renderW, renderH);
-
-    this.renderPass = new RenderPass(this.scene, this.activeCamera);
-    const { bloomW, bloomH } = this.computeBloomDimensions(renderW, renderH);
-    this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(bloomW, bloomH),
-      BLOOM_STRENGTHS[this.graphicsSettings.bloom],
-      BLOOM_RADII[this.graphicsSettings.bloom],
-      SELECTIVE_BLOOM_THRESHOLD,
-    );
-    this.bloomPass.enabled = !this.isSoftwareGl && this.graphicsSettings.bloom !== 'off';
-    this.outputPass = new OutputPass();
-
-    this.composer.addPass(this.renderPass);
-    this.composer.addPass(this.bloomPass);
-    this.composer.addPass(this.outputPass);
-    // Keep bloom blur pyramid at its capped performance resolution after composer.setSize()
-    this.bloomPass.setSize(bloomW, bloomH);
+    this.bloomPipeline = new FastSelectiveBloom(this.renderer, renderW, renderH, bloomW, bloomH, {
+      strength: BLOOM_STRENGTHS[this.graphicsSettings.bloom],
+      radius: BLOOM_RADII[this.graphicsSettings.bloom],
+      threshold: SELECTIVE_BLOOM_THRESHOLD,
+      isSoftwareGl: this.isSoftwareGl,
+    });
+    this.bloomPipeline.enabled = !this.isSoftwareGl && this.graphicsSettings.bloom !== 'off';
 
     // 5. Build world, Smoke Beast, VFX, and Sound
     this.farm = new FarmWorld();
@@ -463,9 +476,18 @@ export class SmokeBeastEngine {
     this.input = createEmptyInput();
     this.destruction = createInitialDestructionStats(this.farm.getTotalBuildingCount());
 
-    this.camTargetX = this.beastState.x - 1.5;
-    this.camTargetZ = this.beastState.z - 2.5;
+    this.camTargetX = this.beastState.x;
+    this.camTargetZ = this.beastState.z;
+    this.syncViewDistanceAndFog();
     this.applyCameraTransform(0, 0);
+    this.farm.updateVisibilityAndLod(
+      this.activeCamera,
+      this.beastState.x,
+      this.beastState.z,
+      this.lastShadowCenterX,
+      this.lastShadowCenterZ,
+      this.lastShadowHalfSize,
+    );
 
     // Pre-warm shaders on GPU
     if (!this.isSoftwareGl) {
@@ -548,8 +570,8 @@ export class SmokeBeastEngine {
     bloomW: number;
     bloomH: number;
   } {
-    // Cap UnrealBloomPass internal Gaussian pyramid to <= 480px wide (~4-8x faster fill-rate on High/Ultra with identical soft glow!)
-    const maxW = 480;
+    // Cap Dual-Kawase bloom base pyramid tightly (360px desktop / 288px mobile) for silky soft glow at low fill cost
+    const maxW = this.isMobileDevice ? 288 : 360;
     if (renderW <= maxW) {
       return { bloomW: renderW, bloomH: renderH };
     }
@@ -576,9 +598,8 @@ export class SmokeBeastEngine {
 
     const { renderW, renderH } = this.computeRenderDimensions(width, height);
     this.renderer.setSize(renderW, renderH, false);
-    this.composer.setSize(renderW, renderH);
     const { bloomW, bloomH } = this.computeBloomDimensions(renderW, renderH);
-    this.bloomPass.setSize(bloomW, bloomH);
+    this.bloomPipeline.setSize(renderW, renderH, bloomW, bloomH);
   }
 
   public getGraphicsSettings(): GraphicsSettings {
@@ -605,8 +626,8 @@ export class SmokeBeastEngine {
     }
 
     // 2. Shadow Quality & Softness (disposes old shadow map before recreating!)
-    const prevShadowSize = SHADOW_MAP_SIZES[prev.shadowQuality];
-    const nextShadowSize = SHADOW_MAP_SIZES[next.shadowQuality];
+    const prevShadowSize = Math.min(2048, SHADOW_MAP_SIZES[prev.shadowQuality]);
+    const nextShadowSize = Math.min(2048, SHADOW_MAP_SIZES[next.shadowQuality]);
     const prevShadowEnabled = this.renderer.shadowMap.enabled;
     const nextShadowEnabled = !this.isSoftwareGl && nextShadowSize > 0;
 
@@ -649,10 +670,10 @@ export class SmokeBeastEngine {
     }
 
     // 3. Selective HDR Bloom (completely bypassed when Off for max mobile FPS)
-    this.bloomPass.strength = BLOOM_STRENGTHS[next.bloom];
-    this.bloomPass.radius = BLOOM_RADII[next.bloom];
-    this.bloomPass.threshold = SELECTIVE_BLOOM_THRESHOLD;
-    this.bloomPass.enabled = !this.isSoftwareGl && next.bloom !== 'off';
+    this.bloomPipeline.strength = BLOOM_STRENGTHS[next.bloom];
+    this.bloomPipeline.radius = BLOOM_RADII[next.bloom];
+    this.bloomPipeline.threshold = SELECTIVE_BLOOM_THRESHOLD;
+    this.bloomPipeline.enabled = !this.isSoftwareGl && next.bloom !== 'off';
 
     // 4. Dynamic Combat Fire PointLights + Cool Back-Rim Fill
     this.rimLight.intensity = next.dynamicLights ? 0.38 : 0;
@@ -663,6 +684,7 @@ export class SmokeBeastEngine {
 
     // 5. Grass & Wildflower Density (O(1) InstancedMesh.count update, ZERO reallocation!)
     this.farm.setGrassDensity(GRASS_DENSITY_FACTORS[next.grassDensity]);
+    this.syncViewDistanceAndFog();
 
     // 6. VFX Particle Quality
     this.vfx.setParticleQuality(next.vfxParticles);
@@ -705,6 +727,24 @@ export class SmokeBeastEngine {
     this.emitHud();
   };
 
+  private syncViewDistanceAndFog(): void {
+    const tppRadius = getTppDrawRadiusChunks(this.graphicsSettings);
+    this.farm.setViewConfig(this.cameraMode, tppRadius);
+    if (this.cameraMode === 'tpp') {
+      const { near, far, cameraFar } = computeTppFogBounds(tppRadius);
+      // 100% sky-matched atmospheric horizon fog blending completely before outer chunk edge
+      this.scene.background = new THREE.Color('#dce8f2');
+      this.scene.fog = new THREE.Fog('#dce8f2', near, far);
+      if (Math.abs(this.tppCamera.far - cameraFar) > 0.5) {
+        this.tppCamera.far = cameraFar;
+        this.tppCamera.updateProjectionMatrix();
+      }
+    } else {
+      this.scene.background = new THREE.Color('#7aa647');
+      this.scene.fog = new THREE.Fog('#b4cd92', 110, 190);
+    }
+  }
+
   public setCameraMode(mode: CameraMode, requestLock = false): void {
     if (this.cameraMode === mode) {
       if (mode === 'tpp' && requestLock && this.phase === 'playing' && this.inputDevice === 'keyboard') {
@@ -720,19 +760,23 @@ export class SmokeBeastEngine {
       this.tppPitch = 0.42;
       this.tppTargetDistance = 16.5;
       this.tppDistance = 16.5;
-      // Warm golden-afternoon horizon sky for 3D perspective depth
-      this.scene.background = new THREE.Color('#bad4eb');
-      this.scene.fog = new THREE.Fog('#c8dbb8', 78, 185);
       if (requestLock && this.phase === 'playing' && this.inputDevice === 'keyboard') {
         this.requestPointerLockSafe();
       }
     } else {
       this.activeCamera = this.isoCamera;
       this.exitPointerLockSafe();
-      this.scene.background = new THREE.Color('#7aa647');
-      this.scene.fog = new THREE.Fog('#b4cd92', 92, 165);
     }
-    this.renderPass.camera = this.activeCamera;
+    this.syncViewDistanceAndFog();
+    this.applyCameraTransform(0, 0);
+    this.farm.updateVisibilityAndLod(
+      this.activeCamera,
+      this.beastState.x,
+      this.beastState.z,
+      this.lastShadowCenterX,
+      this.lastShadowCenterZ,
+      this.lastShadowHalfSize,
+    );
     this.emitHud();
   }
 
@@ -1332,8 +1376,8 @@ export class SmokeBeastEngine {
         this.tppCamera.fov = 52;
         this.tppCamera.updateProjectionMatrix();
       }
-      if (this.bloomPass.enabled) {
-        this.bloomPass.strength = BLOOM_STRENGTHS[this.graphicsSettings.bloom];
+      if (this.bloomPipeline.enabled) {
+        this.bloomPipeline.strength = BLOOM_STRENGTHS[this.graphicsSettings.bloom];
       }
     }
     // Freeze shadow-map re-renders while paused to eliminate unnecessary 2K/4K depth passes behind modals
@@ -1438,7 +1482,11 @@ export class SmokeBeastEngine {
     this.clearHeldInputs();
     this.stompCamDip = 0;
     this.stompCamVel = 0;
-    this.breathBurnFront = 1.2;
+    this.breathBurnFront = 0;
+    this.lastBreathCastAge = 0;
+    for (let i = 0; i < this.meteorBurnWaves.length; i++) {
+      this.meteorBurnWaves[i].active = false;
+    }
     this.craterLightPower = 0;
     this.craterLightAge = 0;
     this.fireLightA.intensity = 0;
@@ -1458,11 +1506,21 @@ export class SmokeBeastEngine {
       this.tppCamera.fov = 52;
       this.tppCamera.updateProjectionMatrix();
     }
-    if (this.bloomPass.enabled) {
-      this.bloomPass.strength = BLOOM_STRENGTHS[this.graphicsSettings.bloom];
+    if (this.bloomPipeline.enabled) {
+      this.bloomPipeline.strength = BLOOM_STRENGTHS[this.graphicsSettings.bloom];
     }
     this.camTargetX = this.beastState.x;
     this.camTargetZ = this.beastState.z;
+    this.syncViewDistanceAndFog();
+    this.applyCameraTransform(0, 0);
+    this.farm.updateVisibilityAndLod(
+      this.activeCamera,
+      this.beastState.x,
+      this.beastState.z,
+      this.lastShadowCenterX,
+      this.lastShadowCenterZ,
+      this.lastShadowHalfSize,
+    );
     this.emitHud();
   }
 
@@ -1506,6 +1564,20 @@ export class SmokeBeastEngine {
           );
         }
         this.bumpCombo(1);
+      },
+      onTreeFall: (
+        x: number,
+        canopyY: number,
+        z: number,
+        dirX: number,
+        dirZ: number,
+        scale: number,
+      ) => {
+        this.sound.playWoodBreak();
+        this.rumble('wood');
+        this.vfx.spawnTreeSnapVfx(x, canopyY, z, dirX, dirZ, scale);
+        this.beastState.trauma = Math.min(1, this.beastState.trauma + 0.16);
+        this.bumpCombo(2);
       },
       onBuildingDamage: (ev: BuildingDamageEvent) => {
         this.sound.playStructureDamage(ev.material);
@@ -1557,6 +1629,44 @@ export class SmokeBeastEngine {
         this.bumpCombo(ev.tier === 3 ? 8 : 4);
       },
     };
+  }
+
+  private queueMeteorBurnWave(
+    x: number,
+    z: number,
+    startR: number,
+    endR: number,
+    drag: number,
+    duration: number,
+    heat: number,
+    char: number,
+  ): void {
+    let slot = this.meteorBurnWaves[0];
+    let bestFrac = -1;
+    for (let i = 0; i < this.meteorBurnWaves.length; i++) {
+      const candidate = this.meteorBurnWaves[i];
+      if (!candidate.active) {
+        slot = candidate;
+        break;
+      }
+      const frac = candidate.age / Math.max(0.01, candidate.duration);
+      if (frac > bestFrac) {
+        bestFrac = frac;
+        slot = candidate;
+      }
+    }
+    slot.active = true;
+    slot.x = x;
+    slot.z = z;
+    slot.startR = startR;
+    slot.endR = endR;
+    slot.prevR = startR;
+    slot.drag = drag;
+    slot.age = 0;
+    slot.duration = duration;
+    slot.heat = heat;
+    slot.char = char;
+    this.farm.burnMask.stampBurnRing(x, z, 0, startR, endR, heat, char);
   }
 
   private triggerCraterFireLight(x: number, z: number, power: number, duration: number): void {
@@ -1666,15 +1776,17 @@ export class SmokeBeastEngine {
       );
     }
 
-    // Tight camera-following directional shadow frustum with exact light-space texel snapping
-    const shadowHalf =
+    // Tight camera-following directional shadow frustum capped strictly at ±28u (sharp 2048x2048 PCFSoft, locked 60 FPS)
+    const shadowHalf = Math.min(
+      28,
       BASE_SHADOW_HALF_EXTENT *
-      Math.max(
-        1.0,
-        this.cameraMode === 'tpp'
-          ? this.tppDistance / 17.5
-          : this.camZoomFactor / Math.max(0.62, this.isoUserZoom),
-      );
+        Math.max(
+          1.0,
+          this.cameraMode === 'tpp'
+            ? this.tppDistance / 17.5
+            : this.camZoomFactor / Math.max(0.62, this.isoUserZoom),
+        ),
+    );
     if (Math.abs(shadowHalf - this.lastShadowHalfSize) > 0.15) {
       this.lastShadowHalfSize = shadowHalf;
       this.dirLight.shadow.camera.left = -shadowHalf;
@@ -1686,7 +1798,19 @@ export class SmokeBeastEngine {
 
     const mapSize = Math.max(256, this.dirLight.shadow.mapSize.width || 1024);
     const texelSize = (this.lastShadowHalfSize * 2) / mapSize;
-    _shadowCenter.set(this.camTargetX, 0, this.camTargetZ);
+    if (this.cameraMode === 'tpp') {
+      // Shift TPP shadow frustum forward along horizontal camera look direction so crisp shadows cover the visible view!
+      const effYaw = this.tppYaw + this.cinematicYawOffset;
+      _shadowCenter.set(
+        this.camTargetX - Math.sin(effYaw) * 10.0,
+        0,
+        this.camTargetZ - Math.cos(effYaw) * 10.0,
+      );
+    } else {
+      _shadowCenter.set(this.camTargetX, 0, this.camTargetZ);
+    }
+    this.lastShadowCenterX = _shadowCenter.x;
+    this.lastShadowCenterZ = _shadowCenter.z;
     const u = Math.round(_shadowCenter.dot(SUN_RIGHT) / texelSize) * texelSize;
     const v = Math.round(_shadowCenter.dot(SUN_UP) / texelSize) * texelSize;
     const w = _shadowCenter.dot(SUN_DIR);
@@ -1901,7 +2025,7 @@ export class SmokeBeastEngine {
         this.beastState,
         this.input,
         simDt,
-        this.farm.buildings,
+        this.farm.getNearbyBuildingColliders(this.beastState.x, this.beastState.z, 14),
         mods,
         activeYaw,
       );
@@ -1973,7 +2097,8 @@ export class SmokeBeastEngine {
 
       if (events.breathFired) {
         const { dirX, dirZ, power, fullCharge } = events.breathFired;
-        this.breathBurnFront = 1.2;
+        this.breathBurnFront = 0;
+        this.lastBreathCastAge = 0;
         this.sound.playBreathFire(power, this.beastState.actionDuration, fullCharge);
         this.rumble('breath_fire');
         if (!this.beastRig.getMouthWorldPosition(_mouthPos)) {
@@ -2056,7 +2181,17 @@ export class SmokeBeastEngine {
           this.sound.playStage2ImpactWave1();
           this.vfx.spawnMeteorCrater(x, z, 2, impactRadiusMult, mods.burnRadiusMult);
           this.triggerCraterFireLight(x, z, 11.2, 4.8);
-          this.farm.burnMask.stampBurn(x, z, 7.2 * mods.burnRadiusMult * impactRadiusMult, 1.0, 1.0);
+          const stage2BurnBonus = Math.min(1.22, 1 + (mods.burnRadiusMult - 1) * 0.16);
+          this.queueMeteorBurnWave(
+            x,
+            z,
+            1.7 * impactRadiusMult,
+            6.8 * impactRadiusMult * stage2BurnBonus,
+            3.8,
+            0.34,
+            1.0,
+            1.0,
+          );
           this.farm.applyDestructionArea(
             x,
             z,
@@ -2075,7 +2210,17 @@ export class SmokeBeastEngine {
           this.sound.playMeteorSlam();
           this.vfx.spawnMeteorCrater(x, z, 1, impactRadiusMult, stage1BurnScale);
           this.triggerCraterFireLight(x, z, 5.4, 2.2);
-          this.farm.burnMask.stampBurn(x, z, 5.5 * stage1BurnScale * impactRadiusMult, 0.65, 0.9);
+          const stage1BurnBonus = Math.min(1.18, 1 + (mods.burnRadiusMult - 1) * 0.14);
+          this.queueMeteorBurnWave(
+            x,
+            z,
+            1.4 * impactRadiusMult,
+            5.4 * impactRadiusMult * stage1BurnBonus,
+            3.8,
+            0.34,
+            0.65,
+            0.9,
+          );
           this.farm.applyDestructionArea(
             x,
             z,
@@ -2093,7 +2238,7 @@ export class SmokeBeastEngine {
           this.beastState.x,
           this.beastState.z,
           BEAST_COLLISION_RADIUS,
-          this.farm.buildings,
+          this.farm.getNearbyBuildingColliders(this.beastState.x, this.beastState.z, 14),
         );
         if (postImpactCol.hitId !== null) {
           const clamped = clampWorldPos(postImpactCol.x, postImpactCol.z);
@@ -2119,10 +2264,14 @@ export class SmokeBeastEngine {
         this.meteorForm.onSlamAftershock(x, z, aftershockRadiusMult);
         this.vfx.spawnMeteorAftershock(x, z, aftershockRadiusMult, mods.burnRadiusMult);
         this.triggerCraterFireLight(x, z, 11.8, 5.0);
-        this.farm.burnMask.stampBurn(
+        const afterBurnBonus = Math.min(1.22, 1 + (mods.burnRadiusMult - 1) * 0.16);
+        this.queueMeteorBurnWave(
           x,
           z,
-          10.6 * mods.burnRadiusMult * aftershockRadiusMult,
+          2.8 * aftershockRadiusMult,
+          10.0 * aftershockRadiusMult * afterBurnBonus,
+          3.1,
+          0.44,
           0.85,
           0.85,
         );
@@ -2262,7 +2411,7 @@ export class SmokeBeastEngine {
             this.beastState.x,
             this.beastState.z,
             BEAST_COLLISION_RADIUS + 0.3,
-            this.farm.buildings,
+            this.farm.getNearbyBuildingColliders(this.beastState.x, this.beastState.z, 14),
           );
           if (resolved.hitId !== null) {
             const clamped = clampWorldPos(resolved.x, resolved.z);
@@ -2360,6 +2509,30 @@ export class SmokeBeastEngine {
     const previewSlamRadiusMult = getEffectiveSlamAftershockMult(mods);
     const previewPeakY = BEAST_LEAP_STAGE2_HEIGHT * getEffectiveSlamHeightMult(mods, 2);
     this.meteorForm.update(this.beastState, this.elapsed, dt, previewSlamRadiusMult, previewPeakY);
+    if (this.phase === 'playing') {
+      for (let i = 0; i < this.meteorBurnWaves.length; i++) {
+        const w = this.meteorBurnWaves[i];
+        if (!w.active) continue;
+        w.age += dt;
+        const clampedAge = Math.min(w.age, w.duration);
+        const denom = 1 - Math.exp(-w.drag * w.duration);
+        const frac = denom > 1e-4 ? (1 - Math.exp(-w.drag * clampedAge)) / denom : 1;
+        const curR = w.startR + (w.endR - w.startR) * frac;
+        this.farm.burnMask.stampBurnRing(
+          w.x,
+          w.z,
+          Math.max(0, w.prevR - 0.9),
+          curR,
+          w.endR,
+          w.heat,
+          w.char,
+        );
+        w.prevR = curR;
+        if (w.age >= w.duration) {
+          w.active = false;
+        }
+      }
+    }
     this.wingForm.update(this.beastState, this.elapsed, dt, mods.wingWidthMult);
     const meteorTel = this.meteorForm.getFlightTelemetry(_meteorCorePos, _meteorVelDir);
     const wingTel = this.wingForm.getTelemetry(this.beastState, _wingCorePos, _wingTipL, _wingTipR);
@@ -2390,9 +2563,9 @@ export class SmokeBeastEngine {
       );
     }
 
-    // Advance live traveling burn wavefront strictly synced to moving Black Flame billows (1.2u -> maxRange over ~0.36-0.44s)
+    // Track live Black Flame Breath reach from real rolling particle positions (zero fake easing curve)
     const isFiringBreath = this.phase === 'playing' && this.beastState.action === 'breath_fire';
-    let breathBeamLen = 4.6;
+    let breathBeamLen = this.lastBreathBeamLen;
     if (isFiringBreath) {
       const power = this.beastState.breathPower;
       const isQuick = power < BEAST_BREATH_MIN_CHARGE;
@@ -2401,12 +2574,17 @@ export class SmokeBeastEngine {
           ? 4.6
           : BEAST_BREATH_MIN_LENGTH + power * (BEAST_BREATH_MAX_LENGTH - BEAST_BREATH_MIN_LENGTH)) *
         mods.breathLengthMult;
-      const travelDur = isQuick ? 0.24 : 0.36 + power * 0.08;
-      const reachT = Math.min(1, this.beastState.actionTimer / travelDur);
-      const easedReach = 1 - Math.pow(1 - reachT, 1.65);
-      this.breathBurnFront = 1.2 + (breathBeamLen - 1.2) * easedReach;
+      this.lastBreathOriginX = _mouthPos.x;
+      this.lastBreathOriginZ = _mouthPos.z;
+      this.lastBreathDirX = this.beastState.breathDirX;
+      this.lastBreathDirZ = this.beastState.breathDirZ;
+      this.lastBreathBeamLen = breathBeamLen;
+      this.lastBreathCastAge = this.beastState.actionTimer + 0.05;
+    } else if (this.phase === 'playing' && this.vfx.hasActiveBlackFlameParticles()) {
+      this.lastBreathCastAge += dt;
     } else {
-      this.breathBurnFront = 1.2;
+      this.breathBurnFront = 0;
+      this.lastBreathCastAge = 0;
     }
 
     this.vfx.syncBlackFlame(
@@ -2420,78 +2598,27 @@ export class SmokeBeastEngine {
     );
     this.updateDynamicFireLights(dt, meteorTel);
 
-    // Sweeping Black Flame cone destruction hitbox & sequential rolling brush burn while firing
+    // Sweeping Black Flame cone destruction hitbox synced to the live rolling flame front
     if (isFiringBreath) {
       const power = this.beastState.breathPower;
       const beamLen = breathBeamLen;
+      const activeConeLen = Math.min(beamLen, Math.max(1.8, this.breathBurnFront + 0.9));
       const halfAngle = THREE.MathUtils.degToRad((20 + power * 8) * mods.breathAngleMult);
       const dirX = this.beastState.breathDirX;
       const dirZ = this.beastState.breathDirZ;
-      const perpX = -dirZ;
-      const perpZ = dirX;
       const breathDmg = 1 + mods.breathDamageBonus + mods.globalDamageBonus;
       this.farm.applyDestructionCone(
         _mouthPos.x,
         _mouthPos.z,
         dirX,
         dirZ,
-        beamLen,
+        activeConeLen,
         halfAngle,
         this.destruction,
         this.breathHitCallbacks,
         breathDmg,
         power >= 0.85 ? 0.24 : 0.32,
       );
-
-      // Incremental rolling circular brush strokes between 1.2u and breathBurnFront (ZERO instant full-cone pop!)
-      const lifeP = Math.min(
-        1,
-        this.beastState.actionTimer / Math.max(0.01, this.beastState.actionDuration),
-      );
-      const tailFade = lifeP > 0.72 ? Math.max(0, 1 - (lifeP - 0.72) / 0.28) : 1.0;
-      if (tailFade > 0.12) {
-        const front = this.breathBurnFront;
-        const span = Math.max(0, front - 1.2);
-        const burnScale = Math.min(1.65, Math.sqrt(Math.max(0.6, mods.burnRadiusMult)));
-        const steps = span < 0.35 ? 0 : Math.ceil(span / Math.max(1.15, 1.35 * burnScale));
-        const maxDistSpan = Math.max(1.0, beamLen - 1.2);
-        const tanHalf = Math.tan(halfAngle);
-        const baseHeatAdd = 5.4 * dt * tailFade;
-        const baseCharAdd = 4.6 * dt * tailFade;
-
-        for (let i = 0; i <= steps; i++) {
-          const sampleD = steps === 0 ? 1.2 : 1.2 + span * (i / steps);
-          const distFrac = Math.max(0, Math.min(1, (sampleD - 1.2) / maxDistSpan));
-          // Match the full visual width of the widened rolling Black Flame fan seamlessly!
-          const coneHalfW = 0.65 + sampleD * tanHalf * 0.78;
-          const brushR = (1.35 + distFrac * 1.1) * burnScale;
-          const leadSoft = sampleD > front - 1.6 ? 0.72 : 1.0;
-
-          // Dynamic gap-free lateral brush fan (NEVER leaves 3 separated stripes even at max width/range!)
-          const spanW = coneHalfW * 1.72;
-          const laneCount =
-            sampleD < 2.6 ? 1 : Math.min(9, Math.max(3, Math.ceil(spanW / (brushR * 1.02)) + 1));
-          for (let k = 0; k < laneCount; k++) {
-            const lf = laneCount === 1 ? 0 : -0.86 + (1.72 * k) / (laneCount - 1);
-            const lateralPos = lf * coneHalfW + (Math.random() - 0.5) * (0.35 + distFrac * 0.55);
-            const alongJitter = (Math.random() - 0.5) * 0.4;
-            const bx = _mouthPos.x + dirX * (sampleD + alongJitter) + perpX * lateralPos;
-            const bz = _mouthPos.z + dirZ * (sampleD + alongJitter) + perpZ * lateralPos;
-            // Slightly softer outer wings so edges stay ragged & organic like a real flame fan
-            const edgeRatio = Math.abs(lf) / 0.86;
-            const wingFactor = 1.0 - edgeRatio * 0.22;
-            this.farm.burnMask.addBurnBrush(
-              bx,
-              bz,
-              brushR,
-              baseHeatAdd * leadSoft * wingFactor,
-              baseCharAdd * leadSoft * wingFactor,
-              1.0,
-              0.96,
-            );
-          }
-        }
-      }
     }
 
     // Living dark smoky wind ambient bed scaled by action intensity (silent on title/pause/mute)
@@ -2516,6 +2643,9 @@ export class SmokeBeastEngine {
     const isWingSkimming = this.beastState.action === 'wing_dash';
     this.farm.setGrassPartingRadius(isWingSkimming ? 4.25 * mods.wingWidthMult : 2.45);
     const grassPartY = isWingSkimming ? 0.2 : this.beastState.y;
+
+    const tppLookX = this.cameraMode === 'tpp' ? -Math.sin(this.tppYaw) : undefined;
+    const tppLookZ = this.cameraMode === 'tpp' ? -Math.cos(this.tppYaw) : undefined;
 
     this.farm.update(
       dt,
@@ -2548,6 +2678,13 @@ export class SmokeBeastEngine {
       (gx, gz) => {
         this.vfx.emitGrassIgniteWisp(gx, gz);
       },
+      tppLookX,
+      tppLookZ,
+      (tx, tz, tScale) => {
+        this.sound.playWoodBreak();
+        this.vfx.spawnTreeFallSlamVfx(tx, tz, tScale);
+        this.farm.burnMask.stampBurn(tx, tz, 1.8 * tScale, 0.72, 0.82);
+      },
     );
 
     this.vfx.update(dt, this.elapsed, (wx, wz, dx, dz) => {
@@ -2564,6 +2701,25 @@ export class SmokeBeastEngine {
         0.24,
       );
     });
+
+    // Stamp ground scorching directly beneath live rendered Black Flame particles (zero lag/lead!)
+    if (
+      this.phase === 'playing' &&
+      (isFiringBreath || this.vfx.hasActiveBlackFlameParticles())
+    ) {
+      this.breathBurnFront = this.vfx.stampBlackFlameFromParticles(
+        this.lastBreathOriginX,
+        this.lastBreathOriginZ,
+        this.lastBreathDirX,
+        this.lastBreathDirZ,
+        dt,
+        this.lastBreathCastAge,
+        this.lastBreathBeamLen,
+        mods.breathLengthMult,
+        mods.burnRadiusMult,
+        this.breathParticleBrushCb,
+      );
+    }
 
     // Apply Skill Tree Destruction Score & XP multiplier and check for Level-Up
     const gainedDestruction = this.destruction.total - prevDestructionTotal;
@@ -2700,8 +2856,8 @@ export class SmokeBeastEngine {
     if (this.cinematicBloomBoost > 0) {
       this.cinematicBloomBoost *= Math.exp(-5.2 * dt);
       if (this.cinematicBloomBoost < 0.004) this.cinematicBloomBoost = 0;
-      if (this.bloomPass.enabled) {
-        this.bloomPass.strength =
+      if (this.bloomPipeline.enabled) {
+        this.bloomPipeline.strength =
           BLOOM_STRENGTHS[this.graphicsSettings.bloom] + this.cinematicBloomBoost;
       }
     }
@@ -2723,6 +2879,14 @@ export class SmokeBeastEngine {
     const shakeX = shakeMag > 0.001 ? Math.sin(this.elapsed * 62) * shakeMag : 0;
     const shakeY = shakeMag > 0.001 ? Math.cos(this.elapsed * 77) * shakeMag * 0.75 : 0;
     this.applyCameraTransform(shakeX, shakeY - this.stompCamDip);
+    this.farm.updateVisibilityAndLod(
+      this.activeCamera,
+      this.beastState.x,
+      this.beastState.z,
+      this.lastShadowCenterX,
+      this.lastShadowCenterZ,
+      this.lastShadowHalfSize,
+    );
 
     // Throttle React HUD updates to ~12 Hz (or ~30 Hz during charge / Cataclysmic cinematic bars)
     this.hudThrottle -= dt;
@@ -2738,14 +2902,8 @@ export class SmokeBeastEngine {
   }
 
   private renderScene(): void {
-    if (this.bloomPass.enabled) {
-      // Selective HDR Bloom pipeline: RenderPass (HalfFloat) -> capped-res UnrealBloomPass -> OutputPass (ACES + sRGB)
-      this.composer.render();
-    } else {
-      // Zero-overhead direct pixel-art render when Bloom is Off (skips 64-bit HalfFloat RT & blit for max mobile FPS!)
-      this.renderer.setRenderTarget(null);
-      this.renderer.render(this.scene, this.activeCamera);
-    }
+    // Fused Dual-Kawase Selective HDR Bloom (or direct pixel-art render when disabled)
+    this.bloomPipeline.render(this.scene, this.activeCamera);
   }
 
   private afterDraw(cb: () => void): void {
@@ -2891,10 +3049,7 @@ export class SmokeBeastEngine {
     this.sound.dispose();
     this.dirLight.shadow.map?.dispose();
     this.dirLight.shadow.mapPass?.dispose();
-    this.bloomPass.dispose();
-    this.outputPass.dispose();
-    this.renderPass.dispose();
-    this.composer.dispose();
+    this.bloomPipeline.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentElement === this.container) {
       this.container.removeChild(this.renderer.domElement);

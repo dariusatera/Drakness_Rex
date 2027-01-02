@@ -46,17 +46,16 @@ import {
   SKILL_COOLDOWNS,
   StepEvents,
   StructureCollider,
-  WORLD_HALF_EXTENT,
 } from './types';
 
 const INV_SQRT2 = Math.SQRT1_2;
 
 export function createInitialBeastState(): BeastState {
-  // Spawn clearly on the open sunlit dirt crossroads facing toward the farm & utility poles
+  // Spawn cleanly at the center of starter_homestead chunk (0, 0)
   return {
-    x: -3.5,
+    x: 0,
     y: 0,
-    z: 3.0,
+    z: 0,
     vx: 0,
     vy: 0,
     vz: 0,
@@ -81,18 +80,18 @@ export function createInitialBeastState(): BeastState {
     slashDirZ: Math.cos(Math.PI * 0.68),
     slashFired: false,
     leapPeakY: BEAST_LEAP_HEIGHT,
-    leapStartX: -3.5,
-    leapStartZ: 3.0,
-    leapTargetX: -3.5,
-    leapTargetZ: 3.0,
+    leapStartX: 0,
+    leapStartZ: 0,
+    leapTargetX: 0,
+    leapTargetZ: 0,
     slamImpacted: false,
     slamCharge: 0,
     slamStage: 1,
     slamApexFlared: false,
     slamAftershockPending: false,
     slamAftershockTimer: 0,
-    slamAftershockX: -3.5,
-    slamAftershockZ: 3.0,
+    slamAftershockX: 0,
+    slamAftershockZ: 0,
     slamRoarFired: false,
     trenchEmitTimer: 0,
     breathCharge: 0,
@@ -198,10 +197,10 @@ export function turnAngleWeighted(
 }
 
 export function clampWorldPos(x: number, z: number): { x: number; z: number } {
-  const limit = WORLD_HALF_EXTENT;
+  // Infinite auto-expanding countryside chunk world: guard only against non-finite coordinates
   return {
-    x: Math.max(-limit, Math.min(limit, x)),
-    z: Math.max(-limit, Math.min(limit, z)),
+    x: Number.isFinite(x) ? x : 0,
+    z: Number.isFinite(z) ? z : 0,
   };
 }
 

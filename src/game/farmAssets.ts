@@ -54,7 +54,7 @@ export const FARM_ASSET_URLS: Record<FarmAssetKey, string> = {
 };
 
 export interface TintableMaterialEntry {
-  mat: THREE.MeshLambertMaterial | THREE.MeshStandardMaterial;
+  mat: THREE.MeshLambertMaterial | THREE.MeshPhongMaterial | THREE.MeshStandardMaterial;
   baseColor: THREE.Color;
 }
 
@@ -66,6 +66,8 @@ export interface FitAssetOptions {
   fitMode?: 'uniform' | 'footprint';
   yawOffset?: number;
   isMetal?: boolean;
+  /** Reuse harmonized materials across clones (trees/props). Leave false for tintable buildings! */
+  shareMaterials?: boolean;
   /** Optional subtle color multiply tint (e.g. second tractor or foliage variation) */
   tintHex?: number;
   /** Slight brightness lift so dark linear-sRGB wood/stone blends with our sunlit pastel farm */
@@ -173,7 +175,12 @@ export class FarmAssetLibrary {
   private readonly loader: GLTFLoader;
   private readonly cache = new Map<FarmAssetKey, THREE.Group>();
   private readonly inFlight = new Map<FarmAssetKey, Promise<THREE.Group | null>>();
+  private readonly sharedMaterialCache = new Map<string, THREE.Material>();
   private disposed = false;
+
+  public getCachedAsset(key: FarmAssetKey): THREE.Group | null {
+    return this.cache.get(key) ?? null;
+  }
 
   constructor() {
     this.loader = new GLTFLoader();
@@ -255,6 +262,17 @@ export class FarmAssetLibrary {
         if (seen) return seen;
 
         const overrideHex = opts.materialColorOverrides?.[orig.name];
+        const shareKey = opts.shareMaterials
+          ? `${orig.uuid}|${opts.isMetal ? 1 : 0}|${brightnessLift}|${opts.tintHex ?? ''}|${overrideHex ?? ''}`
+          : '';
+        if (opts.shareMaterials) {
+          const shared = this.sharedMaterialCache.get(shareKey);
+          if (shared) {
+            clonedMatMap.set(orig, shared);
+            return shared;
+          }
+        }
+
         if (orig instanceof THREE.MeshStandardMaterial && !opts.isMetal) {
           // Convert matte non-metallic PBR materials to lightweight MeshLambertMaterial (~4x faster on mobile/iGPU!)
           const lambert = new THREE.MeshLambertMaterial({
@@ -287,9 +305,56 @@ export class FarmAssetLibrary {
             }
           }
           lambert.needsUpdate = true;
-          tintableMaterials.push({ mat: lambert, baseColor: lambert.color.clone() });
+          if (opts.shareMaterials) {
+            this.sharedMaterialCache.set(shareKey, lambert);
+          } else {
+            tintableMaterials.push({ mat: lambert, baseColor: lambert.color.clone() });
+          }
           clonedMatMap.set(orig, lambert);
           return lambert;
+        }
+
+        if (orig instanceof THREE.MeshStandardMaterial && opts.isMetal) {
+          // Convert metallic PBR materials to lightweight MeshPhongMaterial (keeps sheen, removes GGX + IBL cost!)
+          const phong = new THREE.MeshPhongMaterial({
+            name: orig.name,
+            color: orig.color.clone(),
+            map: orig.map,
+            shininess: 18,
+            specular: new THREE.Color(0x363d45),
+            transparent: orig.transparent,
+            opacity: orig.opacity,
+            alphaTest: orig.alphaTest,
+            side: orig.side,
+            vertexColors: orig.vertexColors,
+          });
+          if (phong.map) {
+            phong.map.colorSpace = THREE.SRGBColorSpace;
+            phong.map.magFilter = THREE.NearestFilter;
+            phong.map.minFilter = THREE.LinearMipmapLinearFilter;
+            phong.map.needsUpdate = true;
+          }
+          if (overrideHex !== undefined) {
+            phong.color.setHex(overrideHex);
+          } else {
+            if (brightnessLift !== 1.0) {
+              phong.color.multiplyScalar(brightnessLift);
+              phong.color.r = Math.min(1, phong.color.r);
+              phong.color.g = Math.min(1, phong.color.g);
+              phong.color.b = Math.min(1, phong.color.b);
+            }
+            if (opts.tintHex !== undefined) {
+              phong.color.multiply(_tintColor);
+            }
+          }
+          phong.needsUpdate = true;
+          if (opts.shareMaterials) {
+            this.sharedMaterialCache.set(shareKey, phong);
+          } else {
+            tintableMaterials.push({ mat: phong, baseColor: phong.color.clone() });
+          }
+          clonedMatMap.set(orig, phong);
+          return phong;
         }
 
         const cloned = orig.clone();
@@ -317,7 +382,11 @@ export class FarmAssetLibrary {
             }
           }
           cloned.needsUpdate = true;
-          tintableMaterials.push({ mat: cloned, baseColor: cloned.color.clone() });
+          if (opts.shareMaterials) {
+            this.sharedMaterialCache.set(shareKey, cloned);
+          } else {
+            tintableMaterials.push({ mat: cloned, baseColor: cloned.color.clone() });
+          }
         } else if (cloned instanceof THREE.MeshLambertMaterial) {
           if (overrideHex !== undefined) {
             cloned.color.setHex(overrideHex);
@@ -329,7 +398,11 @@ export class FarmAssetLibrary {
               cloned.color.multiply(_tintColor);
             }
           }
-          tintableMaterials.push({ mat: cloned, baseColor: cloned.color.clone() });
+          if (opts.shareMaterials) {
+            this.sharedMaterialCache.set(shareKey, cloned);
+          } else {
+            tintableMaterials.push({ mat: cloned, baseColor: cloned.color.clone() });
+          }
         }
 
         clonedMatMap.set(orig, cloned);
@@ -383,11 +456,29 @@ export class FarmAssetLibrary {
       clone.position.y -= _box.min.y;
     }
 
+    // Freeze static child matrices inside wrapper to skip per-frame scene graph recomputation
+    wrapper.updateMatrixWorld(true);
+    clone.traverse((obj) => {
+      obj.updateMatrix();
+      obj.matrixAutoUpdate = false;
+    });
+
     return { group: wrapper, tintableMaterials };
+  }
+
+  public preloadAllAssets(): void {
+    if (this.disposed) return;
+    for (const key of Object.keys(FARM_ASSET_URLS) as FarmAssetKey[]) {
+      void this.loadAsset(key);
+    }
   }
 
   public dispose(): void {
     this.disposed = true;
+    for (const mat of this.sharedMaterialCache.values()) {
+      mat.dispose();
+    }
+    this.sharedMaterialCache.clear();
     for (const template of this.cache.values()) {
       template.traverse((obj) => {
         const mesh = obj as THREE.Mesh;

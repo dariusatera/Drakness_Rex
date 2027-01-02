@@ -145,14 +145,17 @@ Agar identitas visual elemen api-asap hitam konsisten di seluruh serangan T-Rex,
 
 | Skill | Pemicu di `vfxSystem.ts` | Jumlah & Sebaran Patch | Intensitas (`power`) |
 | --- | --- | --- | --- |
-| **Black Flame Breath (`Hold LMB`)** | `syncBlackFlame()` | 1 patch tiap `0.075s` acak di sepanjang kerucut semburan | `state.breathPower` (`0.12 – 1.0`) |
-| **Meteor Slam Stage 1 (`Tap SPACE`)** | `spawnMeteorCrater(x, z, 1)` | 5 patch melingkar di bibir kawah (`radius 1.7 – 3.5`) | `0.72` |
-| **Meteor Slam Stage 2 — Wave 1 (`Hold SPACE`)** | `spawnMeteorCrater(x, z, 2)` | 7 patch melingkar di bibir kawah lava (`radius 2.1 – 4.5`) | `1.00` |
-| **Meteor Slam Stage 2 — Wave 2 Aftershock** | `spawnMeteorAftershock(x, z)` | 6 patch melingkar di perimeter gelombang kejut (`radius 5.4 – 8.6`) | `0.88` |
+| **Black Flame Breath (`Hold LMB`)** | `syncBlackFlame()` + `stampBlackFlameFromParticles()` | 1 patch tiap `0.075s` (dibatasi `<= liveFront - 0.55`) | `state.breathPower` (`0.12 – 1.0`) |
+| **Meteor Slam Stage 1 (`Tap SPACE`)** | `spawnMeteorCrater(x, z, 1)` + `delayedFirePatches` | 5 patch melingkar tiba bersama gelombang asap (`radius 1.7 – 3.5`) | `0.72` |
+| **Meteor Slam Stage 2 — Wave 1 (`Hold SPACE`)** | `spawnMeteorCrater(x, z, 2)` + `delayedFirePatches` | 7 patch melingkar tiba bersama gelombang asap (`radius 2.1 – 4.5`) | `1.00` |
+| **Meteor Slam Stage 2 — Wave 2 Aftershock** | `spawnMeteorAftershock(x, z)` + `delayedFirePatches` | 6 patch melingkar tiba bersama gelombang kejut (`radius 5.4 – 8.6`) | `0.88` |
 | **Smoke Slash (`E`)** | `update()` pada tiap `SlashWave` | 1 patch per gelombang tiap `0.11s` sepanjang lintasan cakar (`p < 0.82`) | `0.58` |
 | **Comet Dash (`RMB / K`)** | `spawnDashTrenchSegment()` | 1 patch di tiap segmen parit dash (otomatis terjarak `>= 1.35u`) | `0.72` |
 | **Comet Dash Stage 2 — Wing Skim (`Hold SPACE + RMB / K`)** | `spawnWingUnfurlBurst()`, `spawnWingSkimWake()`, `spawnWingBrakingSkidFan()` | 1 patch di launch + staggered kiri/tengah/kanan sepanjang jalur 7.0u + 2 patch di titik rem | `0.85` |
 | **Ferocious Bite (`Tap LMB`)** | `spawnBiteSnapVfx()` | 1 patch tepat di bawah titik hantaman rahang (`mouth + dir * 1.05`) | `0.48` |
+
+> [!IMPORTANT]
+> **Sinkronisasi Gosong Progresif & Anti Double-Multiplication:** aturan lengkap agar gosong tanah (`WorldBurnMask`) dan bara pinggir (`delayedFirePatches`) selalu merambat serempak dengan partikel api/gelombang asap — termasuk redaman `burnRadiusMult` saat Skill Tree di-upgrade — didokumentasikan di [SKILL_GROUND_BURN_RULES.md](SKILL_GROUND_BURN_RULES.md). Wajib ikuti aturan tersebut untuk setiap skill baru.
 
 ---
 
@@ -173,4 +176,5 @@ Cabang kombo berkecepatan tinggi yang memanfaatkan arsitektur handoff mesh dan s
 - **Shader Palette Guardrail**:
   - `uHeat = 0.0` pada `createBlazingSmokeCloudMaterial` & `createMeteorSmokeRibbonMaterial` menjaga tampilan **murni asap gelap ungu-arang** (untuk Stage 1).
   - `uHeat = 0.55 – 1.0` menyalakan **gradasi api dalam oranye-emas** (`#ff5a00 → #ffb82e → #fff3b0`) tanpa perlu membuat mesh baru (untuk Stage 2 atau tier kekuatan lebih tinggi di masa depan).
-- **Verifikasi otomatis**: seluruh aturan state machine 2-tier Meteor Slam dan seluruh skill lain diuji di `src/game/rules.test.ts` & `src/game/gamepad.test.ts` (`npx tsx --test src/game/rules.test.ts src/game/gamepad.test.ts` + `npx tsc --noEmit` + `npm run build`).
+- **Aturan Wajib Gosong & Bara untuk Skill Baru**: ikuti [SKILL_GROUND_BURN_RULES.md](SKILL_GROUND_BURN_RULES.md) (gosong partikel-synced untuk stream, `stampBurnRing` + `queueMeteorBurnWave` + `delayedFirePatches` untuk ledakan radial, serta redaman `burnRadiusMult` agar tidak *double-multiply* dengan multiplier AoE Skill Tree).
+- **Verifikasi otomatis**: seluruh aturan state machine 2-tier Meteor Slam, `WorldBurnMask`, skill tree, dan seluruh skill lain diuji di `src/game/rules.test.ts`, `src/game/gamepad.test.ts`, & `src/game/skillTree.test.ts` (`npx tsx --test src/game/rules.test.ts src/game/gamepad.test.ts src/game/skillTree.test.ts` + `npx tsc --noEmit` + `npm run build`).

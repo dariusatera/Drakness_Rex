@@ -316,8 +316,8 @@ export function createSkinnedSmokeMaterial(options?: {
 
         float t = uTime * uSpeed;
         vec3 flowPos = vSkinnedWorldApprox * vec3(6.8, 6.2, 2.8) + vec3(0.0, -t * 0.75, t * 2.4);
-        float fn = smokeFbm(flowPos) * 0.5 + 0.5;
-        float ripple = mix(vRippleNoise, fn, 0.62);
+        float fn = snoise(flowPos) * 0.5 + 0.5;
+        float ripple = mix(vRippleNoise, fn, 0.56);
 
         // Rich matte 3-tone charcoal-violet storm smoke (ZERO gloss, readable churning striations)
         float band = ndl * 0.56 + ripple * 0.52;
@@ -2722,27 +2722,22 @@ export interface LushGrassUniforms {
   uBeastPos: { value: THREE.Vector3 };
   uBeastRadius: { value: number };
   uBurnMask: { value: THREE.DataTexture };
-  uWorldHalfExtent: { value: number };
+  uBurnMaskOrigin: { value: THREE.Vector2 };
+  uBurnMaskSize: { value: number };
 }
 
 export interface FarmGroundBurnUniforms {
   uTime: { value: number };
   uBurnMask: { value: THREE.DataTexture };
-  uWorldHalfExtent: { value: number };
+  uBurnMaskOrigin: { value: THREE.Vector2 };
+  uBurnMaskSize: { value: number };
 }
 
 const SHARED_GRASS_VERT_HELPERS = /* glsl */ `
 vec3 computeGrassWorldOffset(vec3 instOrigin, float normH, float worldH, float windScale) {
-  // Height-aware rolling wind wave: tall overgrown clumps sway lazily & expressively while short sparse blades barely twitch
-  float swayWeight = pow(clamp(worldH, 0.0, 2.2), 1.45);
-  float waveA = sin(instOrigin.x * 0.21 + instOrigin.z * 0.16 - uTime * 2.05);
-  float waveB = sin(instOrigin.x * 0.49 - instOrigin.z * 0.35 - uTime * 2.95);
-  float gust = (waveA * 0.72 + waveB * 0.28) * windScale;
-  vec3 worldOffset = vec3(
-    gust * 0.22 * swayWeight,
-    -abs(gust) * 0.055 * swayWeight,
-    gust * 0.17 * swayWeight
-  );
+  // Single lightweight un-nested sine wave for zero-cost GPU wind swaying
+  float windWave = sin(uTime * 2.0 + instOrigin.x * 0.24 + instOrigin.z * 0.19) * windScale;
+  vec3 worldOffset = vec3(windWave * 0.15 * normH, 0.0, windWave * 0.11 * normH);
 
   // Interactive T-Rex parting & trampling when grounded (attenuates cleanly while airborne in Meteor Slam!)
   float groundFactor = 1.0 - smoothstep(0.65, 2.55, uBeastPos.y);
@@ -2752,8 +2747,8 @@ vec3 computeGrassWorldOffset(vec3 instOrigin, float normH, float worldH, float w
   if (bend > 0.001) {
     vec2 pushDir = dist > 0.04 ? (deltaXZ / dist) : vec2(0.7071, 0.7071);
     float partH = clamp(worldH, 0.0, 1.85);
-    worldOffset.xz += pushDir * (bend * 1.02 * partH);
-    worldOffset.y -= bend * 0.56 * normH * min(worldH, 1.65);
+    worldOffset.xz += pushDir * (bend * 0.92 * partH);
+    worldOffset.y -= bend * 0.48 * normH * min(worldH, 1.65);
   }
   return worldOffset;
 }
@@ -2767,15 +2762,17 @@ vec3 computeGrassWorldOffset(vec3 instOrigin, float normH, float worldH, float w
 export function createFarmGroundMaterial(
   groundTex: THREE.Texture,
   burnMaskTex: THREE.DataTexture,
-  worldHalfExtent: number,
+  burnMaskSize: number,
+  sharedUniforms?: FarmGroundBurnUniforms,
 ): {
   material: THREE.MeshLambertMaterial;
   uniforms: FarmGroundBurnUniforms;
 } {
-  const uniforms: FarmGroundBurnUniforms = {
+  const uniforms: FarmGroundBurnUniforms = sharedUniforms ?? {
     uTime: { value: 0 },
     uBurnMask: { value: burnMaskTex },
-    uWorldHalfExtent: { value: worldHalfExtent },
+    uBurnMaskOrigin: { value: new THREE.Vector2(0, 0) },
+    uBurnMaskSize: { value: burnMaskSize },
   };
 
   const material = new THREE.MeshLambertMaterial({
@@ -2783,11 +2780,12 @@ export function createFarmGroundMaterial(
     color: 0xffffff,
   });
 
-  material.customProgramCacheKey = () => 'farm-ground-burn-v5';
+  material.customProgramCacheKey = () => 'farm-ground-burn-v6';
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
     shader.uniforms.uBurnMask = uniforms.uBurnMask;
-    shader.uniforms.uWorldHalfExtent = uniforms.uWorldHalfExtent;
+    shader.uniforms.uBurnMaskOrigin = uniforms.uBurnMaskOrigin;
+    shader.uniforms.uBurnMaskSize = uniforms.uBurnMaskSize;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -2807,7 +2805,8 @@ export function createFarmGroundMaterial(
         `#include <common>
         uniform float uTime;
         uniform sampler2D uBurnMask;
-        uniform float uWorldHalfExtent;
+        uniform vec2 uBurnMaskOrigin;
+        uniform float uBurnMaskSize;
         varying vec3 vGroundWorldPos;`,
       )
       .replace(
@@ -2815,9 +2814,11 @@ export function createFarmGroundMaterial(
         `#include <map_fragment>
         // Quantize ground burn lookup to crisp indie pixel-art texel steps (~0.22u) so edges never look like blurry fog
         vec2 qWorldXZ = (floor(vGroundWorldPos.xz * 4.5) + 0.5) / 4.5;
-        vec2 gBurnUv = clamp((qWorldXZ + uWorldHalfExtent) / (2.0 * uWorldHalfExtent), 0.0, 1.0);
-        float gEdgeFade = (1.0 - smoothstep(uWorldHalfExtent - 2.0, uWorldHalfExtent, abs(vGroundWorldPos.x)))
-          * (1.0 - smoothstep(uWorldHalfExtent - 2.0, uWorldHalfExtent, abs(vGroundWorldPos.z)));
+        vec2 gBurnUv = clamp((qWorldXZ - uBurnMaskOrigin) / uBurnMaskSize + 0.5, 0.0, 1.0);
+        vec2 gLocalFromOrigin = abs(vGroundWorldPos.xz - uBurnMaskOrigin);
+        float gHalfMask = uBurnMaskSize * 0.5;
+        float gEdgeFade = (1.0 - smoothstep(gHalfMask - 2.0, gHalfMask, gLocalFromOrigin.x))
+          * (1.0 - smoothstep(gHalfMask - 2.0, gHalfMask, gLocalFromOrigin.y));
         vec4 gBurn = texture2D(uBurnMask, gBurnUv);
         // Channel A: 0 = pond water, ~0.5 = paved asphalt road, 1.0 = meadow/dirt/gravel land
         float gLandMask = smoothstep(0.08, 0.25, gBurn.a);
@@ -2828,8 +2829,8 @@ export function createFarmGroundMaterial(
         float gRoadFuelMask = mix(1.0, 0.48, gAsphaltMask);
 
         if (gChar > 0.04) {
-          // Crisp pixelated ground grain & jagged dithered border (matches our 2.5D pixel-art farm texture!)
-          vec2 qCell = floor(vGroundWorldPos.xz * 4.5);
+          // Crisp pixelated ground grain wrapped with mod() for razor-sharp hashing at arbitrary world coords
+          vec2 qCell = mod(floor(vGroundWorldPos.xz * 4.5), 1024.0);
           float grain = fract(sin(dot(qCell, vec2(127.1, 311.7))) * 43758.5453);
           float ditherChar = clamp(gChar + (grain - 0.5) * 0.26, 0.0, 1.0);
 
@@ -2850,8 +2851,8 @@ export function createFarmGroundMaterial(
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
         if (gHeat > 0.10) {
-          // Sparse crisp glowing ember cracks/specks in dark charcoal (NOT a solid flat orange paint carpet!)
-          vec2 qE = floor(vGroundWorldPos.xz * 4.5);
+          // Sparse crisp glowing ember cracks/specks in dark charcoal wrapped with mod() for far coordinates
+          vec2 qE = mod(floor(vGroundWorldPos.xz * 4.5), 1024.0);
           float speckA = fract(sin(dot(qE, vec2(41.3, 289.1))) * 43758.5453);
           float speckB = fract(sin(dot(floor(qE * 0.5), vec2(93.7, 157.3))) * 43758.5453);
           float pulse = 0.50 + 0.50 * sin(uTime * 10.5 + qE.x * 0.62 + qE.y * 0.51 + speckA * 6.28);
@@ -2892,14 +2893,15 @@ export function applyWorldBurnToMaterial(
 
   const prevCacheKey = material.customProgramCacheKey?.bind(material);
   material.customProgramCacheKey = () =>
-    `${prevCacheKey ? prevCacheKey() : material.type}-world-burn-crop-v2`;
+    `${prevCacheKey ? prevCacheKey() : material.type}-world-burn-crop-v3`;
 
   const prevCompile = material.onBeforeCompile;
   material.onBeforeCompile = (shader, renderer) => {
     prevCompile?.call(material, shader, renderer);
     shader.uniforms.uTime = sharedUniforms.uTime;
     shader.uniforms.uBurnMask = sharedUniforms.uBurnMask;
-    shader.uniforms.uWorldHalfExtent = sharedUniforms.uWorldHalfExtent;
+    shader.uniforms.uBurnMaskOrigin = sharedUniforms.uBurnMaskOrigin;
+    shader.uniforms.uBurnMaskSize = sharedUniforms.uBurnMaskSize;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -2907,7 +2909,8 @@ export function applyWorldBurnToMaterial(
         `#include <common>
         uniform float uTime;
         uniform sampler2D uBurnMask;
-        uniform float uWorldHalfExtent;
+        uniform vec2 uBurnMaskOrigin;
+        uniform float uBurnMaskSize;
         varying float vCropChar;
         varying float vCropHeat;
         varying float vCropLocalY;
@@ -2926,7 +2929,7 @@ export function applyWorldBurnToMaterial(
         vCropWorldPos = cropInstOrigin.xyz;
         vCropLocalY = max(0.0, position.y);
 
-        vec2 cBurnUv = clamp((cropInstOrigin.xz + uWorldHalfExtent) / (2.0 * uWorldHalfExtent), 0.0, 1.0);
+        vec2 cBurnUv = clamp((cropInstOrigin.xz - uBurnMaskOrigin) / uBurnMaskSize + 0.5, 0.0, 1.0);
         vec4 cBurnSample = texture2D(uBurnMask, cBurnUv);
         float cLand = smoothstep(0.08, 0.25, cBurnSample.a);
         vCropChar = cBurnSample.r * cLand;
@@ -3001,42 +3004,157 @@ export function applyWorldBurnToMaterial(
 }
 
 /**
- * Ultra-lightweight GPU-animated fibrous fine-stroke grass material extending `THREE.MeshLambertMaterial`.
- * - 100% opaque (zero alpha overdraw), receives soft shadows (`receiveShadow = true`)
- * - Height-aware wind sway & interactive T-Rex parting (`uBeastPos`, `uBeastRadius`)
- * - GPU burn mask (`uBurnMask`): shrivels into jagged blackened stubble, dampens wind, & glows molten orange-gold/violet while burning!
+ * GPU-driven charring & burning shader for farm/orchard trees (`tree_1`, `tree_2`, procedural fallbacks, and stumps).
+ * Samples `WorldBurnMask` at BOTH trunk origin and world vertex XZ so trees scorched at the base stay charred
+ * while toppling, AND fire licking one side of a canopy chars that side naturally — with zero per-tree cloning!
+ */
+export function applyWorldBurnToTreeMaterial(
+  material: THREE.Material,
+  sharedUniforms: FarmGroundBurnUniforms,
+): void {
+  if (
+    !(material instanceof THREE.MeshLambertMaterial) &&
+    !(material instanceof THREE.MeshStandardMaterial)
+  ) {
+    return;
+  }
+  if (material.userData.__treeBurnPatched) return;
+  material.userData.__treeBurnPatched = true;
+
+  const prevCacheKey = material.customProgramCacheKey?.bind(material);
+  material.customProgramCacheKey = () =>
+    `${prevCacheKey ? prevCacheKey() : material.type}-world-burn-tree-v2`;
+
+  const prevCompile = material.onBeforeCompile;
+  material.onBeforeCompile = (shader, renderer) => {
+    prevCompile?.call(material, shader, renderer);
+    shader.uniforms.uTime = sharedUniforms.uTime;
+    shader.uniforms.uBurnMask = sharedUniforms.uBurnMask;
+    shader.uniforms.uBurnMaskOrigin = sharedUniforms.uBurnMaskOrigin;
+    shader.uniforms.uBurnMaskSize = sharedUniforms.uBurnMaskSize;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uTime;
+        uniform sampler2D uBurnMask;
+        uniform vec2 uBurnMaskOrigin;
+        uniform float uBurnMaskSize;
+        varying float vTreeChar;
+        varying float vTreeHeat;
+        varying float vTreeWorldY;
+        varying vec3 vTreeWorldPos;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+        vec4 treeOrigin = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+        vec4 treeWorld = modelMatrix * vec4(transformed, 1.0);
+        vec2 tUvO = clamp((treeOrigin.xz - uBurnMaskOrigin) / uBurnMaskSize + 0.5, 0.0, 1.0);
+        vec2 tUvV = clamp((treeWorld.xz - uBurnMaskOrigin) / uBurnMaskSize + 0.5, 0.0, 1.0);
+        vec4 tSampO = texture2D(uBurnMask, tUvO);
+        vec4 tSampV = texture2D(uBurnMask, tUvV);
+        float tLandO = smoothstep(0.08, 0.25, tSampO.a);
+        float tLandV = smoothstep(0.08, 0.25, tSampV.a);
+        vTreeChar = max(tSampO.r * tLandO, tSampV.r * tLandV);
+        vTreeHeat = max(tSampO.g * tLandO, tSampV.g * tLandV);
+        vTreeWorldPos = treeWorld.xyz;
+        vTreeWorldY = max(0.0, treeWorld.y);`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uTime;
+        varying float vTreeChar;
+        varying float vTreeHeat;
+        varying float vTreeWorldY;
+        varying vec3 vTreeWorldPos;`,
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        if (vTreeChar > 0.03) {
+          float canopyBand = clamp(vTreeWorldY * 0.22, 0.0, 1.0);
+          vec3 toastTree = mix(vec3(0.068, 0.032, 0.008), vec3(0.185, 0.082, 0.016), canopyBand);
+          vec3 ashBase   = vec3(0.011, 0.008, 0.015);
+          vec3 ashCanopy = vec3(0.026, 0.019, 0.038);
+          vec3 ashTree   = mix(ashBase, ashCanopy, canopyBand);
+
+          float toastMix = smoothstep(0.05, 0.36, vTreeChar);
+          float ashMix   = smoothstep(0.30, 0.78, vTreeChar);
+          diffuseColor.rgb = mix(diffuseColor.rgb, toastTree, toastMix);
+          diffuseColor.rgb = mix(diffuseColor.rgb, ashTree, ashMix);
+        }`,
+      )
+      .replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+        if (vTreeHeat > 0.08) {
+          vec3 wp = vTreeWorldPos;
+          float n1 = sin(wp.x * 5.3 + wp.z * 3.7 - uTime * 3.5) * cos(wp.y * 4.1 - uTime * 6.0 + wp.z * 4.9);
+          float n2 = sin(wp.x * 11.7 - wp.y * 7.3 + uTime * 9.0) * cos(wp.z * 10.9 + wp.y * 5.2 - uTime * 4.5);
+          float emberField = n1 * 0.55 + n2 * 0.45;
+          float lowerBias = 1.0 - smoothstep(0.6, 5.2, vTreeWorldY) * 0.55;
+          float heatMask = smoothstep(0.08, 0.72, vTreeHeat) * lowerBias;
+          float vein = smoothstep(0.32, 0.78, emberField * 0.5 + 0.5 + (heatMask - 0.55) * 0.55);
+          float hotCore = smoothstep(0.66, 0.92, emberField * 0.5 + 0.5 + (heatMask - 0.50) * 0.45);
+          float flicker = 0.72 + 0.28 * sin(uTime * 14.0 + wp.x * 6.1 + wp.z * 5.7);
+
+          vec3 deepEmber = vec3(0.55, 0.10, 0.01);
+          vec3 hotEmber  = vec3(1.18, 0.34, 0.03);
+          vec3 sparkGold = vec3(1.42, 0.88, 0.14);
+          vec3 emberCol = mix(deepEmber, hotEmber, smoothstep(0.25, 0.75, vein));
+          emberCol = mix(emberCol, sparkGold, hotCore * 0.75);
+          totalEmissiveRadiance += emberCol * vein * heatMask * flicker * 0.72;
+        }`,
+      );
+  };
+  material.needsUpdate = true;
+}
+
+/**
+ * Ultra-lightweight GPU-animated chunky pixel-art voxel grass material extending `THREE.MeshLambertMaterial`.
+ * - Solid FrontSide opaque geometry (hardware backface culling, zero overdraw, `receiveShadow = true`)
+ * - Harmonized baked vertex colors (`aTuftColor`) + single un-nested sine wind wave
+ * - Sliding-window GPU burn mask (`uBurnMask`): shrivels into burnt voxel stubble & glows molten orange-gold/violet while burning!
  */
 export function createLushGrassMaterial(
   burnMaskTex: THREE.DataTexture,
-  worldHalfExtent: number,
+  burnMaskSize: number,
 ): {
   material: THREE.Material;
   uniforms: LushGrassUniforms;
 } {
   const uniforms: LushGrassUniforms = {
     uTime: { value: 0 },
-    uBeastPos: { value: new THREE.Vector3(-3.5, 0, 3.0) },
+    uBeastPos: { value: new THREE.Vector3(0, 0, 0) },
     uBeastRadius: { value: 2.45 },
     uBurnMask: { value: burnMaskTex },
-    uWorldHalfExtent: { value: worldHalfExtent },
+    uBurnMaskOrigin: { value: new THREE.Vector2(0, 0) },
+    uBurnMaskSize: { value: burnMaskSize },
   };
 
   const material = new CustomShaderMaterial({
     baseMaterial: THREE.MeshLambertMaterial,
     color: 0xffffff,
-    side: THREE.DoubleSide,
+    side: THREE.FrontSide,
     transparent: false,
-    cacheKey: () => 'csm-lush-instanced-grass-burn-v5',
+    cacheKey: () => 'csm-chunky-voxel-grass-burn-v8',
     uniforms: uniforms as unknown as Record<string, THREE.IUniform>,
     vertexShader: /* glsl */ `
       uniform float uTime;
       uniform vec3 uBeastPos;
       uniform float uBeastRadius;
       uniform sampler2D uBurnMask;
-      uniform float uWorldHalfExtent;
+      uniform vec2 uBurnMaskOrigin;
+      uniform float uBurnMaskSize;
 
-      // x = normalized 0..1 root-to-tip height along each fiber, y = per-strand shade variation
-      attribute vec2 aBladeInfo;
+      // Harmonized linear RGB baked across voxel steps + normalized 0..1 height
+      attribute vec3 aTuftColor;
+      attribute float aVertHeight;
 
       varying vec3 vGrassCol;
       varying float vBladeH;
@@ -3047,8 +3165,7 @@ export function createLushGrassMaterial(
       ${SHARED_GRASS_VERT_HELPERS}
 
       void main() {
-        float normH = clamp(aBladeInfo.x, 0.0, 1.0);
-        float strandShade = aBladeInfo.y;
+        float normH = clamp(aVertHeight, 0.0, 1.0);
         vBladeH = normH;
 
         #ifdef USE_INSTANCING
@@ -3058,8 +3175,6 @@ export function createLushGrassMaterial(
           vec4 instOrigin = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
           float worldScaleY = 1.0;
         #endif
-        // 0.0 = short sparse grass (scaleY ~0.35-0.60), 0.5 = medium meadow, 1.0 = tall overgrown wild clumps (1.15-1.75)
-        float heightTier = clamp((worldScaleY - 0.42) / 1.18, 0.0, 1.0);
 
         #ifdef USE_INSTANCING_COLOR
           vec3 instTint = instanceColor;
@@ -3067,95 +3182,61 @@ export function createLushGrassMaterial(
           vec3 instTint = vec3(1.0);
         #endif
 
-        // Sample world-space GPU burn mask (R = persistent char, G = active heat, A = land mask)
-        vec2 burnUv = clamp((instOrigin.xz + uWorldHalfExtent) / (2.0 * uWorldHalfExtent), 0.0, 1.0);
+        // Sample sliding-window world-space GPU burn mask (R = persistent char, G = active heat, A = land mask)
+        vec2 burnUv = clamp((instOrigin.xz - uBurnMaskOrigin) / uBurnMaskSize + 0.5, 0.0, 1.0);
         vec4 burnSample = texture2D(uBurnMask, burnUv);
         float landMask = smoothstep(0.08, 0.25, burnSample.a);
         float charAmt = burnSample.r * landMask;
         float heatAmt = burnSample.g * landMask;
         vBurnHeat = heatAmt;
-        vHeatPhaseA = instOrigin.x * 4.3 + instOrigin.z * 3.7 + strandShade * 9.0;
-        vHeatPhaseB = -instOrigin.x * 2.9 + instOrigin.z * 5.1;
+        vHeatPhaseA = instOrigin.x * 2.7 + instOrigin.z * 2.3;
+        vHeatPhaseB = -instOrigin.x * 1.9 + instOrigin.z * 3.1;
 
-        // Precompute sunlit dapple, height-tier gradient, fiber contrast & charring per-vertex (~85% lighter fragment shader!)
-        float sunPatch = 0.5 + 0.5 * sin(instOrigin.x * 0.12 + sin(instOrigin.z * 0.10) * 1.8)
-          * cos(instOrigin.z * 0.11 - instOrigin.x * 0.08);
+        // Clean harmonized volumetric vertex color with subtle per-clump pastel variation
+        vec3 col = aTuftColor * mix(vec3(1.0), instTint, 0.38);
+        vec3 deformedPos = position;
+        float windAmp = 1.0;
 
-        vec3 tallRoot = vec3(0.076, 0.195, 0.027);   // #4e7a2e deep overgrown root
-        vec3 tallMid  = vec3(0.138, 0.319, 0.038);   // #689937 rich overgrown mid
-        vec3 tallTipA = vec3(0.479, 0.708, 0.070);   // #b8db4b bright sunlit yellow-green tip
-        vec3 tallTipB = vec3(0.687, 0.831, 0.136);   // #d8eb67 sparkling golden-chartreuse tip
-
-        vec3 shortRoot = vec3(0.202, 0.328, 0.048);  // #7c9b3e warm sunlit green-ochre root
-        vec3 shortMid  = vec3(0.295, 0.435, 0.056);  // #94ae42 warm trodden meadow mid
-        vec3 shortTipA = vec3(0.397, 0.509, 0.065);  // #a9bd48 sunlit green-ochre tip
-        vec3 shortTipB = vec3(0.562, 0.678, 0.095);  // #c5d656 warm sun-kissed tip
-
-        vec3 rootCol = mix(shortRoot, tallRoot, heightTier);
-        vec3 midCol  = mix(shortMid,  tallMid,  heightTier);
-        vec3 tipCol  = mix(
-          mix(shortTipA, shortTipB, sunPatch),
-          mix(tallTipA,  tallTipB,  sunPatch),
-          heightTier
-        );
-
-        vec3 grad = mix(rootCol, midCol, smoothstep(0.0, 0.48, normH));
-        grad = mix(grad, tipCol, smoothstep(0.38, 1.0, normH));
-
-        float fiberContrast = mix(1.0, strandShade, 0.35 + normH * 0.65);
-        vec3 col = grad * mix(vec3(1.0), instTint, 0.52 + normH * 0.48) * fiberContrast;
-
-        if (charAmt > 0.03) {
-          vec3 toastedCol = mix(vec3(0.068, 0.038, 0.018), vec3(0.156, 0.102, 0.029), normH) * fiberContrast;
-          vec3 ashCol = mix(vec3(0.0086, 0.0060, 0.0116), vec3(0.0176, 0.0116, 0.0252), normH) * mix(0.85, 1.25, strandShade);
-          col = mix(col, toastedCol, smoothstep(0.08, 0.44, charAmt));
-          col = mix(col, ashCol, smoothstep(0.42, 0.88, charAmt));
+        // Fast-path: healthy unburned grass skips all char color mixing, shrinking, and curling math
+        if (charAmt > 0.01 || heatAmt > 0.01) {
+          if (charAmt > 0.03) {
+            vec3 toastedCol = mix(vec3(0.078, 0.034, 0.009), vec3(0.254, 0.119, 0.021), normH);
+            vec3 ashCol = mix(vec3(0.0082, 0.0056, 0.0112), vec3(0.0176, 0.0116, 0.0252), normH);
+            col = mix(col, toastedCol, smoothstep(0.08, 0.44, charAmt));
+            col = mix(col, ashCol, smoothstep(0.42, 0.88, charAmt));
+          }
+          // Shrivel cooled charred tufts into low burnt voxel stubble (0.28x height)
+          float cooledChar = charAmt * (1.0 - heatAmt * 0.55);
+          float burnShrink = mix(1.0, 0.28, smoothstep(0.08, 0.90, cooledChar));
+          deformedPos.y *= burnShrink;
+          float curl = smoothstep(0.08, 0.85, max(charAmt, heatAmt * 0.72)) * normH * normH;
+          deformedPos.xz *= (1.0 - curl * 0.28);
+          windAmp = 1.0 - charAmt * 0.88;
         }
         vGrassCol = col;
 
-        // Keep actively burning grass standing tall enough to blaze visibly, then shrivel into jagged burnt stubble (0.22x-0.34x) as embers cool!
-        float instHash = fract(sin(dot(instOrigin.xz, vec2(12.9898, 78.233))) * 43758.5453);
-        float stubbleScale = mix(0.22, 0.34, instHash);
-        float cooledChar = charAmt * (1.0 - heatAmt * 0.55);
-        float burnShrink = mix(1.0, stubbleScale, smoothstep(0.06, 0.92, cooledChar));
-
-        vec3 deformedPos = position;
-        deformedPos.y *= burnShrink;
-        // Curl upper burning/charred tips gently inward
-        float curl = smoothstep(0.08, 0.85, max(charAmt, heatAmt * 0.72)) * normH * normH;
-        deformedPos.xz *= (1.0 - curl * 0.42);
-
-        // Dampen wind sway up to 88% on dead charred stubble while nearby healthy grass keeps swaying
         float worldH = max(0.0, deformedPos.y) * worldScaleY;
-        float windAmp = 1.0 - charAmt * 0.88;
         vec3 worldOffset = computeGrassWorldOffset(instOrigin.xyz, normH, worldH, windAmp);
-
-        // Tiny high-frequency fiery shimmer tremor along actively burning upper blade tips
-        if (heatAmt > 0.05) {
-          float shimA = sin(uTime * 36.0 + instOrigin.x * 7.3 + instOrigin.z * 5.9 + strandShade * 13.0);
-          float shimB = cos(uTime * 29.0 - instOrigin.x * 5.1 + instOrigin.z * 8.4);
-          float tremAmp = smoothstep(0.05, 0.75, heatAmt) * normH * 0.065;
-          worldOffset.x += shimA * tremAmp;
-          worldOffset.z += shimB * tremAmp;
-        }
 
         #ifdef USE_INSTANCING
           mat3 im3 = mat3(instanceMatrix);
           vec3 ax = im3[0];
           vec3 ay = im3[1];
           vec3 az = im3[2];
+          float invSqXZ = 1.0 / max(0.0001, dot(ax, ax));
+          float invSqY = 1.0 / max(0.0001, dot(ay, ay));
           vec3 localOffset = vec3(
-            dot(worldOffset, ax) / max(0.0001, dot(ax, ax)),
-            dot(worldOffset, ay) / max(0.0001, dot(ay, ay)),
-            dot(worldOffset, az) / max(0.0001, dot(az, az))
+            dot(worldOffset, ax) * invSqXZ,
+            dot(worldOffset, ay) * invSqY,
+            dot(worldOffset, az) * invSqXZ
           );
         #else
           vec3 localOffset = worldOffset;
         #endif
 
         csm_Position = deformedPos + localOffset;
-        // Softly bias normals upward so fine vertical strokes catch sunlight crisply without harsh facet seams
-        csm_Normal = normalize(mix(vec3(0.0, 1.0, 0.0), normal, 0.16));
+        // Blend voxel face normals toward +Y so clumps read softly & volumetrically under Golden-Afternoon sun
+        csm_Normal = normalize(mix(vec3(0.0, 1.0, 0.0), normal, 0.42));
       }
     `,
     fragmentShader: /* glsl */ `
@@ -3208,14 +3289,15 @@ export function createLushWildflowerMaterial(sharedUniforms: LushGrassUniforms):
     color: 0xffffff,
     side: THREE.DoubleSide,
     transparent: false,
-    cacheKey: () => 'csm-lush-instanced-wildflower-burn-v3',
+    cacheKey: () => 'csm-lush-instanced-wildflower-burn-v4',
     uniforms: sharedUniforms as unknown as Record<string, THREE.IUniform>,
     vertexShader: /* glsl */ `
       uniform float uTime;
       uniform vec3 uBeastPos;
       uniform float uBeastRadius;
       uniform sampler2D uBurnMask;
-      uniform float uWorldHalfExtent;
+      uniform vec2 uBurnMaskOrigin;
+      uniform float uBurnMaskSize;
 
       attribute float aPetal;
 
@@ -3248,7 +3330,7 @@ export function createLushWildflowerMaterial(sharedUniforms: LushGrassUniforms):
           vInstTint = vec3(1.0);
         #endif
 
-        vec2 burnUv = clamp((instOrigin.xz + uWorldHalfExtent) / (2.0 * uWorldHalfExtent), 0.0, 1.0);
+        vec2 burnUv = clamp((instOrigin.xz - uBurnMaskOrigin) / uBurnMaskSize + 0.5, 0.0, 1.0);
         vec4 burnSample = texture2D(uBurnMask, burnUv);
         float landMask = smoothstep(0.08, 0.25, burnSample.a);
         float charAmt = burnSample.r * landMask;

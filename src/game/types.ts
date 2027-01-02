@@ -226,6 +226,9 @@ export interface DestructibleRect {
   destroyed: boolean;
 }
 
+export const CHUNK_SIZE = 36;
+export const CHUNK_HALF = CHUNK_SIZE / 2;
+/** Legacy single-arena extent kept exported for compatibility (3 * CHUNK_HALF = 54). */
 export const WORLD_HALF_EXTENT = 54;
 export const BEAST_COLLISION_RADIUS = 1.45;
 

@@ -1,10 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { WorldBurnMask } from './burnMask';
+import { WorldBurnMask, BURN_MASK_SIZE, BURN_TEXELS_PER_CHUNK } from './burnMask';
+import {
+  generateChunkBlueprint,
+  getChunkSockets,
+  instantiateTemplateAtChunk,
+  validateChunkBlueprint,
+  worldToChunk,
+} from './chunkGenerator';
+import {
+  ChunkStreamController,
+  computeChunkLodBand,
+  computeGrassLodFactor,
+  computeTppFogBounds,
+  getCircularChunkCoords,
+  ISO_STREAM_RADIUS_CHUNKS,
+  STREAM_HYSTERESIS_MARGIN,
+} from './chunkManager';
+import { CHUNK_TEMPLATES } from './chunkTemplates';
+import { computeBloomMipSizes } from './fastBloom';
 import {
   applyPresetToSettings,
   getDefaultGraphicsSettings,
+  getTppDrawRadiusChunks,
   GRASS_DENSITY_FACTORS,
+  MAX_GRASS_TUFTS_PER_CHUNK,
   patchGraphicsSettings,
   SHADOW_MAP_SIZES,
 } from './graphicsSettings';
@@ -63,6 +83,7 @@ import {
   BEAST_WING_HALF_WIDTH,
   BEAST_WING_SKID_CANCEL_TIME,
   BEAST_WING_SKID_DURATION,
+  CHUNK_SIZE,
   INPUT_BUFFER_WINDOW,
   SKILL_COOLDOWNS,
   StructureCollider,
@@ -155,7 +176,7 @@ test('Shadow Comet Dash rockets forward and emits ground trench points', () => {
 
   assert.equal(dashStarted, true);
   assert.ok(trenchPoints >= 6, 'dash should carve multiple ground trench points');
-  assert.ok(Math.hypot(state.x - startX, state.z - 3.5) > 10, 'dash should travel rapidly');
+  assert.ok(Math.hypot(state.x - startX, state.z) > 10, 'dash should travel rapidly');
 });
 
 test('destruction stats and power-line snapping resolve correctly', () => {
@@ -497,11 +518,32 @@ test('Meteor Slam Stage 2 charges over 0.85s at ~20% walk speed, fires apex flar
   assert.equal(BEAST_SLAM_CHARGE_TIME, 0.85);
 });
 
-test('expanded world bounds, solid building collision, airborne pass-over, and walkable destroyed rubble work cleanly', () => {
-  assert.ok(WORLD_HALF_EXTENT >= 52, `expected expanded WORLD_HALF_EXTENT >= 52, got ${WORLD_HALF_EXTENT}`);
-  const clamped = clampWorldPos(999, -999);
-  assert.equal(clamped.x, WORLD_HALF_EXTENT);
-  assert.equal(clamped.z, -WORLD_HALF_EXTENT);
+test('infinite world removes arena wall clamp, solid building collision, airborne pass-over, and walkable destroyed rubble work cleanly', () => {
+  // Coordinates far beyond the legacy WORLD_HALF_EXTENT (54) are never clamped back
+  const far = clampWorldPos(400, -320);
+  assert.equal(far.x, 400);
+  assert.equal(far.z, -320);
+
+  // T-Rex walks, dashes, and aims Meteor Slam cleanly at far arbitrary world coordinates
+  const farState = createInitialBeastState();
+  farState.x = 400;
+  farState.z = -320;
+  const farInput = createEmptyInput();
+  farInput.right = true;
+  farInput.sprint = true;
+  for (let i = 0; i < 25; i++) {
+    stepBeastSimulation(farState, farInput, 0.02);
+  }
+  assert.ok(farState.x > 402, `expected free movement past 400, got ${farState.x}`);
+  assert.ok(farState.z < -321, `expected free movement past -320, got ${farState.z}`);
+
+  // Meteor Slam aim distance stays clamped to BEAST_SLAM_MAX_AIM_RANGE around the beast at (400, -320)
+  farInput.right = false;
+  farInput.slamHeld = true;
+  farInput.slamTargetX = 480;
+  farInput.slamTargetZ = -320;
+  stepBeastSimulation(farState, farInput, 0.02);
+  assert.ok(farState.leapTargetX > 405 && farState.leapTargetX < 425, `expected slam target near beast, got ${farState.leapTargetX}`);
 
   const barn: StructureCollider = {
     id: 'barn_main',
@@ -615,6 +657,14 @@ test('WorldBurnMask stamps radial/cone burns, spreads strictly bounded embers, s
   assert.ok(asphaltMask.sampleAt(0, 0).char > 0.2, 'paved asphalt may keep subtle dark soot');
   asphaltMask.dispose();
 
+  // Expanding shockwave ring scorches progressively from crater core outward without overshooting
+  mask.stampBurnRing(20, 20, 0, 2.0, 8.0, 0.9, 0.9);
+  assert.ok(mask.sampleAt(20, 20).char > 0.5, 'ring start should char impact core immediately');
+  assert.equal(mask.sampleAt(25, 20).char, 0, 'outer radius must remain untouched before wave arrives');
+  mask.stampBurnRing(20, 20, 1.5, 8.0, 8.0, 0.9, 0.9);
+  assert.ok(mask.sampleAt(25, 20).char > 0.5, 'advancing ring should char outer perimeter as it passes');
+  assert.equal(mask.sampleAt(31, 20).char, 0, 'area outside finalRadius must stay untouched');
+
   // Reset clears R & G cleanly while keeping baked Channel B fuel intact
   mask.reset();
   assert.equal(mask.getActiveHeatCount(), 0);
@@ -629,7 +679,18 @@ test('GraphicsSettings presets, custom overrides, shadow sizes, and grass densit
   const def = getDefaultGraphicsSettings();
   assert.equal(def.preset, 'high', 'desktop/non-DOM default should resolve to high preset');
   assert.equal(SHADOW_MAP_SIZES[def.shadowQuality], 2048);
-  assert.equal(GRASS_DENSITY_FACTORS[def.grassDensity], 1.0);
+
+  // Verify 4-tier chunky voxel grass budgets across 9 active (3x3) chunks
+  const perChunk = MAX_GRASS_TUFTS_PER_CHUNK;
+  const total3x3 = (factor: number) => Math.round(perChunk * factor) * 9;
+  const lowTotal = total3x3(GRASS_DENSITY_FACTORS.low);
+  const medTotal = total3x3(GRASS_DENSITY_FACTORS.medium);
+  const highTotal = total3x3(GRASS_DENSITY_FACTORS.high);
+  const ultraTotal = total3x3(GRASS_DENSITY_FACTORS.ultra);
+  assert.ok(lowTotal >= 600 && lowTotal <= 800, `Low grass total expected 600-800, got ${lowTotal}`);
+  assert.ok(medTotal >= 1500 && medTotal <= 1800, `Med grass total expected 1500-1800, got ${medTotal}`);
+  assert.ok(highTotal >= 2400 && highTotal <= 3000, `High grass total expected 2400-3000, got ${highTotal}`);
+  assert.ok(ultraTotal >= 3500 && ultraTotal <= 4500, `Ultra grass total expected 3500-4500, got ${ultraTotal}`);
 
   const low = applyPresetToSettings({ ...def, showFps: true }, 'low');
   assert.equal(low.preset, 'low');
@@ -644,7 +705,8 @@ test('GraphicsSettings presets, custom overrides, shadow sizes, and grass densit
 
   const backToUltra = applyPresetToSettings(custom, 'ultra');
   assert.equal(backToUltra.preset, 'ultra');
-  assert.equal(SHADOW_MAP_SIZES[backToUltra.shadowQuality], 4096);
+  assert.equal(backToUltra.grassDensity, 'ultra');
+  assert.equal(SHADOW_MAP_SIZES[backToUltra.shadowQuality], 2048, 'Ultra shadow map must be capped at 2048 for 60 FPS');
   assert.equal(backToUltra.renderScale, 100);
 });
 
@@ -911,4 +973,285 @@ test('Meteor Slam lands on exact previewed target even if touch target clears on
   assert.ok(impact !== null, 'Expected Meteor Slam to impact');
   assert.ok(Math.abs(impact.x - previewX) < 1e-3, `Expected impact.x=${previewX}, got ${impact.x}`);
   assert.ok(Math.abs(impact.z - previewZ) < 1e-3, `Expected impact.z=${previewZ}, got ${impact.z}`);
+});
+
+test('deterministic shared-edge socket hashing matches all neighboring chunks and pins starter_homestead at (0, 0)', () => {
+  for (const seed of [1337, 4242, 99991]) {
+    const originBp = generateChunkBlueprint(seed, 0, 0);
+    assert.equal(originBp.templateId, 'starter_homestead');
+    assert.deepEqual(originBp.sockets, { N: 'road', E: 'road', S: 'road', W: 'road' });
+
+    for (let cx = -6; cx <= 6; cx++) {
+      for (let cz = -6; cz <= 6; cz++) {
+        const s = getChunkSockets(seed, cx, cz);
+        const east = getChunkSockets(seed, cx + 1, cz);
+        const south = getChunkSockets(seed, cx, cz + 1);
+        assert.equal(
+          s.E,
+          east.W,
+          `seed=${seed} (${cx},${cz}).E=${s.E} must equal (${cx + 1},${cz}).W=${east.W}`,
+        );
+        assert.equal(
+          s.S,
+          south.N,
+          `seed=${seed} (${cx},${cz}).S=${s.S} must equal (${cx},${cz + 1}).N=${south.N}`,
+        );
+      }
+    }
+  }
+});
+
+test('all chunk templates in all 4 rotations and generated chunks have zero overlaps and clean road clearances', () => {
+  const issues: string[] = [];
+  for (const template of CHUNK_TEMPLATES) {
+    for (const rot of [0, 1, 2, 3] as const) {
+      const bp = instantiateTemplateAtChunk(template, rot, 1337, 0, 0, false);
+      issues.push(...validateChunkBlueprint(bp));
+    }
+  }
+
+  for (let cx = -4; cx <= 4; cx++) {
+    for (let cz = -4; cz <= 4; cz++) {
+      const bp = generateChunkBlueprint(1337, cx, cz);
+      issues.push(...validateChunkBlueprint(bp));
+    }
+  }
+
+  assert.equal(issues.length, 0, `Expected 0 layout issues, found:\n${issues.slice(0, 15).join('\n')}`);
+});
+
+test('3x3 ChunkStreamController handles hysteresis, max-1-chunk/frame streaming, destruction persistence, and reset', () => {
+  const ctrl = new ChunkStreamController(1337);
+  const init = ctrl.initImmediate(0, 0);
+  assert.equal(init.length, 9);
+  assert.equal(init[0].key, '0,0', 'starter chunk (0,0) must load first');
+  assert.equal(ctrl.getLoadedKeys().size, 9);
+
+  // Within hysteresis buffer (18.0 -> 19.5 < 18 + 2.5): ZERO unloads or reloads!
+  const insideHysteresis = ctrl.updateFocus(CHUNK_SIZE / 2 + STREAM_HYSTERESIS_MARGIN - 1.0, 0, 1, 0);
+  assert.equal(insideHysteresis.centerChanged, false);
+  assert.equal(insideHysteresis.toUnload.length, 0);
+  assert.equal(insideHysteresis.toLoadOne, null);
+
+  // Record destruction in (0, 0) before leaving
+  ctrl.recordBuildingHp('0,0', 'b_0', 0);
+  ctrl.recordBuildingHp('0,0', 'b_1', 2);
+  ctrl.recordDestroyedFence('0,0', 'f_3');
+  ctrl.recordTrampledCrop('0,0', 12);
+  ctrl.recordDestroyedTree('0,0', 't_0');
+
+  // Cross hysteresis east into chunk (1, 0): unloads 3 trailing chunks, loads at most 1 frontier chunk per frame
+  const step1 = ctrl.updateFocus(CHUNK_SIZE / 2 + STREAM_HYSTERESIS_MARGIN + 0.5, 0, 1, 0);
+  assert.equal(step1.centerChanged, true);
+  assert.equal(step1.centerCx, 1);
+  assert.equal(step1.toUnload.length, 3);
+  assert.ok(step1.toLoadOne !== null);
+  assert.equal(step1.toLoadOne!.cx, 2, 'frontier chunk ahead of movement direction should load first');
+  assert.equal(ctrl.getPendingCount(), 2);
+
+  const step2 = ctrl.updateFocus(CHUNK_SIZE, 0, 1, 0);
+  assert.equal(step2.centerChanged, false);
+  assert.ok(step2.toLoadOne !== null);
+  assert.equal(ctrl.getPendingCount(), 1);
+
+  const step3 = ctrl.updateFocus(CHUNK_SIZE, 0, 1, 0);
+  assert.ok(step3.toLoadOne !== null);
+  assert.equal(ctrl.getPendingCount(), 0);
+  assert.equal(ctrl.getLoadedKeys().size, 9);
+
+  // Travel far away so (0, 0) unloads completely, then return and verify destruction persists
+  ctrl.updateFocus(CHUNK_SIZE * 4, 0, 1, 0);
+  assert.equal(ctrl.getLoadedKeys().has('0,0'), false);
+
+  const saved = ctrl.getDestructionState('0,0');
+  assert.ok(saved !== undefined);
+  assert.equal(saved!.buildingHp.get('b_0'), 0);
+  assert.equal(saved!.buildingHp.get('b_1'), 2);
+  assert.equal(saved!.destroyedFences.has('f_3'), true);
+  assert.equal(saved!.trampledCrops.has(12), true);
+  assert.equal(saved!.destroyedTrees.has('t_0'), true);
+
+  // worldToChunk aligns with CHUNK_SIZE = 36
+  assert.deepEqual(worldToChunk(0, 0), { cx: 0, cz: 0 });
+  assert.deepEqual(worldToChunk(400, -320), { cx: 11, cz: -9 });
+
+  // Reset clears persistence and rolls a fresh seed cleanly
+  const prevSeed = ctrl.worldSeed;
+  ctrl.reset();
+  assert.notEqual(ctrl.worldSeed, prevSeed);
+  assert.equal(ctrl.getDestructionState('0,0'), undefined);
+  assert.equal(ctrl.centerCx, 0);
+  assert.equal(ctrl.centerCz, 0);
+});
+
+test('sliding-window WorldBurnMask preserves world-space char/heat across chunk shifts and works at far coordinates', () => {
+  assert.equal(BURN_MASK_SIZE, 192);
+  assert.equal(BURN_TEXELS_PER_CHUNK, 64);
+
+  const mask = new WorldBurnMask((CHUNK_SIZE * 3) / 2);
+  mask.stampBurn(10, 4, 2.5, 0.95, 0.92);
+  const before = mask.sampleAt(10, 4);
+  assert.ok(before.char > 0.85);
+  assert.ok(before.heat > 0.85);
+
+  // Shift window east by 1 chunk (centerCx: 0 -> 1, originX: 0 -> 36)
+  const shifted = mask.shiftWindow(1, 0);
+  assert.equal(shifted, true);
+  assert.equal(mask.originX, CHUNK_SIZE);
+  assert.equal(mask.originZ, 0);
+
+  // World position (10, 4) stays inside overlapping chunks and preserves bit-exact char & heat!
+  const after = mask.sampleAt(10, 4);
+  assert.equal(after.char, before.char);
+  assert.equal(after.heat, before.heat);
+
+  // Newly entered strip in chunk (2, 0) starts completely unburned
+  const fresh = mask.sampleAt(72, 0);
+  assert.equal(fresh.char, 0);
+  assert.equal(fresh.heat, 0);
+
+  // Baking chunk (2, 0) sets fuel there without erasing scorched char at (10, 4)
+  mask.bakeChunkRegion(2, 0, () => ({ fuel: 0.88, isWater: false }));
+  assert.ok(mask.sampleAt(72, 0).fuel > 0.85);
+  assert.equal(mask.sampleAt(10, 4).char, before.char);
+
+  // Far world coordinates (x = 400, z = -320) recenter, stamp, and sample cleanly
+  mask.recenter(11, -9);
+  mask.stampBurn(400, -320, 2.5, 0.9, 0.9);
+  assert.ok(mask.sampleAt(400, -320).char > 0.8);
+  assert.ok(mask.sampleAt(400, -320).heat > 0.8);
+  assert.equal(mask.sampleAt(10, 4).char, 0);
+
+  mask.dispose();
+});
+
+test('circular chunk selection trims square corners and switches cleanly between ISO and TPP preset radii', () => {
+  const isoCoords = getCircularChunkCoords(0, 0, ISO_STREAM_RADIUS_CHUNKS);
+  assert.equal(isoCoords.length, 9, 'ISO radius 1.45 must select exact 3x3 (9 chunks)');
+
+  const lowCoords = getCircularChunkCoords(0, 0, 2.1);
+  assert.equal(lowCoords.length, 13, 'TPP Low radius 2.1 must select 13 circular chunks');
+
+  const medCoords = getCircularChunkCoords(0, 0, 2.5);
+  assert.equal(medCoords.length, 21, 'TPP Medium radius 2.5 must select 21 circular chunks');
+  assert.equal(
+    medCoords.some((c) => c.cx === 2 && c.cz === 2),
+    false,
+    'circular Medium radius must trim sharp (±2, ±2) square corners',
+  );
+
+  const highCoords = getCircularChunkCoords(0, 0, 3.0);
+  assert.equal(highCoords.length, 29, 'TPP High/Ultra radius 3.0 must select 29 circular chunks');
+  assert.equal(
+    highCoords.some((c) => c.cx === 3 && c.cz === 1),
+    false,
+    'circular High radius must trim protruding (±3, ±1) corners',
+  );
+
+  // Dynamic radius switching from TPP High (3.0) back to ISO (1.45) unloads all 20 outer chunks cleanly
+  const ctrl = new ChunkStreamController(1337);
+  ctrl.setStreamingRadius(3.0);
+  ctrl.initImmediate(0, 0);
+  assert.equal(ctrl.getLoadedKeys().size, 29);
+
+  ctrl.setStreamingRadius(ISO_STREAM_RADIUS_CHUNKS);
+  const res = ctrl.updateFocus(0, 0, 0, 0, 1);
+  assert.equal(res.toUnload.length, 20);
+  assert.equal(ctrl.getLoadedKeys().size, 9);
+  assert.equal(ctrl.getLoadedKeys().has('0,0'), true);
+});
+
+test('TPP circular streaming prioritizes frontier chunks directly ahead of camera look direction', () => {
+  // Expanding from ISO 3x3 to TPP High (3.0) while looking North (0, -1)
+  const ctrl = new ChunkStreamController(1337);
+  ctrl.initImmediate(0, 0);
+  ctrl.setStreamingRadius(3.0);
+
+  const northFirst = ctrl.updateFocus(0, 0, 0, -1, 2);
+  assert.equal(northFirst.toLoadBatch.length, 2);
+  assert.ok(
+    northFirst.toLoadBatch.every((c) => c.cz < 0),
+    `expected North chunks (cz < 0) first, got ${northFirst.toLoadBatch.map((c) => c.key).join(', ')}`,
+  );
+
+  // Re-orient camera look direction East (1, 0): next queued batch must immediately favor East (cx > 0)
+  const eastNext = ctrl.updateFocus(0, 0, 1, 0, 2);
+  assert.equal(eastNext.toLoadBatch.length, 2);
+  assert.ok(
+    eastNext.toLoadBatch.some((c) => c.cx > 0),
+    `expected East chunks (cx > 0) prioritized after turning East, got ${eastNext.toLoadBatch.map((c) => c.key).join(', ')}`,
+  );
+  assert.ok(eastNext.toLoadOne !== null);
+  assert.equal(eastNext.toLoadOne!.key, eastNext.toLoadBatch[0].key);
+});
+
+test('3-ring distance LOD bands and TPP sky-matched fog bounds scale cleanly per graphics preset', () => {
+  // Isometric 2.5D always stays full detail (LOD 0)
+  assert.equal(computeChunkLodBand(10, 'iso'), 0);
+  assert.equal(computeChunkLodBand(120, 'iso'), 0);
+
+  // TPP 360° 3-ring bands: Near <= 1.25*36 (45), Mid <= 2.1*36 (75.6), Far > 75.6
+  assert.equal(computeChunkLodBand(36, 'tpp'), 0);
+  assert.equal(computeChunkLodBand(45, 'tpp'), 0);
+  assert.equal(computeChunkLodBand(60, 'tpp'), 1);
+  assert.equal(computeChunkLodBand(75.6, 'tpp'), 1);
+  assert.equal(computeChunkLodBand(90, 'tpp'), 2);
+
+  // Aggressive 3-ring grass LOD: Near < 1.0 chunk (36), Mid 1.0-1.8 (36-64.8) = 40% (-60%), Far > 64.8 = 0
+  assert.equal(computeGrassLodFactor(10), 1.0);
+  assert.equal(computeGrassLodFactor(35.9), 1.0);
+  assert.equal(computeGrassLodFactor(36.0), 0.4);
+  assert.equal(computeGrassLodFactor(64.8), 0.4);
+  assert.equal(computeGrassLodFactor(65.0), 0.0);
+
+  const def = getDefaultGraphicsSettings();
+  const cases: Array<{ preset: 'low' | 'medium' | 'high' | 'ultra'; expectedRadius: number }> = [
+    { preset: 'low', expectedRadius: 2.1 },
+    { preset: 'medium', expectedRadius: 2.5 },
+    { preset: 'high', expectedRadius: 3.0 },
+    { preset: 'ultra', expectedRadius: 3.0 },
+  ];
+  for (const tc of cases) {
+    const s = applyPresetToSettings(def, tc.preset);
+    const r = getTppDrawRadiusChunks(s);
+    assert.equal(r, tc.expectedRadius, `preset ${tc.preset} radius mismatch`);
+    const fog = computeTppFogBounds(r);
+    assert.ok(Math.abs(fog.near - fog.activeWorldRadius * 0.52) < 1e-6);
+    assert.ok(Math.abs(fog.far - fog.activeWorldRadius * 0.9) < 1e-6);
+    assert.ok(fog.far < fog.activeWorldRadius, 'fog must reach 100% blend strictly before unloaded outer edge');
+    assert.ok(Math.abs(fog.cameraFar - (fog.far + 18)) < 1e-6);
+  }
+});
+
+test('Dual-Kawase computeBloomMipSizes halves cleanly for desktop/mobile and Ultra preset stays un-nerfed', () => {
+  const desk = computeBloomMipSizes(360, 200, 4);
+  assert.deepEqual(desk, [
+    { w: 180, h: 100 },
+    { w: 90, h: 50 },
+    { w: 45, h: 25 },
+    { w: 23, h: 13 },
+  ]);
+
+  const mob = computeBloomMipSizes(288, 160, 4);
+  assert.deepEqual(mob, [
+    { w: 144, h: 80 },
+    { w: 72, h: 40 },
+    { w: 36, h: 20 },
+    { w: 18, h: 10 },
+  ]);
+
+  const tiny = computeBloomMipSizes(8, 8, 4);
+  for (const lvl of tiny) {
+    assert.ok(lvl.w >= 4 && lvl.h >= 4, 'mip sizes must clamp cleanly to >= 4px');
+  }
+
+  const ultra = applyPresetToSettings(getDefaultGraphicsSettings(), 'ultra');
+  assert.equal(ultra.renderScale, 100);
+  assert.equal(ultra.shadowQuality, 'ultra');
+  assert.equal(SHADOW_MAP_SIZES.ultra, 2048);
+  assert.equal(ultra.softShadows, true);
+  assert.equal(ultra.bloom, 'high');
+  assert.equal(ultra.dynamicLights, true);
+  assert.equal(ultra.grassDensity, 'ultra');
+  assert.equal(ultra.vfxParticles, 'full');
 });

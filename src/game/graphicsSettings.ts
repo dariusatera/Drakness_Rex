@@ -2,7 +2,7 @@ export type QualityPreset = 'low' | 'medium' | 'high' | 'ultra' | 'custom';
 export type RenderScaleOption = 50 | 75 | 100;
 export type ShadowQualityOption = 'off' | 'low' | 'medium' | 'high' | 'ultra';
 export type BloomOption = 'off' | 'low' | 'medium' | 'high';
-export type GrassDensityOption = 'low' | 'medium' | 'high';
+export type GrassDensityOption = 'low' | 'medium' | 'high' | 'ultra';
 export type VfxParticlesOption = 'reduced' | 'full';
 
 export interface GraphicsSettings {
@@ -55,7 +55,7 @@ export const GRAPHICS_PRESETS: Record<Exclude<QualityPreset, 'custom'>, PresetCo
     softShadows: true,
     bloom: 'high',
     dynamicLights: true,
-    grassDensity: 'high',
+    grassDensity: 'ultra',
     vfxParticles: 'full',
   },
 };
@@ -65,7 +65,7 @@ export const SHADOW_MAP_SIZES: Record<ShadowQualityOption, number> = {
   low: 512,
   medium: 1024,
   high: 2048,
-  ultra: 4096,
+  ultra: 2048, // Hard-capped at 2048x2048 PCFSoft for locked 60 FPS
 };
 
 export const BLOOM_STRENGTHS: Record<BloomOption, number> = {
@@ -82,11 +82,28 @@ export const BLOOM_RADII: Record<BloomOption, number> = {
   high: 0.65,
 };
 
+export const MAX_GRASS_TUFTS_PER_CHUNK = 450;
+
 export const GRASS_DENSITY_FACTORS: Record<GrassDensityOption, number> = {
-  low: 0.4,
-  medium: 0.7,
-  high: 1.0,
+  low: 0.17,   // ~684 tufts across 3x3 (target 600-800)
+  medium: 0.4, // ~1,620 tufts across 3x3 (target 1,500-1,800)
+  high: 0.67,  // ~2,709 tufts across 3x3 (target 2,400-3,000)
+  ultra: 1.0,  // ~4,050 tufts across 3x3 (target 3,500-4,500)
 };
+
+export const TPP_DRAW_RADIUS_CHUNKS: Record<Exclude<QualityPreset, 'custom'>, number> = {
+  low: 2.1,
+  medium: 2.5,
+  high: 3.0,
+  ultra: 3.0,
+};
+
+export function getTppDrawRadiusChunks(settings: GraphicsSettings): number {
+  if (settings.preset !== 'custom') {
+    return TPP_DRAW_RADIUS_CHUNKS[settings.preset];
+  }
+  return settings.grassDensity === 'low' ? 2.1 : settings.grassDensity === 'medium' ? 2.5 : 3.0;
+}
 
 export function detectMobileGraphicsDefault(): boolean {
   if (typeof window === 'undefined') return false;
@@ -182,7 +199,8 @@ export function loadGraphicsSettings(): GraphicsSettings {
     const grassDensity: GrassDensityOption =
       parsed.grassDensity === 'low' ||
       parsed.grassDensity === 'medium' ||
-      parsed.grassDensity === 'high'
+      parsed.grassDensity === 'high' ||
+      parsed.grassDensity === 'ultra'
         ? parsed.grassDensity
         : fallback.grassDensity;
     const vfxParticles: VfxParticlesOption =
