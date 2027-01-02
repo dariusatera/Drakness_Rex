@@ -248,7 +248,7 @@ export function GameHud({
 
   return (
     <div
-      className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-2.5 sm:p-4"
+      className="fixed inset-0 z-[25] pointer-events-none flex flex-col justify-between p-2.5 sm:p-4"
       style={{
         paddingTop: 'max(0.625rem, env(safe-area-inset-top))',
         paddingBottom: 'max(0.625rem, env(safe-area-inset-bottom))',

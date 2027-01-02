@@ -122,6 +122,9 @@ export default function App() {
         ? false
         : touchAutoDetected;
 
+  const touchControlsEnabledRef = useRef<boolean>(touchControlsEnabled);
+  touchControlsEnabledRef.current = touchControlsEnabled;
+
   const {
     isFullscreen,
     isSupported: fullscreenSupported,
@@ -214,6 +217,7 @@ export default function App() {
       () => toggleSkillTreeRef.current(),
     );
     engineRef.current = engine;
+    engine.setTouchControlsEnabled(touchControlsEnabledRef.current);
     setGpuLabel(engine.getGpuRendererName());
 
     return () => {
@@ -221,6 +225,11 @@ export default function App() {
       engineRef.current = null;
     };
   }, []);
+
+  // Keep engine informed when touch controls are toggled so canvas never grabs desktop pointer lock
+  useEffect(() => {
+    engineRef.current?.setTouchControlsEnabled(touchControlsEnabled);
+  }, [touchControlsEnabled]);
 
   const handleCloseSettings = useCallback(() => {
     setRebindListening(false);
@@ -367,7 +376,9 @@ export default function App() {
             onOpenSkillTree={handleOpenSkillTree}
             onToggleTouchControls={handleToggleTouchControls}
             onToggleFullscreen={toggleFullscreen}
-            onToggleCameraMode={() => engineRef.current?.toggleCameraMode(true)}
+            onToggleCameraMode={() =>
+              engineRef.current?.toggleCameraMode(!touchControlsEnabled)
+            }
           />
           {touchControlsEnabled && (
             <TouchControls

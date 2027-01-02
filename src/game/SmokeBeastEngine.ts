@@ -231,6 +231,7 @@ export class SmokeBeastEngine {
   private cataclysmImpactHoldTimer = 0;
   private cameraMode: CameraMode = 'iso';
   private pointerLocked = false;
+  private touchControlsActive = false;
   private tppYaw = Math.PI * 0.25;
   private tppPitch = 0.44;
   private tppDistance = 16.5;
@@ -745,9 +746,23 @@ export class SmokeBeastEngine {
     }
   }
 
+  public setTouchControlsEnabled(enabled: boolean): void {
+    this.touchControlsActive = enabled;
+    if (enabled) {
+      this.tppOrbitDragging = false;
+      this.exitPointerLockSafe();
+    }
+  }
+
   public setCameraMode(mode: CameraMode, requestLock = false): void {
     if (this.cameraMode === mode) {
-      if (mode === 'tpp' && requestLock && this.phase === 'playing' && this.inputDevice === 'keyboard') {
+      if (
+        mode === 'tpp' &&
+        requestLock &&
+        !this.touchControlsActive &&
+        this.phase === 'playing' &&
+        this.inputDevice === 'keyboard'
+      ) {
         this.requestPointerLockSafe();
       }
       return;
@@ -760,7 +775,12 @@ export class SmokeBeastEngine {
       this.tppPitch = 0.42;
       this.tppTargetDistance = 16.5;
       this.tppDistance = 16.5;
-      if (requestLock && this.phase === 'playing' && this.inputDevice === 'keyboard') {
+      if (
+        requestLock &&
+        !this.touchControlsActive &&
+        this.phase === 'playing' &&
+        this.inputDevice === 'keyboard'
+      ) {
         this.requestPointerLockSafe();
       }
     } else {
@@ -1296,7 +1316,7 @@ export class SmokeBeastEngine {
         if (e.altKey) return;
         const boundMmb = matchPcSlot(this.inputConfig.pc, mouseCode);
         if (boundMmb === -1) return;
-      } else if (e.button === 0) {
+      } else if (e.button === 0 && !this.touchControlsActive) {
         this.requestPointerLockSafe();
       }
     }

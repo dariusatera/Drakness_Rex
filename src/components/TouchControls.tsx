@@ -1,4 +1,4 @@
-import { PointerEvent as ReactPointerEvent, useRef, useState } from 'react';
+import { PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from 'react';
 import { InputConfig } from '../game/inputConfig';
 import {
   SKILL_REGISTRY_MAP,
@@ -41,13 +41,23 @@ const JOYSTICK_RUN_THRESHOLD = 0.84;
 const SKILL_AIM_MAX_RADIUS = 50;
 const SKILL_AIM_DEADZONE = 0.12;
 
+function safeSetPointerCapture(el: HTMLElement, pointerId: number): void {
+  try {
+    el.setPointerCapture(pointerId);
+  } catch {
+    // Ignore browsers/emulators that reject pointer capture for synthetic pointers
+  }
+}
+
 function computeDragAim(
   el: HTMLElement | null,
   clientX: number,
   clientY: number,
   maxRadius: number,
+  scale = 1,
 ): AimDragState {
   if (!el) return { ...EMPTY_AIM, active: true };
+  const safeScale = Math.max(0.5, scale);
   const rect = el.getBoundingClientRect();
   const cx = rect.left + rect.width / 2;
   const cy = rect.top + rect.height / 2;
@@ -56,8 +66,11 @@ function computeDragAim(
   const dist = Math.hypot(dx, dy);
   const clamped = Math.min(dist, maxRadius);
   const angle = Math.atan2(dy, dx);
-  const x = dist > 0.5 ? Math.cos(angle) * clamped : 0;
-  const y = dist > 0.5 ? Math.sin(angle) * clamped : 0;
+  const sx = dist > 0.5 ? Math.cos(angle) * clamped : 0;
+  const sy = dist > 0.5 ? Math.sin(angle) * clamped : 0;
+  // Convert screen-space px back to unscaled local px inside CSS scale(scale) container
+  const x = sx / safeScale;
+  const y = sy / safeScale;
 
   const normMag = clamped / maxRadius;
   if (normMag <= SKILL_AIM_DEADZONE || clamped < 0.5) {
@@ -68,8 +81,8 @@ function computeDragAim(
     active: true,
     x,
     y,
-    axisX: (x / clamped) * scaled,
-    axisY: -(y / clamped) * scaled,
+    axisX: (sx / clamped) * scaled,
+    axisY: -(sy / clamped) * scaled,
   };
 }
 
@@ -158,17 +171,21 @@ export function TouchControls({
   const updateStickFromEvent = (e: ReactPointerEvent<HTMLDivElement>) => {
     const el = padRef.current;
     if (!el) return;
+    const safeScale = Math.max(0.5, inputConfig.touchLayout.scale);
     const rect = el.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
     const dx = e.clientX - cx;
     const dy = e.clientY - cy;
     const dist = Math.hypot(dx, dy);
-    const maxStickR = JOYSTICK_MAX_RADIUS * inputConfig.touchLayout.scale;
+    const maxStickR = JOYSTICK_MAX_RADIUS * safeScale;
     const clamped = Math.min(dist, maxStickR);
     const angle = Math.atan2(dy, dx);
-    const kx = dist > 0.5 ? Math.cos(angle) * clamped : 0;
-    const ky = dist > 0.5 ? Math.sin(angle) * clamped : 0;
+    const sx = dist > 0.5 ? Math.cos(angle) * clamped : 0;
+    const sy = dist > 0.5 ? Math.sin(angle) * clamped : 0;
+    // Compensate CSS scale() so the knob matches the finger 1:1 instead of double-scaling
+    const kx = sx / safeScale;
+    const ky = sy / safeScale;
 
     const normMag = clamped / maxStickR;
     if (normMag <= JOYSTICK_DEADZONE) {
@@ -178,8 +195,8 @@ export function TouchControls({
     }
 
     const scaled = (normMag - JOYSTICK_DEADZONE) / (1 - JOYSTICK_DEADZONE);
-    const axisX = (kx / clamped) * scaled;
-    const axisY = -(ky / clamped) * scaled;
+    const axisX = (sx / clamped) * scaled;
+    const axisY = -(sy / clamped) * scaled;
     const running = normMag >= JOYSTICK_RUN_THRESHOLD;
 
     setKnob({ x: kx, y: ky, running, active: true });
@@ -197,7 +214,7 @@ export function TouchControls({
     e.stopPropagation();
     if (stickPointerId.current !== null) return;
     stickPointerId.current = e.pointerId;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     updateStickFromEvent(e);
   };
 
@@ -215,9 +232,17 @@ export function TouchControls({
     resetStick();
   };
 
+  const handleStickLostCapture = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerId !== stickPointerId.current) return;
+    resetStick();
+  };
+
   const handleCamDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (hud.cameraMode !== 'tpp') return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    safeSetPointerCapture(e.currentTarget, e.pointerId);
     camPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (camPointers.current.size === 2) {
       const pts = Array.from(camPointers.current.values());
@@ -228,6 +253,13 @@ export function TouchControls({
   const handleCamMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const prev = camPointers.current.get(e.pointerId);
     if (!prev || hud.cameraMode !== 'tpp') return;
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      camPointers.current.delete(e.pointerId);
+      if (camPointers.current.size < 2) lastPinchDist.current = null;
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
     const dx = e.clientX - prev.x;
     const dy = e.clientY - prev.y;
     camPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -251,26 +283,54 @@ export function TouchControls({
     }
   };
 
+  // Clear stale camera orbit pointers when switching camera mode or leaving gameplay
+  useEffect(() => {
+    if (hud.cameraMode !== 'tpp' || hud.phase !== 'playing') {
+      camPointers.current.clear();
+      lastPinchDist.current = null;
+    }
+  }, [hud.cameraMode, hud.phase]);
+
+  // Reset stick & held skill drag state if gameplay pauses or resets
+  useEffect(() => {
+    if (hud.phase !== 'playing') {
+      stickPointerId.current = null;
+      setKnob({ x: 0, y: 0, running: false, active: false });
+      slotPointerIds.current = [null, null, null, null, null];
+      slotAimRefs.current = [
+        { axisX: 0, axisY: 0 },
+        { axisX: 0, axisY: 0 },
+        { axisX: 0, axisY: 0 },
+        { axisX: 0, axisY: 0 },
+        { axisX: 0, axisY: 0 },
+      ];
+      setSlotDrags([EMPTY_AIM, EMPTY_AIM, EMPTY_AIM, EMPTY_AIM, EMPTY_AIM]);
+    }
+  }, [hud.phase]);
+
   const layout = inputConfig.touchLayout;
   const unlocked = hud.unlockedSkills;
 
   return (
-    <div
-      data-testid="android-touch-controls"
-      className="fixed inset-0 z-20 pointer-events-none overflow-hidden"
-    >
-      {/* 1-Finger Orbit + 2-Finger Pinch Zoom Gesture Layer (active only in TPP 360° mode) */}
+    <>
+      {/* 1-Finger Orbit + 2-Finger Pinch Zoom Gesture Layer (BELOW TouchControls z-20 and GameHud z-25!) */}
       {hud.cameraMode === 'tpp' && (
         <div
+          data-testid="tpp-touch-orbit-layer"
           aria-label="Camera Orbit and Zoom Gesture Area"
           onPointerDown={handleCamDown}
           onPointerMove={handleCamMove}
           onPointerUp={handleCamUp}
           onPointerCancel={handleCamUp}
           onLostPointerCapture={handleCamUp}
-          className="absolute inset-0 pointer-events-auto touch-none"
+          className="fixed inset-0 z-[8] pointer-events-auto touch-none select-none"
         />
       )}
+
+      <div
+        data-testid="android-touch-controls"
+        className="fixed inset-0 z-20 pointer-events-none overflow-hidden"
+      >
 
       {/* Customizable Left Thumbstick */}
       <div
@@ -288,7 +348,7 @@ export function TouchControls({
           onPointerMove={handleStickMove}
           onPointerUp={handleStickUp}
           onPointerCancel={handleStickUp}
-          onLostPointerCapture={resetStick}
+          onLostPointerCapture={handleStickLostCapture}
           role="slider"
           aria-label="Virtual Movement Joystick"
           aria-valuenow={Math.round(Math.hypot(knob.x, knob.y))}
@@ -335,6 +395,7 @@ export function TouchControls({
               type="button"
               tabIndex={-1}
               data-testid={`touch-slot-${slot}`}
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.currentTarget.blur();
                 onOpenSkillTree();
@@ -403,7 +464,7 @@ export function TouchControls({
           e.stopPropagation();
           if (slotPointerIds.current[slot] !== null) return;
           slotPointerIds.current[slot] = e.pointerId;
-          e.currentTarget.setPointerCapture(e.pointerId);
+          safeSetPointerCapture(e.currentTarget, e.pointerId);
           slotAimRefs.current[slot] = { axisX: 0, axisY: 0 };
           setSlotDrag(slot, { ...EMPTY_AIM, active: true });
           if (isHoldSkill) {
@@ -421,6 +482,7 @@ export function TouchControls({
             e.clientX,
             e.clientY,
             SKILL_AIM_MAX_RADIUS * layout.scale,
+            layout.scale,
           );
           slotAimRefs.current[slot] = { axisX: next.axisX, axisY: next.axisY };
           setSlotDrag(slot, next);
@@ -532,7 +594,7 @@ export function TouchControls({
               onPointerMove={onMoveBtn}
               onPointerUp={onUp}
               onPointerCancel={onCancel}
-              onLostPointerCapture={() => finishBtn(false)}
+              onLostPointerCapture={onCancel}
               aria-label={`${def.name} (Touch Slot ${slot + 1})`}
               style={{ width: btnSize, height: btnSize }}
               className={`relative rounded-full overflow-hidden touch-none select-none flex flex-col items-center justify-center border-2 pixel-box cursor-pointer ${
@@ -591,6 +653,7 @@ export function TouchControls({
           </div>
         );
       })}
-    </div>
+      </div>
+    </>
   );
 }
